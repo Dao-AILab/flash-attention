@@ -793,6 +793,18 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     return {out, softmax_lse, p, rng_state};
 }
 
+inline void check_bwd_dropout_smem(const at::Tensor &q, int head_size, bool is_dropout) {
+    if (head_size > 192 && is_dropout) {
+        // run_mha_bwd_hdim256 only has a no-dropout kernel below 144 KiB.
+        int max_smem_per_block;
+        C10_CUDA_CHECK(
+            cudaDeviceGetAttribute(&max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, q.get_device()));
+        TORCH_CHECK(max_smem_per_block >= 144 * 1024,
+                    "FlashAttention backward for head dim > 192 with dropout requires at least 144 KB "
+                    "of shared memory per block");
+    }
+}
+
 void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream) {
     FP16_SWITCH(!params.is_bf16, [&] {
         HEADDIM_SWITCH(params.d, [&] {
@@ -873,6 +885,9 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
     TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+
+    const bool has_work = seqlen_q > 0 && seqlen_k > 0;
+    if (has_work) { check_bwd_dropout_smem(q, head_size, is_dropout); }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, head_size <= 128 ? 32 : 64);
@@ -995,7 +1010,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (seqlen_q > 0 && seqlen_k > 0) {
+    if (has_work) {
         launch(params, stream);
     } else {
         // If seqlen_q == 0 or seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
@@ -1095,6 +1110,9 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+
+    const bool has_work = max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0;
+    if (has_work) { check_bwd_dropout_smem(q, head_size, is_dropout); }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, head_size <= 128 ? 32 : 64);
@@ -1229,7 +1247,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+    if (has_work) {
         launch(params, stream);
     } else {
         // If max_seqlen_q == 0 or max_seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
