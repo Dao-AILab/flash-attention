@@ -238,6 +238,7 @@ class FlashAttentionForwardSm100:
         pv_normalizer: str = "rounded_p",
     ):
         """config is a validated SM100/SM110 FwdConfig; the kernel copies its fields."""
+        self.approximate_softmax = config.approximate_softmax
         self.pv_blockscaled = pv_blockscaled
         assert pv_normalizer == "rounded_p" or pv_blockscaled
         self.pv_fp32_normalizer = pv_normalizer == "fp32"
@@ -251,6 +252,9 @@ class FlashAttentionForwardSm100:
             assert not (config.pack_gqa or is_varlen_q or paged_kv_non_tma or config.num_splits > 1)
             assert config.tile_m == 128 and config.tile_n == 128
             assert not config.use_s_ping_pong
+        if self.approximate_softmax:
+            assert not qk_blockscaled and score_mod is None and mask_mod is None
+            assert config.tile_n % 32 == 0
         self.use_tma_KV = not paged_kv_non_tma
         # self.dtype = dtype
         # padding head_dim to a multiple of 16 as k_block_size
@@ -270,7 +274,9 @@ class FlashAttentionForwardSm100:
         # If split_P_arrive, the softmax warps write some columns of P first, signal to the MMA warp
         # to being the P @ V MMA, then write the rest of P and signal again. This allows some overlap
         # between compute the last couple columns of P and the P @ V MMA.
-        self.split_P_arrive = self.n_block_size // 4 * 3
+        self.split_P_arrive = (
+            self.n_block_size // 2 if self.approximate_softmax else self.n_block_size // 4 * 3
+        )
         self.split_P_arrive = int(self.split_P_arrive / 32) * 32  # multiple of 32
         assert self.split_P_arrive % 32 == 0
         assert self.split_P_arrive < self.n_block_size
@@ -606,6 +612,10 @@ class FlashAttentionForwardSm100:
         self.k_dtype = mK.element_type
         self.v_dtype = mV.element_type
         self.o_dtype = mO.element_type
+        if const_expr(self.approximate_softmax):
+            assert self.q_dtype == cutlass.BFloat16 and descale_tensors is None
+            assert aux_data.tensors is not None and len(aux_data.tensors) > 0
+            assert aux_data.tensors[-1].element_type == Int32
         mQ, mK, mV, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mO)]
         Q_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
         mQ = cute.make_tensor(mQ.iterator, cute.select(mQ.layout, mode=Q_layout_transpose))
@@ -1831,7 +1841,7 @@ class FlashAttentionForwardSm100:
                 num_splits=num_splits,
                 SeqlenInfoCls=SeqlenInfoCls,
                 AttentionMaskCls=AttentionMaskCls,
-                aux_data=aux_data,
+                aux_data=AuxData() if const_expr(self.approximate_softmax) else aux_data,
                 fastdiv_mods=fastdiv_mods,
                 head_divmod=head_divmod,
                 blocksparse_tensors=blocksparse_tensors,
@@ -1841,7 +1851,13 @@ class FlashAttentionForwardSm100:
 
             if const_expr(not self.s0_s1_barrier):
                 stage = Int32(0 if const_expr(self.q_stage == 1) or warp_idx < self.softmax1_warp_ids[0] else 1)
-                softmax_loop(stage=stage, tStS=tStS)
+                if const_expr(self.approximate_softmax):
+                    if cute.arch.make_warp_uniform(aux_data.tensors[-1][0]) != 0:
+                        softmax_loop(stage=stage, tStS=tStS, packed_allowed=True)
+                    else:
+                        softmax_loop(stage=stage, tStS=tStS, packed_allowed=False)
+                else:
+                    softmax_loop(stage=stage, tStS=tStS, packed_allowed=False)
             else:
                 # If there's s0_s1_barrier, it's faster to have 2 WGs having different code
                 if warp_idx < self.softmax1_warp_ids[0]:
@@ -2809,6 +2825,7 @@ class FlashAttentionForwardSm100:
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         tile_scheduler=None,
         tOnes: cute.Tensor | None = None,
+        packed_allowed: cutlass.Constexpr[bool] = False,
     ):
         """Compute softmax on attention scores from QK matrix multiplication.
 
@@ -2838,7 +2855,7 @@ class FlashAttentionForwardSm100:
 
         tmem_load_op = (
             tcgen05.copy.LdRed32x32bOp(tcgen05.copy.Repetition(32))
-            if const_expr(self.use_ldred_rowmax)
+            if const_expr(self.use_ldred_rowmax and not packed_allowed)
             else tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32))
         )
         tmem_load_atom = cute.make_copy_atom(tmem_load_op, self.qk_acc_dtype)
@@ -3000,6 +3017,7 @@ class FlashAttentionForwardSm100:
 
             softmax_step = partial(
                 self.softmax_step,
+                packed_allowed=packed_allowed,
                 softmax=softmax,
                 thr_mma_qk=thr_mma_qk,
                 pipeline_s_p_o=pipeline_s_p_o,
@@ -3246,6 +3264,7 @@ class FlashAttentionForwardSm100:
         delayed_sum: DelayedRowSum | None = None,
         n_block_min: Int32 | None = None,
         tile_last: cutlass.Constexpr[bool | None] = None,
+        packed_allowed: cutlass.Constexpr[bool] = False,
     ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
         """Update online-softmax statistics and publish P for one KV block.
 
@@ -3277,7 +3296,7 @@ class FlashAttentionForwardSm100:
             pipeline_s_p_o.consumer_wait_w_index_phase(stage, s_p_o_consumer_count)
         tSrS_t2r = cute.make_rmem_tensor(thr_tmem_load.partition_D(tScS).shape, self.qk_acc_dtype)
         hw_row_max = Float32(-Float32.inf)
-        if const_expr(self.use_ldred_rowmax):
+        if const_expr(self.use_ldred_rowmax and not packed_allowed):
             # ld.red returns each x32 tile's max in an extra register.
             tSrS_red = cute.make_rmem_tensor(((1, 1), *tSrS_t2r.shape[1:]), self.qk_acc_dtype)
             cute.copy(thr_tmem_load, tStS_t2r, (tSrS_t2r, tSrS_red))
@@ -3334,7 +3353,7 @@ class FlashAttentionForwardSm100:
         else:
             tSrS_t2r.fill(-Float32.inf)
         # Masked iterations reduce over post-mask values in software.
-        if const_expr(self.use_ldred_rowmax and mask_fn is None):
+        if const_expr(self.use_ldred_rowmax and not packed_allowed and mask_fn is None):
             row_max, acc_scale = softmax.update_row_max_precomputed(hw_row_max, is_first)
         else:
             row_max, acc_scale = softmax.update_row_max(tSrS_t2r.load(), is_first)
@@ -3354,7 +3373,8 @@ class FlashAttentionForwardSm100:
             row_max = utils.order_after(row_max, acc_scale, n_block >> 30)
 
         # if thread_idx == 0 and stage == 0: cute.print_tensor(tSrS_t2r)
-        softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
+        if const_expr(not packed_allowed):
+            softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
         # Sequence barrier wait
         if const_expr(self.s0_s1_barrier):
             pipeline_s0_s1_sequence.sync_object_full.wait(stage, s0_s1_sequence_phase)
@@ -3370,19 +3390,27 @@ class FlashAttentionForwardSm100:
             if const_expr(not is_first):
                 unquantized_sum_init = softmax.row_sum_unquantized[0] * acc_scale
         # softmax.scale_apply_exp2_convert(tSrS_t2r, row_max, tSrP_r2t)
-        softmax.apply_exp2_convert(
-            tSrS_t2r,
-            tSrP_r2t,
-            ex2_emu_freq=self.ex2_emu_freq,
-            ex2_emu_start_frg=self.ex2_emu_start_frg,
-            unquantized_sum_init=unquantized_sum_init,
-        )
+        if const_expr(not packed_allowed):
+            softmax.apply_exp2_convert(
+                tSrS_t2r,
+                tSrP_r2t,
+                ex2_emu_freq=self.ex2_emu_freq,
+                ex2_emu_start_frg=self.ex2_emu_start_frg,
+                unquantized_sum_init=unquantized_sum_init,
+            )
         # Sequence barrier arrive
         if const_expr(self.s0_s1_barrier):
             pipeline_s0_s1_sequence.sync_object_full.arrive(1 - stage, dst=None)
         # print(tSrP_r2t_f32, tStP_r2t)
         # cute.copy(thr_tmem_store, tSrP_r2t_f32, tStP_r2t)
+        if const_expr(packed_allowed):
+            score_fragments = cute.logical_divide(tSrS_t2r, cute.make_layout(32))
+            p_fragments = cute.logical_divide(tSrP_r2t, cute.make_layout(32))
         for i in cutlass.range_constexpr(cute.size(tStP_r2t.shape[2])):
+            if const_expr(packed_allowed):
+                softmax.apply_approximate_exp2_convert(
+                    score_fragments[None, i], p_fragments[None, i], row_max, masked=mask_fn is not None
+                )
             cute.copy(thr_tmem_store, tSrP_r2t_f32[None, None, i], tStP_r2t[None, None, i])
             if const_expr(self.split_P_arrive > 0):
                 split_P_arrive_idx = cute.size(tStP_r2t.shape[2]) * self.split_P_arrive // self.n_block_size
@@ -3430,6 +3458,11 @@ class FlashAttentionForwardSm100:
                 ones_pend[1] = acc_scale
         elif const_expr(self.pv_blockscaled):
             softmax.update_row_sum_quantized_streaming(tSrP_r2t_f32, p_dtype, acc_scale, is_first)
+        elif const_expr(packed_allowed):
+            tile_sum = utils.fadd_reduce(tSrS_t2r.load(), arch=100)
+            softmax.row_sum[0] = (
+                tile_sum if const_expr(is_first) else softmax.row_sum[0] * acc_scale + tile_sum
+            )
         else:
             softmax.update_row_sum(tSrS_t2r.load(), acc_scale, is_first)
         # acc_scale = cute.math.exp2(acc_scale_, fastmath=True)
