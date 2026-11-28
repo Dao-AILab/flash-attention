@@ -259,14 +259,9 @@ def compute_softmax_scale_log2(softmax_scale, score_mod):
 
 
 @cute.jit
-def clamp_index(idx, seqlen_divmod: FastDivmodDivisorV2):
-    """Clamp a tile index into [0, seqlen) so aux_tensors loads from a partial tile stay in bounds.
-
-    Scores and mask values at clamped (out-of-bounds) positions are masked afterwards, so any
-    in-bounds index works; a min is one instruction per element where a modulo is a fastdivmod.
-    Requires seqlen >= 1, which holds wherever a tile is processed.
-    """
-    return cutlass.min(idx, seqlen_divmod.divisor - 1)
+def clamp_index(idx, seqlen):
+    """Upper-bound a nonnegative callback index for a nonempty sequence."""
+    return cutlass.min(idx, seqlen - 1)
 
 
 def compute_fastdiv_mods(mQ, mK, qhead_per_kvhead, pack_gqa, aux_tensors, mPageTable=None):

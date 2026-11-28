@@ -669,7 +669,7 @@ def apply_score_mod_inner(
     if cutlass.const_expr(
         constant_q_idx is not None and aux_data.tensors is not None and clamp_indices
     ):
-        constant_q_idx = cutlass.min(constant_q_idx, seqlen_info.seqlen_q - 1)
+        constant_q_idx = utils.clamp_index(constant_q_idx, seqlen_info.seqlen_q)
 
     # For Pack-GQA with non-constant q_idx, we need per-element head indices
     # since a thread may process multiple query head indices
@@ -694,10 +694,10 @@ def apply_score_mod_inner(
                     q_idx_floored = floor_if_packed(
                         index_tensor[i + j][q_idx_pos], qhead_per_kvhead
                     )
-                    q_idx_vec[j] = cutlass.min(q_idx_floored, seqlen_info.seqlen_q - 1)
+                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_info.seqlen_q)
 
-                kv_idx_vec[j] = cutlass.min(
-                    index_tensor[i + j][kv_idx_pos], seqlen_info.seqlen_k - 1
+                kv_idx_vec[j] = utils.clamp_index(
+                    index_tensor[i + j][kv_idx_pos], seqlen_info.seqlen_k
                 )
             else:
                 # No bounds checking - direct indexing
@@ -814,11 +814,13 @@ def apply_score_mod_bwd_inner(
                     q_idx_floored = floor_if_packed(
                         index_tensor[i + j][q_idx_pos], qhead_per_kvhead
                     )
-                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_q_divmod)
+                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_q_divmod.divisor)
                 else:
                     _, seqlen_k_divmod = fastdiv_mods
 
-                kv_idx_vec[j] = utils.clamp_index(index_tensor[i + j][kv_idx_pos], seqlen_k_divmod)
+                kv_idx_vec[j] = utils.clamp_index(
+                    index_tensor[i + j][kv_idx_pos], seqlen_k_divmod.divisor
+                )
             else:
                 # No bounds checking - direct indexing
                 if constant_q_idx is None:
