@@ -4194,10 +4194,6 @@ class FlashAttentionForwardSm100:
             q_idx_logical, head_offset = divmod(q_physical, head_divmod)
             head_idx = head_idx * self.qhead_per_kvhead + head_offset
 
-        if cutlass.const_expr(aux_data.tensors is not None):
-            seqlen_q_divmod, _ = fastdiv_mods
-            q_idx_logical = utils.clamp_index(q_idx_logical, seqlen_q_divmod)
-
         apply_score_mod_inner(
             tSrS_t2r,
             tScS_t2r,
@@ -4208,7 +4204,6 @@ class FlashAttentionForwardSm100:
             self.score_vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info=seqlen,
             constant_q_idx=q_idx_logical,
             qhead_per_kvhead=self.qhead_per_kvhead if cutlass.const_expr(self.pack_gqa) else 1,
