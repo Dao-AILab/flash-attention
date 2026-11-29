@@ -2,9 +2,8 @@
 
 Shapes sit on the 128-row tile edges (127/128/129), a partial last tile (1000), a long
 sequence (4096) and Q/K length mismatches in both directions, for MHA and 24/4 GQA, causal
-and non-causal. The features the hd256 backward does not support yet (softcap,
-learnable_sink, local windows, deterministic) are parametrized, and skipped, in
-test_flash_attn.py.
+and non-causal. softcap, learnable_sink, local windows and deterministic are covered by the
+d=256 parametrization of test_flash_attn.py.
 """
 
 import pytest
@@ -102,3 +101,16 @@ def test_hd256_varlen_fwd_bwd(q_lens, k_lens, dtype, mha_type, causal):
     dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
     torch.cuda.synchronize()
     check_against_reference((out.detach(), dq, dk, dv), q, k, v, dout, q_lens, k_lens, causal, dtype)
+
+
+@DTYPES
+def test_hd256_unbounded_left_window_fwd_bwd(dtype):
+    q_len, k_len = 128, 640
+    q, k, v, dout = make_packed_inputs(q_len, k_len, "mha", dtype)
+    q_dense, k_dense, v_dense = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+    out, _ = flash_attn_func(q_dense, k_dense, v_dense, window_size=(-1, 0))
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout.unsqueeze(0))
+    torch.cuda.synchronize()
+    check_against_reference(
+        (out.detach().flatten(0, 1), dq, dk, dv), q, k, v, dout, (q_len,), (k_len,), True, dtype
+    )
