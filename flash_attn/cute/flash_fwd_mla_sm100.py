@@ -18,15 +18,17 @@ from cutlass.utils import ClcDynamicPersistentTileScheduler
 
 from quack import copy_utils
 
+from flash_attn.cute.compat import LayoutEnum, SmemAllocator, TmemAllocator
 from flash_attn.cute.pack_gqa import (
     pack_gqa_layout,
     make_packgqa_tiled_tma_atom,
     qheads_first_tma_view,
     regroup_padded_qheads,
-    sparse_mla_qhead_tile,
 )
+from flash_attn.cute.config import mla_2cta_pads_dense_qheads, sparse_mla_qhead_tile
 from flash_attn.cute.paged_kv import PagedKVManager
 from flash_attn.cute import utils as fa_utils
+from flash_attn.cute import copy_utils as fa_copy_utils
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.mask import AttentionMask
@@ -57,8 +59,6 @@ class FlashAttentionMLAForwardSm100:
     # local memory on the sparse forward; -O2 removes it (32 B), median +15-17% on GB300
     # (AI/SPARSE_MLA_1CTA.md, "ptxas levels").
     ptxas_options = "-O2"
-    # sparse MLA: a token's heads padded to one 128-row (2-CTA) tile
-    SPARSE_HEAD_TILE = 128
 
     def __init__(
         self,
@@ -88,16 +88,19 @@ class FlashAttentionMLAForwardSm100:
         self.is_local = False
         self.pack_gqa = pack_gqa
         assert 0 < qhead_per_kvhead <= 128
-        # qhead_per_kvhead is the real head count. Sparse MLA (MQA) pads it to the tile:
-        # see pack_gqa.qheads_first_tma_view.
+        # qhead_per_kvhead is the real head count. Sparse MLA (MQA) pads it to the 128-row tile;
+        # dense MQA (config.mla_2cta_pads_dense_qheads) pads it to the next power of two, at
+        # least 64, since the heads-first Q/Qv/O TMA boxes cover one token's heads per 64-row
+        # CTA: see pack_gqa.qheads_first_tma_view.
         self.qhead_per_kvhead_valid = qhead_per_kvhead
         if is_topk_gather:
             assert pack_gqa
             qhead_per_kvhead = sparse_mla_qhead_tile(qhead_per_kvhead)
+        elif pack_gqa and mla_2cta_pads_dense_qheads(qhead_per_kvhead, nheads_kv):
+            qhead_per_kvhead = max(64, 1 << (qhead_per_kvhead - 1).bit_length())
         self.qhead_per_kvhead = qhead_per_kvhead
         self.pad_qheads = qhead_per_kvhead != self.qhead_per_kvhead_valid
         self.nheads_kv = nheads_kv
-        self.use_tma_O = True
         self.use_cpasync_load_KV = use_cpasync_load_KV
         self.use_tma_KV = not use_cpasync_load_KV
         self.topk_length = topk_length
@@ -120,6 +123,11 @@ class FlashAttentionMLAForwardSm100:
         self.is_varlen_q = has_seqused_q or has_cu_seqlens_q
         self.use_packed_varlen_sched = has_cu_seqlens_q and qhead_per_kvhead == 128 and pack_gqa
         self.use_varlen_scheduler = self.is_varlen_q and not self.use_packed_varlen_sched
+        # Varlen Q (cu_seqlens_q or seqused_q) with heads padded to 64 rows puts several tokens in
+        # a cluster tile, which can run past its sequence, and the ragged TMA O store that keeps
+        # such tiles in bounds cannot skip padded rows: store O per row instead, guarded by
+        # seqlen_q and is_valid_qhead_row. Heads padded to 128 keep TMA O (one token per tile).
+        self.use_tma_O = not (self.pad_qheads and self.is_varlen_q and qhead_per_kvhead < 128)
 
         if const_expr(self.use_varlen_scheduler):
             self.TileScheduler = SingleTileVarlenScheduler
@@ -491,10 +499,10 @@ class FlashAttentionMLAForwardSm100:
 
         topk_length_dynamic = mIndexTopk.shape[0] if mIndexTopk is not None else None
 
-        self.o_layout = cutlass.utils.LayoutEnum.from_tensor(mO)
-        self.p_layout = cutlass.utils.LayoutEnum.ROW_MAJOR
+        self.o_layout = LayoutEnum.from_tensor(mO)
+        self.p_layout = LayoutEnum.ROW_MAJOR
         if const_expr(self.store_P):
-            assert cutlass.utils.LayoutEnum.from_tensor(mP) == self.p_layout
+            assert LayoutEnum.from_tensor(mP) == self.p_layout
 
         mO_og = mO
         mP_og = mP
@@ -639,9 +647,7 @@ class FlashAttentionMLAForwardSm100:
             # TODO: add asserts
             mP_tma = mP_og if const_expr(self.ragged_tma_O) else mP_valid
             if const_expr(self.ragged_tma_O):
-                mP_tma = copy_utils.create_ragged_tensor_for_tma(
-                    mP_tma, ragged_dim=0, ptr_shift=True
-                )
+                mP_tma = fa_copy_utils.create_ragged_tensor_for_tma_store(mP_tma, ragged_dim=0)
             tma_atom_P, tma_tensor_P = make_tiled_tma_atom_fn(
                 tma_store_op, mP_tma, cute.select(sP_layout_out, mode=[0, 1]), self.tile_P
             )
@@ -663,9 +669,7 @@ class FlashAttentionMLAForwardSm100:
         if const_expr(self.use_tma_O):
             mO_tma = mO_og if const_expr(self.ragged_tma_O) else mO_valid
             if const_expr(self.ragged_tma_O):
-                mO_tma = copy_utils.create_ragged_tensor_for_tma(
-                    mO_tma, ragged_dim=0, ptr_shift=True
-                )
+                mO_tma = fa_copy_utils.create_ragged_tensor_for_tma_store(mO_tma, ragged_dim=0)
 
             tma_atom_O, tma_tensor_O = make_tiled_tma_atom_fn(
                 tma_store_op, mO_tma, cute.select(sO_layout, mode=[0, 1]), self.epi_tile
@@ -877,7 +881,7 @@ class FlashAttentionMLAForwardSm100:
         is_leader_cta = mma_tile_coord_v == 0
 
         # ==== Allocate SMEM ====
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # ==== TMEM stuff ====
@@ -885,7 +889,7 @@ class FlashAttentionMLAForwardSm100:
             barrier_id=int(NamedBarrierFwdSm100_MLA2CTA.TmemPtr),
             num_threads=self.num_mma_threads + self.num_softmax_threads + self.num_epilogue_threads,
         )
-        tmem = cutlass.utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.mma_warp_id,
@@ -971,7 +975,7 @@ class FlashAttentionMLAForwardSm100:
 
         sO_empty_mbar_ptr = None
         if const_expr(self.use_tma_O and self.overlap_sO_sV):
-            sO_empty_mbar_ptr = storage.sO_empty_mbar_ptr
+            sO_empty_mbar_ptr = storage.sO_empty_mbar_ptr.ptr
             if warp_idx == 0:
                 cute.arch.mbarrier_init(sO_empty_mbar_ptr, 1)
 
@@ -3129,9 +3133,10 @@ class FlashAttentionMLAForwardSm100:
             row_sum1 = sRowSum[tidx % self.cta_tile_m, 1]
             row_sum = row_sum0 + row_sum1
 
-            row_max = 0.0
+            row_max_log2 = Float32(0.0)
+            output_correction = Float32(1.0)
             if const_expr(mLSE is not None or learnable_sink is not None):
-                row_max = sRowMax[tidx % self.cta_tile_m, 0]
+                row_max_log2 = sRowMax[tidx % self.cta_tile_m, 0] * softmax_scale_log2
             if const_expr(learnable_sink is not None):
                 sink_val = load_learnable_sink(
                     learnable_sink,
@@ -3141,10 +3146,13 @@ class FlashAttentionMLAForwardSm100:
                     self.pack_gqa,
                     self.qhead_per_kvhead_valid if const_expr(self.pad_qheads) else None,
                 )
-                row_max, row_sum = apply_learnable_sink(row_max, row_sum, sink_val, softmax_scale_log2)
+                row_max_log2, row_sum, output_correction = apply_learnable_sink(
+                    row_max_log2, row_sum, sink_val
+                )
 
             acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
             scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0)
+            scale = scale * output_correction
             # seqlen_k == 0 with TMA KV: the fully masked dummy block still loaded a KV tile, and
             # P = 0 times a NaN V row is NaN (scaling by 0 would keep it): write zeros instead.
             zero_O = seqlen.seqlen_k == 0 if const_expr(self.use_tma_KV) else False
@@ -3170,8 +3178,7 @@ class FlashAttentionMLAForwardSm100:
                 if tidx < self.cta_tile_m:
                     LN2 = math.log(2.0)
                     lse = (
-                        (row_max * softmax_scale_log2 + cute.math.log2(row_sum, fastmath=True))
-                        * LN2
+                        (row_max_log2 + cute.math.log2(row_sum, fastmath=True)) * LN2
                         if not acc_O_mn_row_is_zero_or_nan
                         else -Float32.inf
                     )
@@ -3199,7 +3206,7 @@ class FlashAttentionMLAForwardSm100:
 
                 if const_expr(not self.use_tma_O):
                     # copy Oi rmem -> gmem
-                    if row_idx < seqlen_q:
+                    if row_idx < seqlen_q and self.is_valid_qhead_row(row_idx):
                         cute.copy(
                             thr_tiled_copy_O_r2g,
                             tOrOs_r2g[split],

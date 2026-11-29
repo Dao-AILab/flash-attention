@@ -1,9 +1,12 @@
+import os
 from typing import Optional
 import pytest
 
 import torch
 import torch.nn.functional as F
 from flash_attn.cute import flash_attn_varlen_func
+from flash_attn.cute.interface import _flash_attn_bwd
+from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 
 @pytest.mark.parametrize("B", [1, 7, 20])
 @pytest.mark.parametrize("H", [1, 4, 6])
@@ -47,6 +50,52 @@ def test_varlen(
         mha_type=mha_type,
     )
     assert ok
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+    reason="requires SM12x backward",
+)
+@pytest.mark.parametrize("nheads_kv", [3, 1], ids=["gqa", "mqa"])
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
+def test_varlen_unaligned_gqa_backward(nheads_kv):
+    torch.manual_seed(576)
+    lengths = (17, 23)
+    cu_seqlens = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
+    q, k, v = [
+        torch.randn(sum(lengths), heads, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for heads in (6, nheads_kv, nheads_kv)
+    ]
+    out, _ = flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
+        max_seqlen_q=max(lengths), max_seqlen_k=max(lengths), causal=True,
+    )
+    dout = torch.randn_like(out)
+    actual = (out, *torch.autograd.grad(out, (q, k, v), dout))
+
+    if is_fake_mode():
+        return
+
+    def reference(dtype):
+        inputs = [x.detach().to(dtype).requires_grad_() for x in (q, k, v)]
+        outputs = []
+        for qi, ki, vi in zip(*(x.split(lengths) for x in inputs)):
+            qi = qi.transpose(0, 1)
+            ki, vi = (x.repeat_interleave(6 // nheads_kv, dim=1).transpose(0, 1) for x in (ki, vi))
+            scores = qi @ ki.transpose(-1, -2) / 8
+            mask = torch.ones(scores.shape[-2:], device="cuda", dtype=torch.bool).triu(1)
+            outputs.append((scores.masked_fill(mask, -torch.inf).softmax(-1) @ vi).transpose(0, 1))
+        result = torch.cat(outputs)
+        return (result, *torch.autograd.grad(result, inputs, dout.to(dtype)))
+
+    low_precision, high_precision = reference(torch.bfloat16), reference(torch.float64)
+    errors = {
+        name: ((value.double() - ref).abs().max().item(), (low.double() - ref).abs().max().item())
+        for name, value, low, ref in zip(("out", "dq", "dk", "dv"), actual, low_precision, high_precision)
+    }
+    # Allow for different accumulation and rounding orders, as in the existing attention tests.
+    for name, (error, baseline_error) in errors.items():
+        assert error <= 2 * baseline_error + 0.01, (name, errors)
 
 
 @pytest.mark.skipif(
@@ -94,6 +143,249 @@ def test_hd256_varlen_epilogue(seqlens, causal):
         total_k=total,
         causal=causal,
         mha_type="mqa",
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (10, 11),
+    reason="SM100/SM110-only test",
+)
+@pytest.mark.parametrize("mode", ("plain", "causal", "local"))
+@pytest.mark.parametrize("num_heads_q", (2, 8))
+@pytest.mark.parametrize("head_dim", (128, 256))
+@pytest.mark.parametrize("poison", ("q", "do", "both"))
+def test_varlen_backward_ignores_nan_padded_q_or_do(mode, num_heads_q, head_dim, poison):
+    torch.manual_seed(1234)
+    cu_seqlens_q = torch.tensor((0, 263, 526), device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.tensor((0, 256, 512), device="cuda", dtype=torch.int32)
+    q0 = torch.randn(640, num_heads_q, head_dim, device="cuda", dtype=torch.bfloat16)
+    k0 = torch.randn(512, 2, head_dim, device="cuda", dtype=torch.bfloat16)
+    v0 = torch.randn_like(k0)
+    grad_out = torch.randn_like(q0)
+
+    def backward(padded_q, padded_do):
+        q = q0.clone()
+        q[526:] = padded_q
+        q.requires_grad_()
+        k = k0.clone().requires_grad_()
+        v = v0.clone().requires_grad_()
+        grad = grad_out.clone()
+        grad[526:] = padded_do
+        out, _ = flash_attn_varlen_func(
+            q, k, v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=263,
+            max_seqlen_k=256,
+            causal=mode == "causal",
+            window_size=(64, 16) if mode == "local" else (None, None),
+        )
+        out.backward(grad)
+        return q.grad[:526], k.grad, v.grad
+
+    dq_zero, dk_zero, dv_zero = backward(0, 0)
+    dq_nan, dk_nan, dv_nan = backward(
+        float("nan") if poison in ("q", "both") else 0,
+        float("nan") if poison in ("do", "both") else 0,
+    )
+    assert torch.isfinite(dq_nan).all()
+    assert torch.isfinite(dk_nan).all()
+    assert torch.isfinite(dv_nan).all()
+    torch.testing.assert_close(dq_nan, dq_zero, rtol=0, atol=0)
+    torch.testing.assert_close(dk_nan, dk_zero, rtol=1e-2, atol=2e-3)
+    torch.testing.assert_close(dv_nan, dv_zero, rtol=1e-2, atol=2e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (10, 11),
+    reason="SM100/SM110-only test",
+)
+@pytest.mark.parametrize("packed", (False, True))
+@pytest.mark.parametrize("num_heads_q", (2, 8))
+def test_backward_seqused_q_ignores_nan_padding(packed, num_heads_q):
+    torch.manual_seed(1234)
+    lengths = (100, 256, 37, 200, 129)
+    batch, capacity, d = len(lengths), 256, 128
+    q = torch.randn(batch, capacity, num_heads_q, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch, capacity, 2, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    seqused_q = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    valid = torch.arange(capacity, device="cuda")[None, :] < seqused_q[:, None]
+    kwargs = dict(seqused_q=seqused_q, max_seqlen_q=capacity, max_seqlen_k=capacity)
+    if packed:
+        cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * capacity
+        kwargs.update(cu_seqlens_q=cu, cu_seqlens_k=cu)
+        q, k, v = (t.flatten(0, 1) for t in (q, k, v))
+        valid = valid.flatten()
+
+    out, lse = flash_attn_varlen_func(q, k, v, return_lse=True, **kwargs)
+    dout = torch.randn_like(out)
+
+    def backward(q_input, dout_input):
+        return _flash_attn_bwd(q_input, k, v, out, dout_input, lse, **kwargs)[:3]
+
+    reference = backward(q, dout)
+    for poison in ("q", "do", "both"):
+        q_nan, dout_nan = q.clone(), dout.clone()
+        if poison in ("q", "both"):
+            q_nan[~valid] = float("nan")
+        if poison in ("do", "both"):
+            dout_nan[~valid] = float("nan")
+        grads = backward(q_nan, dout_nan)
+        for name, got, want in zip(("dq", "dk", "dv"), grads, reference):
+            if name == "dq":
+                got, want = got[valid], want[valid]
+            assert torch.isfinite(got).all(), f"{poison}: {name} has NaN/Inf"
+            torch.testing.assert_close(got, want, rtol=1e-2, atol=2e-3)
+
+
+def _padded_cu_seqlens(lengths, capacity):
+    """cu_seqlens with `capacity` slots; unused trailing slots repeat the last offset."""
+    cu = torch.zeros(capacity + 1, dtype=torch.int32)
+    cu[1 : len(lengths) + 1] = torch.tensor(lengths).cumsum(0)
+    cu[len(lengths) + 1 :] = cu[len(lengths)]
+    return cu.cuda()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (10, 11),
+    reason="SM100/SM110-only test",
+)
+@pytest.mark.parametrize(
+    "lengths,capacity,heads,num_splits",
+    [
+        # fewer tiles than persistent CTAs; interior empty sequence; padded tail spans several
+        # 31-batch decoder groups
+        ((3000, 0, 517, 4096, 9), 100, (2, 1), 1),
+        # packed GQA, ~500 tiles: several dynamically claimed tiles per CTA
+        ((4096, 2048, 1024, 1024), 32, (16, 4), 1),
+        # split-KV with folded per-batch splits
+        ((2048, 0, 1024), 40, (4, 4), 3),
+    ],
+)
+def test_varlen_dynamic_scheduler_metadata_reuse(lengths, capacity, heads, num_splits):
+    """Reused scheduler metadata (DynamicPersistentVarlenScheduler) across unsynchronized calls:
+    the kernel resets the tile semaphore at exit."""
+    from flash_attn.cute.interface import get_scheduler_metadata
+
+    torch.manual_seed(0)
+    hq, hkv = heads
+    total = sum(lengths)
+    cu = _padded_cu_seqlens(lengths, capacity)
+    k = torch.randn(total, hkv, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    qs = [torch.randn(total, hq, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    kwargs = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=max(lengths),
+                  max_seqlen_k=max(lengths), causal=True, num_splits=num_splits)
+
+    def metadata():
+        return get_scheduler_metadata(max(lengths), max(lengths), hq, hkv, 128,
+                                      num_splits=num_splits, causal=True,
+                                      cu_seqlens_q=cu, cu_seqlens_k=cu)
+
+    refs = [flash_attn_varlen_func(q, k, v, scheduler_metadata=metadata(), **kwargs)[0]
+            for q in qs]
+    if num_splits == 1:  # same per-tile math as the single-tile scheduler
+        single_tile = flash_attn_varlen_func(qs[0], k, v, disable_scheduler_metadata=True, **kwargs)
+        assert torch.equal(refs[0], single_tile[0])
+    md = metadata()
+    assert md.tile_count_semaphore is not None
+    outs = [flash_attn_varlen_func(q, k, v, scheduler_metadata=md, **kwargs)[0] for q in qs]
+    for out, ref in zip(outs, refs):
+        assert torch.equal(out, ref)
+    assert md.tile_count_semaphore.item() == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (10, 11),
+    reason="SM100/SM110-only test",
+)
+def test_varlen_dynamic_scheduler_many_empty_slots():
+    """Request slots beyond the row count add no tiles, so the dynamic scheduler's tile bound
+    must not count them: one token in 131,072 slots with 128 heads is 128 tiles."""
+    from flash_attn.cute.prepare_scheduler import SchedulerMetadataTensorsTorch
+
+    torch.manual_seed(0)
+    q = torch.randn(1, 128, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 128, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    cu = _padded_cu_seqlens((1,), 1 << 17)
+    semaphore = torch.zeros(1, dtype=torch.int32, device="cuda")
+    md = SchedulerMetadataTensorsTorch(tile_count_semaphore=semaphore)
+    kwargs = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=1, max_seqlen_k=1, causal=True)
+    out = flash_attn_varlen_func(q, k, v, scheduler_metadata=md, **kwargs)[0]
+    assert torch.equal(out, flash_attn_varlen_func(q, k, v, **kwargs)[0])
+    assert semaphore.item() == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (10, 11),
+    reason="SM100/SM110-only test",
+)
+def test_varlen_dynamic_scheduler_caller_semaphore_graph_replay():
+    """The caller semaphore's initial zero fill is outside graph capture. Each replay must reset
+    it for the next replay, including when there is no work."""
+    from flash_attn.cute.prepare_scheduler import SchedulerMetadataTensorsTorch
+
+    torch.manual_seed(0)
+    capacity, slots = 2048, 32
+    q = torch.randn(capacity, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(capacity, 2, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    semaphore = torch.zeros(1, dtype=torch.int32, device="cuda")
+    md = SchedulerMetadataTensorsTorch(tile_count_semaphore=semaphore)
+    replays = [(1000, 0, 517, 9), (), (300, 1, 1, 1), ()]
+    cu = _padded_cu_seqlens(replays[0], slots)
+    kwargs = dict(max_seqlen_q=capacity, max_seqlen_k=capacity, causal=True, num_splits=1)
+
+    def step():
+        return flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, scheduler_metadata=md, **kwargs
+        )[0]
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        step()  # compile outside capture
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        static_out = step()
+    assert semaphore.item() == 0
+    for lengths in replays:
+        cu.copy_(_padded_cu_seqlens(lengths, slots))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert semaphore.item() == 0
+        total = sum(lengths)
+        if total:
+            real_cu = _padded_cu_seqlens(lengths, len(lengths))
+            ref = flash_attn_varlen_func(
+                q, k, v, cu_seqlens_q=real_cu, cu_seqlens_k=real_cu,
+                disable_scheduler_metadata=True, **kwargs,
+            )[0]
+            assert torch.equal(static_out[:total], ref[:total])
+
+
+def test_varlen_padded_cu_seqlens_tail():
+    """Padded cu_seqlens slots (repeating the last offset) do not change forward or backward."""
+    torch.manual_seed(0)
+    lengths = (700, 0, 1300, 64)
+    total = sum(lengths)
+    q = torch.randn(total, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(total, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    assert check_varlen_vs_torch_flash(
+        q, k, v,
+        cu_seqlens_q=_padded_cu_seqlens(lengths, 100),
+        cu_seqlens_k=_padded_cu_seqlens(lengths, 100),
+        total_q=total, total_k=total, causal=True, mha_type="gqa",
     )
 
 

@@ -55,6 +55,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.utils import ClcDynamicPersistentTileScheduler
 from cutlass._mlir.dialects import llvm
 
+from flash_attn.cute.compat import SmemAllocator, TmemAllocator
 from flash_attn.cute.pack_gqa import (
     pack_gqa_layout,
     qheads_first_tma_view,
@@ -97,34 +98,6 @@ def pair_barrier_sync(barrier_id: Int32, num_threads: cutlass.Constexpr[int]) ->
 class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
     # No spills at the ptxas default; -O2 measured 7-8% slower (4k / 16k sparse training).
     ptxas_options = ""
-    # dense: one token per tile (heads padded to 64) x 64 keys, and at least 4 of those key
-    # blocks per split: each split pays a Q load, a 128 KB fp32 O partial and its share of the
-    # combine (one block per split measured 30% slower than 32 splits at s_k = 8K, b = 1)
-    TILE_MN = (64, 64)
-    MIN_BLOCKS_PER_SPLIT = 4
-
-    @staticmethod
-    def can_implement(*, is_topk_gather, is_fp8, nheads_per_kv, num_head_kv, seqlen_q_hint) -> bool:
-        """1CTA MLA calls this mainloop serves (the rest run the 128-key mainloop): 16-bit,
-        <= 64 heads; sparse at any such head count; dense at 64 heads, or with fewer on decode
-        only -- padding the one-token tile wins there (1.07-1.30x over the 128-key mainloop)
-        but wastes 64 / H of the MMA work on prefill, where the 128-key mainloop packs several
-        tokens per tile (kb64 0.34-0.81x)."""
-        if is_fp8 or nheads_per_kv > 64:
-            return False
-        return is_topk_gather or nheads_per_kv == 64 or (num_head_kv == 1 and seqlen_q_hint == 1)
-
-    @staticmethod
-    def use_clc(*, is_topk_gather, seqlen_q_hint, clc_default) -> bool:
-        """Sparse: always. Dense: CLC measured +2-10% on prefill (many tiles per KV stream) and
-        neutral on decode; varlen without a max_seqlen_q hint counts as decode."""
-        if is_topk_gather:
-            return True
-        return seqlen_q_hint is not None and seqlen_q_hint > 1
-
-    @staticmethod
-    def use_s_ahead(*, is_fp8, seqlen_q_hint, nheads) -> bool:
-        return False  # the 128-key mainloop's fp8 schedule; kb64 always issues S ahead of PV
 
     def __init__(
         self,
@@ -537,7 +510,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             mQ_tma, mQv_tma = mQ, mQv
 
         # ==== MMAs (layout / descriptor providers of the .ws PTX helpers) ====
-        K, MN = tcgen05.OperandMajorMode.K, tcgen05.OperandMajorMode.MN
+        K, MN = cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN
         make_mma = sm100_utils.make_trivial_tiled_mma
         # fmt: off
         # physical stage / rope tile layouts (what the gather writes): an M=64 N=64 K-major op
@@ -832,7 +805,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             cute.make_layout(self.cluster_shape_mnk), (tiled_mma_Sd.thr_id.shape,)
         )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # ==== TMEM ====
@@ -840,7 +813,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             barrier_id=int(NamedBarrierFwdSm100_MLA2CTA.TmemPtr),
             num_threads=self.num_mma_threads + self.num_softmax_threads + self.num_epilogue_threads,
         )
-        tmem = cutlass.utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.mma_warp_id,
@@ -2201,7 +2174,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
 
                 self.sm_stats_barrier_full.arrive_and_wait()
                 row_sum = sRowSum[tidx % self.cta_tile_m, 0] + sRowSum[tidx % self.cta_tile_m, 1]
-                row_max = sRowMax[tidx % self.cta_tile_m, 0]
+                row_max_log2 = sRowMax[tidx % self.cta_tile_m, 0] * softmax_scale_log2
+                output_correction = Float32(1.0)
                 if const_expr(learnable_sink is not None):
                     # split-KV: only the first split owns the sink column (as in flash_fwd_sm100)
                     if const_expr(not self.is_split_kv) or split_idx == 0:
@@ -2213,17 +2187,13 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                             self.pack_gqa,
                             qhead_per_kvhead_valid=self.qhead_per_kvhead_valid,
                         )
-                        row_max, row_sum = apply_learnable_sink(
-                            row_max,
-                            row_sum,
-                            sink_val,
-                            softmax_scale_log2,
-                            max_offset=self.max_offset,
-                            empty_row_sum=float(2**self.max_offset),
+                        row_max_log2, row_sum, output_correction = apply_learnable_sink(
+                            row_max_log2, row_sum, sink_val
                         )
                 self.sm_stats_barrier_empty.arrive()
                 acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
                 scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0)
+                scale = scale * output_correction
                 # seqlen_k == 0 with TMA KV: the fully masked dummy block still loaded a KV tile, and
                 # P = 0 times a NaN V row is NaN (scaling by 0 would keep it): write zeros instead.
                 zero_O = seqlen.seqlen_k == 0 if const_expr(not self.use_cpasync_kv) else False
@@ -2231,7 +2201,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 if const_expr(mLSE is not None):
                     LN2 = math.log(2.0)
                     lse = (
-                        (row_max * softmax_scale_log2 + cute.math.log2(row_sum, fastmath=True)) * LN2
+                        (row_max_log2 + cute.math.log2(row_sum, fastmath=True)) * LN2
                         if not acc_O_mn_row_is_zero_or_nan
                         else -Float32.inf
                     )
@@ -2294,11 +2264,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                     consumer_states_O[split] = consumer_state_Oi
                 consumer_state_O0, consumer_state_O1 = consumer_states_O
             else:
-                # empty split: no O to reduce, but the combine kernel keys off LSE, so this split
-                # must be marked dead (O_partial is left unwritten)
-                if const_expr(mLSE is not None):
-                    self.store_lse(
-                        mLSE, seqlen, head_idx, batch_idx, split_idx, m_block, tidx, -Float32.inf
-                    )
+                if const_expr(self.is_split_kv and mLSE is not None):
+                    self.store_empty_split(mO, mLSE, learnable_sink, seqlen, head_idx, batch_idx, split_idx, m_block, tidx)
 
             work_tile = tile_scheduler.advance_to_next_work()
