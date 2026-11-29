@@ -1405,6 +1405,21 @@ class SwapABPolicy:
         """Whether SwapAB prepares per-sequence split counts and launches split-major."""
         return num_splits > 1 and self.per_sequence_splits(inputs)
 
+    def short_window_left(self, inputs: FwdHeuristicInputs) -> int | None:
+        """Return the left window bound if it spans at most ``split_min_blocks`` KV blocks.
+
+        The bound must hold even when the first visible key is not block-aligned.
+        Return None for unbounded or longer windows.
+        """
+        left = inputs.window_size_left
+        if (
+            inputs.local
+            and left is not None
+            and 0 <= left <= (self.split_min_blocks - 1) * self.tile_n
+        ):
+            return left
+        return None
+
     def select_num_splits(self, inputs: FwdHeuristicInputs) -> int:
         """Automatic split count; with per-sequence splits, the cap of the per-sequence counts."""
         seqlen_k = self.seqlen_k_capacity(inputs)
@@ -1414,6 +1429,12 @@ class SwapABPolicy:
             return 1
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
+            left = self.short_window_left(inputs)
+            if left is not None:
+                unsplit_ctas = min(inputs.total_q, inputs.batch_size) * inputs.num_heads_kv
+                if unsplit_ctas >= self.static_target_ctas(inputs):
+                    return 1
+                grid_splits = min(grid_splits, ceil_div(left + self.tile_n, self.tile_n))
             return max(1, min(self.max_splits, ceil_div(seqlen_k, self.tile_n), grid_splits))
         pow2_splits = 1 << (max(1, self.static_target_ctas(inputs) // bh).bit_length() - 1)
         return min(pow2_splits, self.max_splits, max(1, seqlen_k // self.min_tokens_per_split))
