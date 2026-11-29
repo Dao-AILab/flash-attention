@@ -951,46 +951,47 @@ class FlashAttentionBackwardSm90:
                     kv_desc_ptrs = desc_ptrs[:2]
                 if const_expr(self.ragged_q_tma):
                     q_desc_ptrs = desc_ptrs[-2:]
-                for atom, gmem_ptr in zip(atoms, tensormap_gmem):
-                    tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, 0)
-                tensormap_manager.fence_tensormap_initialization()
+                if const_expr(self.ragged_kv_tma):
+                    for atom, gmem_ptr in zip(kv_atoms, tensormap_gmem[:2]):
+                        tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, 0)
+                    tensormap_manager.fence_tensormap_initialization()
+            q_desc_initialized = False
             desc_batch_idx = Int32(-1)
+            q_desc_batch_idx = Int32(-1)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 n_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
-                if (
-                    const_expr(self.ragged_kv_tma or self.ragged_q_tma)
-                    and batch_idx != desc_batch_idx
-                ):
-                    desc_batch_idx = batch_idx
-                    kv_sources = ()
-                    q_sources = ()
-                    if const_expr(self.ragged_kv_tma):
-                        kv_end = cutlass.max(seqlen.offset_k + seqlen.seqlen_k, 1)
-                        kv_sources = ((mK_gmem, kv_end), (mV_gmem, kv_end))
-                    if const_expr(self.ragged_q_tma):
-                        # Zero P and dS cannot suppress NaNs in Q and dO during the dK/dV GEMMs.
-                        q_end = cutlass.max(seqlen.offset_q + seqlen.seqlen_q, 1)
-                        q_sources = ((mQ_gmem, q_end), (mdO_gmem, q_end))
-                    bounded = []
-                    for t, rows_end in kv_sources + q_sources:
-                        shape = list(t.shape)
-                        shape[0] = rows_end
-                        bounded.append(
-                            cute.make_tensor(
-                                t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
-                            )
+                m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
+                q_has_tail = False
+                if const_expr(self.ragged_q_tma):
+                    if const_expr(self.use_block_sparsity):
+                        q_has_tail = seqlen.seqlen_q % self.tile_m != 0
+                    else:
+                        # Local KV tiles can end their Q loop before the partial Q tile.
+                        q_has_tail = (
+                            m_block_min < m_block_max
+                            and m_block_max * self.tile_m > seqlen.seqlen_q
                         )
-                    tensormap_manager.update_tensormap(
-                        tuple(bounded), atoms, tensormap_gmem, 0, (None,) * len(atoms)
+                if const_expr(self.ragged_kv_tma) and batch_idx != desc_batch_idx:
+                    kv_end = cutlass.max(seqlen.offset_k + seqlen.seqlen_k, 1)
+                    self.update_load_tensormaps(
+                        tensormap_manager, tensormap_gmem[:2], kv_atoms, (mK_gmem, mV_gmem), kv_end
                     )
-                    for p in tensormap_gmem:
-                        tensormap_manager.fence_tensormap_update(p)
-                        cute.arch.inline_ptx(
-                            "prefetch.tensormap [{$r0}];", read_only_args=[p.toint()]
-                        )
+                    desc_batch_idx = batch_idx
+                if const_expr(self.ragged_q_tma) and q_has_tail and batch_idx != q_desc_batch_idx:
+                    # Zero P and dS cannot suppress NaNs in Q and dO during the dK/dV GEMMs.
+                    if not q_desc_initialized:
+                        for atom, gmem_ptr in zip(q_atoms, tensormap_gmem[-2:]):
+                            tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, 0)
+                        tensormap_manager.fence_tensormap_initialization()
+                        q_desc_initialized = True
+                    q_end = cutlass.max(seqlen.offset_q + seqlen.seqlen_q, 1)
+                    self.update_load_tensormaps(
+                        tensormap_manager, tensormap_gmem[-2:], q_atoms, (mQ_gmem, mdO_gmem), q_end
+                    )
+                    q_desc_batch_idx = batch_idx
                 head_idx_kv = (
                     head_idx
                     if const_expr(self.qhead_per_kvhead == 1)
@@ -1035,30 +1036,16 @@ class FlashAttentionBackwardSm90:
                     single_stage=True,
                     **({"tma_desc_ptr": kv_desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
                 )
-                load_Q, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_Q,
-                    0,
-                    cute.make_layout(1),
-                    gQ,
-                    sQ,
-                    **({"tma_desc_ptr": q_desc_ptrs[0]} if const_expr(self.ragged_q_tma) else {}),
+                load_Q = self.make_query_load(
+                    tma_atom_Q, gQ, sQ, pipeline_Q, q_desc_ptrs[0], q_has_tail
                 )
-                load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
-                load_dO, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_dO,
-                    0,
-                    cute.make_layout(1),
-                    gdO,
-                    sdO,
-                    **({"tma_desc_ptr": q_desc_ptrs[1]} if const_expr(self.ragged_q_tma) else {}),
+                load_dO = self.make_query_load(
+                    tma_atom_dO, gdO, sdO, pipeline_dO, q_desc_ptrs[1], q_has_tail
                 )
-                load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
                 load_LSE = copy_utils.cpasync_bulk_get_copy_fn(gLSE, sLSE)
                 load_LSE = copy_utils.tma_producer_copy_fn(load_LSE, pipeline_Q)
                 load_dPsum = copy_utils.cpasync_bulk_get_copy_fn(gdPsum, sdPsum)
                 load_dPsum = copy_utils.tma_producer_copy_fn(load_dPsum, pipeline_dO)
-
-                m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
 
                 if const_expr(not self.use_block_sparsity):
                     total_m_block_cnt = m_block_max - m_block_min
@@ -1145,6 +1132,36 @@ class FlashAttentionBackwardSm90:
                 tile_scheduler.prefetch_next_work()
                 tile_scheduler.advance_to_next_work()
                 work_tile = tile_scheduler.get_current_work()
+
+    @cute.jit
+    def update_load_tensormaps(self, manager, pointers, atoms, sources, rows_end):
+        bounded = []
+        for t in sources:
+            shape = (rows_end, *t.shape[1:])
+            bounded.append(cute.make_tensor(t.iterator, cute.make_layout(shape, stride=t.stride)))
+        manager.update_tensormap(tuple(bounded), atoms, pointers, 0, (None,) * len(atoms))
+        for pointer in pointers:
+            manager.fence_tensormap_update(pointer)
+            cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[pointer.toint()])
+
+    @cute.jit
+    def make_query_load(self, atom, src, dst, pipeline, descriptor, has_tail):
+        load, _, _ = copy_utils.tma_get_copy_fn(atom, 0, cute.make_layout(1), src, dst)
+        if const_expr(descriptor is not None):
+            bounded_load, _, _ = copy_utils.tma_get_copy_fn(
+                atom, 0, cute.make_layout(1), src, dst, tma_desc_ptr=descriptor
+            )
+            return partial(self.load_query_tile, load, bounded_load, has_tail, pipeline)
+        else:
+            return copy_utils.tma_producer_copy_fn(load, pipeline)
+
+    @cute.jit
+    def load_query_tile(self, load, bounded_load, has_tail, pipeline, m_block, producer_state):
+        barrier = pipeline.producer_get_barrier(producer_state)
+        if has_tail:
+            bounded_load(m_block, producer_state.index, tma_bar_ptr=barrier)
+        else:
+            load(m_block, producer_state.index, tma_bar_ptr=barrier)
 
     @cute.jit
     def apply_score_mod(
