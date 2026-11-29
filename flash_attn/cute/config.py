@@ -1358,7 +1358,11 @@ class SwapABPolicy:
         return num_splits > 1 and self.per_sequence_splits(inputs)
 
     def short_window_left(self, inputs: FwdHeuristicInputs) -> int | None:
-        # A single decode query reads left + 1 keys; allow for an unaligned first block.
+        """Return the left window bound if it spans at most ``split_min_blocks`` KV blocks.
+
+        The bound must hold even when the first visible key is not block-aligned.
+        Return None for unbounded or longer windows.
+        """
         left = inputs.window_size_left
         if (
             inputs.local
