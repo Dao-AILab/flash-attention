@@ -3535,7 +3535,7 @@ def test_flash_attn_paged_empty_kv_pool(page_size, seqused_k_zeros):
     assert torch.isneginf(lse).all()
 
 
-@pytest.mark.skipif(not IS_SM100, reason="SM100 paged KV (TMA pages)")
+@pytest.mark.skipif(not (IS_SM90 or IS_SM100), reason="SM90/SM100 paged KV")
 # Pages of 128 tokens also run on SwapAB decode; it does not support 64-token pages.
 @pytest.mark.parametrize(
     "d, page_size, backend",
@@ -3544,20 +3544,22 @@ def test_flash_attn_paged_empty_kv_pool(page_size, seqused_k_zeros):
 )
 @pytest.mark.parametrize("num_splits", [1, 3])
 @pytest.mark.parametrize("padding", ["unused_page_nan", "tail_finite_garbage"])
+@pytest.mark.parametrize("k_lens", [[70, 0, 130, 0], [0, 70, 0, 130]], ids=["b0_used", "b0_empty"])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_paged_padding_contract(
-    d, page_size, backend, num_splits, padding, monkeypatch
+    d, page_size, backend, num_splits, padding, k_lens, monkeypatch
 ):
     """The paged-KV padding contract (see test_flash_attn_mla_paged_padding_contract): rows past
     seqused_k in a partially used page may hold finite garbage; pages an entry does not use may
-    hold NaN, including the one a seqused_k = 0 entry's fully masked dummy tile loads. The output
+    hold NaN, including pages assigned to an empty entry. The output
     equals the run with zero padding, bitwise, and is 0 with LSE = -inf for empty entries."""
+    if IS_SM90 and (backend == "swapab" or num_splits > 1):
+        pytest.skip("SM90 supports only the standard backend with one split")
     if backend == "swapab":
         require_swapab(monkeypatch)
     else:
         monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", backend)
     device, dtype = "cuda", torch.bfloat16
-    k_lens = [70, 0, 130, 0]
     b, h, h_kv, cap = len(k_lens), 8, 2, 256
     pages_per = cap // page_size
     num_pages = b * pages_per + 1
