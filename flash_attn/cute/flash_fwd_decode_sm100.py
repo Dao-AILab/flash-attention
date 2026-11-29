@@ -1269,9 +1269,9 @@ class _SwapABCore:
                                         1,
                                         self.qk_acc_dtype,
                                         aux_data,
-                                        None,  # the guard keeps indices in bounds: no wrapping
                                         seqlen_info,
                                         constant_q_idx=0,
+                                        clamp_indices=False,  # decode guards the indices before this call
                                     )
                                 value = scores_r[gi, sm]
                                 keep = cutlass.Boolean(True)

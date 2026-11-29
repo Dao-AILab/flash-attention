@@ -1155,7 +1155,6 @@ class FlashAttentionBackwardSm90:
             self.vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info,
             constant_q_idx=None,
             qhead_per_kvhead=self.qhead_per_kvhead,

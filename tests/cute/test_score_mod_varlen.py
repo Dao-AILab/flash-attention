@@ -1,11 +1,18 @@
+import os
+from itertools import accumulate
+
+import cutlass
 import pytest
 import torch
+from cutlass import cute
 from torch.nn.attention.flex_attention import flex_attention
+from flash_attn.cute import utils
 from flash_attn.cute.interface import (
     _flash_attn_fwd,
     _flash_attn_bwd,
     flash_attn_varlen_func,
 )
+from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 from test_score_mod import _generate_block_kvcache
 from score_mod_definitions import (
     # TensorSSA-based score mods
@@ -86,6 +93,63 @@ from score_mod_definitions import (
 
 IS_SM90 = torch.cuda.get_device_capability()[0] == 9
 IS_SM100 = torch.cuda.get_device_capability()[0] == 10
+USE_FAKE_TENSOR = os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1"
+
+
+@cute.jit
+def record_score_mod_indices(score, batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+    (visited,) = aux_tensors
+    # Reserve bins for negative and oversized indices so even a bad index is safe to record.
+    last_bin = visited.shape[2] - 1
+    q_bin = cutlass.min(cutlass.max(q_idx[0] + 1, 0), last_bin)
+    k_bin = cutlass.min(cutlass.max(kv_idx[0] + 1, 0), last_bin)
+    utils.atomic_add_i32(1, utils.elem_pointer(visited, (batch[0], 0, q_bin)))
+    utils.atomic_add_i32(1, utils.elem_pointer(visited, (batch[0], 1, k_bin)))
+    return score
+
+
+@pytest.mark.skipif(torch.cuda.get_device_capability()[0] != 12, reason="SM12x forward kernel")
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_packed_varlen_score_mod_aux_indices_in_bounds():
+    q_lens, k_lens = (5, 17, 3), (8, 16, 0)
+    tile_padding = 256
+
+    def padded_tensor(total: int, fill: int) -> torch.Tensor:
+        # Expose the packed extent while backing the final sequence with a full tile of storage.
+        return torch.full((total + tile_padding, 1, 64), fill, device="cuda", dtype=torch.float16)[:total]
+
+    q = padded_tensor(sum(q_lens), 0)
+    k = padded_tensor(sum(k_lens), 0)
+    v = padded_tensor(sum(k_lens), 1)
+    v[k_lens[0] :] = 2
+    cu_q = torch.tensor(list(accumulate(q_lens, initial=0)), device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor(list(accumulate(k_lens, initial=0)), device="cuda", dtype=torch.int32)
+    visited = torch.zeros(len(q_lens), 2, tile_padding + 2, device="cuda", dtype=torch.int32)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        score_mod=record_score_mod_indices,
+        aux_tensors=[visited],
+        return_lse=True,
+    )
+    if is_fake_mode():
+        return
+
+    expected_visits = torch.zeros_like(visited, dtype=torch.bool)
+    for batch, (q_len, k_len) in enumerate(zip(q_lens, k_lens)):
+        if k_len:
+            expected_visits[batch, 0, 1 : q_len + 1] = True
+            expected_visits[batch, 1, 1 : k_len + 1] = True
+    torch.testing.assert_close(visited > 0, expected_visits)
+    # Uniform attention over power-of-two KV lengths gives exact outputs in FP16.
+    for actual, expected in zip(out.split(q_lens), (1, 2, 0)):
+        torch.testing.assert_close(actual, torch.full_like(actual, expected), rtol=0, atol=0)
+    assert torch.isneginf(lse[..., -q_lens[-1] :]).all()
+
 
 # =============================================================================
 # Test pairs
