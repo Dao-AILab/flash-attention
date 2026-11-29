@@ -619,11 +619,12 @@ def apply_score_mod_inner(
     vec_size: cutlass.Constexpr,
     qk_acc_dtype: cutlass.Constexpr,
     aux_data: AuxData,
-    fastdiv_mods,
     seqlen_info: SeqlenInfoQK,
     constant_q_idx: cutlass.Constexpr,
     qhead_per_kvhead: cutlass.Constexpr[int] = 1,
     transpose_indices: cutlass.Constexpr[bool] = False,
+    clamp_indices: cutlass.Constexpr[bool] = True,
+    valid=True,
 ):
     """Shared implementation for applying score modification.
 
@@ -638,7 +639,7 @@ def apply_score_mod_inner(
         qk_acc_dtype: Data type for accumulator
         aux_tensors: Optional aux_tensors for FlexAttention
         aux_scalars: Optional runtime scalar captures for FlexAttention
-        fastdiv_mods: Tuple of (seqlen_q_divmod, seqlen_k_divmod) bounding aux_tensors indices
+        clamp_indices: Bound auxiliary indices to the logical sequence unless the caller already guards them.
         seqlen_info: Sequence length info
         constant_q_idx: If provided, use this constant for all q_idx values
                         If None, compute q_idx per-element
@@ -666,6 +667,11 @@ def apply_score_mod_inner(
     # Handle q_idx based on whether it's constant
     q_idx_vec = cute.make_rmem_tensor(vec_size, cutlass.Int32)
 
+    if cutlass.const_expr(
+        constant_q_idx is not None and aux_data.tensors is not None and clamp_indices
+    ):
+        constant_q_idx = utils.clamp_index(constant_q_idx, seqlen_info.seqlen_q)
+
     # For Pack-GQA with non-constant q_idx, we need per-element head indices
     # since a thread may process multiple query head indices
     if cutlass.const_expr(qhead_per_kvhead > 1 and constant_q_idx is None):
@@ -684,17 +690,16 @@ def apply_score_mod_inner(
                 head_idx_vec[j] = head_idx * qhead_per_kvhead + head_offset
 
             # If we will do loads we clamp, in order to not read OOB
-            if cutlass.const_expr(aux_data.tensors is not None and fastdiv_mods is not None):
+            if cutlass.const_expr(aux_data.tensors is not None and clamp_indices):
                 if cutlass.const_expr(constant_q_idx is None):
-                    seqlen_q_divmod, seqlen_k_divmod = fastdiv_mods
                     q_idx_floored = floor_if_packed(
                         index_tensor[i + j][q_idx_pos], qhead_per_kvhead
                     )
-                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_q_divmod)
-                else:
-                    _, seqlen_k_divmod = fastdiv_mods
+                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_info.seqlen_q)
 
-                kv_idx_vec[j] = utils.clamp_index(index_tensor[i + j][kv_idx_pos], seqlen_k_divmod)
+                kv_idx_vec[j] = utils.clamp_index(
+                    index_tensor[i + j][kv_idx_pos], seqlen_info.seqlen_k
+                )
             else:
                 # No bounds checking - direct indexing
                 if constant_q_idx is None:
@@ -717,17 +722,18 @@ def apply_score_mod_inner(
         else:
             head_idx_ssa = utils.scalar_to_ssa(head_idx, cutlass.Int32).broadcast_to((vec_size,))
 
-        post_mod_scores = call_score_mod(
-            score_mod,
-            score_ssa,
-            batch_idx_ssa,
-            head_idx_ssa,
-            q_idx_ssa,
-            kv_idx_ssa,
-            seqlen_info,
-            aux_data,
-        )
-
+        post_mod_scores = cute.full_like(score_ssa, -Float32.inf)
+        if valid:
+            post_mod_scores = call_score_mod(
+                score_mod,
+                score_ssa,
+                batch_idx_ssa,
+                head_idx_ssa,
+                q_idx_ssa,
+                kv_idx_ssa,
+                seqlen_info,
+                aux_data,
+            )
         # Write back modified scores
         score_vec.store(post_mod_scores)
         for j in cutlass.range(vec_size, unroll_full=True):
@@ -810,11 +816,13 @@ def apply_score_mod_bwd_inner(
                     q_idx_floored = floor_if_packed(
                         index_tensor[i + j][q_idx_pos], qhead_per_kvhead
                     )
-                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_q_divmod)
+                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_q_divmod.divisor)
                 else:
                     _, seqlen_k_divmod = fastdiv_mods
 
-                kv_idx_vec[j] = utils.clamp_index(index_tensor[i + j][kv_idx_pos], seqlen_k_divmod)
+                kv_idx_vec[j] = utils.clamp_index(
+                    index_tensor[i + j][kv_idx_pos], seqlen_k_divmod.divisor
+                )
             else:
                 # No bounds checking - direct indexing
                 if constant_q_idx is None:
