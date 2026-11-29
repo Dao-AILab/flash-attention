@@ -720,12 +720,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(softmax_scale, self.score_mod)
-        fastdiv_mods = None
-        if const_expr(self.score_mod is not None):
-            fastdiv_mods = utils.compute_fastdiv_mods(
-                mQ, mK, self.qhead_per_kvhead, self.pack_gqa, aux_data.tensors, mPageTable
-            )
-
         self.kernel(
             mQ,
             mK,
@@ -758,7 +752,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             TileScheduler,
             blocksparse_tensors,
             aux_data,
-            fastdiv_mods,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -800,7 +793,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         TileScheduler: cutlass.Constexpr[Callable],
         blocksparse_tensors: Optional[BlockSparseTensors],
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=None,
     ):
         # Thread index, block index
         tidx, _, _ = cute.arch.thread_idx()
@@ -1001,7 +993,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                 head_idx=num_head,
                 m_block=m_block,
                 aux_data=aux_data,
-                fastdiv_mods=fastdiv_mods,
             )
 
             # ///////////////////////////////////////////////////////////////////////////////
@@ -1224,7 +1215,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         m_block: cutlass.Int32,
         seqlen: SeqlenInfoQK,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=None,
         mask_fn: Optional[Callable] = None,
         is_first_n_block: cutlass.Constexpr = False,
         check_inf: cutlass.Constexpr = True,
@@ -1276,18 +1266,19 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             A_in_regs=self.Q_in_regs,
         )
         if const_expr(score_mod is not None):
-            self.apply_score_mod(
-                mma_params.thr_mma_qk,
-                batch_idx,
-                head_idx,
-                m_block,
-                acc_S,
-                n_block,
-                softmax_scale=softmax.softmax_scale,
-                seqlen=seqlen,
-                aux_data=aux_data,
-                fastdiv_mods=fastdiv_mods,
-            )
+            # Empty sequences have no valid auxiliary index, even for padded score lanes.
+            if const_expr(aux_data.tensors is None) or (seqlen.seqlen_q > 0 and seqlen.seqlen_k > 0):
+                self.apply_score_mod(
+                    mma_params.thr_mma_qk,
+                    batch_idx,
+                    head_idx,
+                    m_block,
+                    acc_S,
+                    n_block,
+                    softmax_scale=softmax.softmax_scale,
+                    seqlen=seqlen,
+                    aux_data=aux_data,
+                )
 
         smem_pipe_write = self.advance_pipeline(smem_pipe_write) if const_expr(stages > 1) else 0
 
@@ -1336,7 +1327,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         softmax_scale,
         seqlen,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=None,
     ):
         # Prepare index tensor
         cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
@@ -1353,7 +1343,6 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             self.score_vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info=seqlen,
             constant_q_idx=None,
             qhead_per_kvhead=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
