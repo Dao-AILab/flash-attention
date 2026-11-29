@@ -9,7 +9,6 @@ from flash_attn.cute.config import (
     Sm100BwdRegisters,
     bwd_q_subtile_factor,
     config_kv_subtile_factor,
-    fit_sm90_bwd_tile_to_block_sparsity,
     select_bwd_config,
     validate_bwd_config,
 )
@@ -119,13 +118,16 @@ def legacy_bwd_policy(inputs: BwdHeuristicInputs) -> dict:
         )
     elif arch // 10 == 9:
         legacy = legacy_sm90_tile(head_dim, head_dim_v, causal, local, sparse_q)
-        if inputs.use_block_sparsity and block_size is not None:
-            # Not part of the frozen policy: the tile now follows an explicit sparse block size.
-            fields = {_CONFIG_FIELDS[k]: v for k, v in legacy.items()}
-            fields = fit_sm90_bwd_tile_to_block_sparsity(
-                dict(fields, num_threads=384), head_dim, head_dim_v, *block_size
-            )
-            legacy = {k: fields[_CONFIG_FIELDS[k]] for k in legacy}
+        # In this sweep only the explicit 64x64 sparse block needs a smaller tile.
+        # At hdim 256 the old sparse tile already fits.
+        if inputs.use_block_sparsity and block_size == (64, 64):
+            legacy.update({
+                (64, 64): dict(m=64, n=64, MSdP=2, NdKV=1, MdQ=1),
+                (96, 96): dict(n=64, SdP=False, dKV=True, NdKV=1),
+                (128, 128): dict(n=64, SdP=False, dKV=True, NdKV=1),
+                (192, 128): dict(n=64),
+                (256, 256): {},
+            }[head_dim, head_dim_v])
         legacy.update(
             V_in_regs=inputs.requested_V_in_regs,
             num_threads=384,
