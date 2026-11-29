@@ -624,6 +624,7 @@ def apply_score_mod_inner(
     qhead_per_kvhead: cutlass.Constexpr[int] = 1,
     transpose_indices: cutlass.Constexpr[bool] = False,
     clamp_indices: cutlass.Constexpr[bool] = True,
+    valid=True,
 ):
     """Shared implementation for applying score modification.
 
@@ -721,17 +722,18 @@ def apply_score_mod_inner(
         else:
             head_idx_ssa = utils.scalar_to_ssa(head_idx, cutlass.Int32).broadcast_to((vec_size,))
 
-        post_mod_scores = call_score_mod(
-            score_mod,
-            score_ssa,
-            batch_idx_ssa,
-            head_idx_ssa,
-            q_idx_ssa,
-            kv_idx_ssa,
-            seqlen_info,
-            aux_data,
-        )
-
+        post_mod_scores = cute.full_like(score_ssa, -Float32.inf)
+        if valid:
+            post_mod_scores = call_score_mod(
+                score_mod,
+                score_ssa,
+                batch_idx_ssa,
+                head_idx_ssa,
+                q_idx_ssa,
+                kv_idx_ssa,
+                seqlen_info,
+                aux_data,
+            )
         # Write back modified scores
         score_vec.store(post_mod_scores)
         for j in cutlass.range(vec_size, unroll_full=True):
