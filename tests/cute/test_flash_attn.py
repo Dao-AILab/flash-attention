@@ -3551,7 +3551,7 @@ def test_flash_attn_paged_padding_contract(
 ):
     """The paged-KV padding contract (see test_flash_attn_mla_paged_padding_contract): rows past
     seqused_k in a partially used page may hold finite garbage; pages an entry does not use may
-    hold NaN, including the one a seqused_k = 0 entry's fully masked dummy tile loads. The output
+    hold NaN, including pages assigned to an empty entry. The output
     equals the run with zero padding, bitwise, and is 0 with LSE = -inf for empty entries."""
     if IS_SM90 and (backend == "swapab" or num_splits > 1):
         pytest.skip("SM90 supports only the standard backend with one split")
