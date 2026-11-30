@@ -1,6 +1,7 @@
 """GQA / MQA decode (seqlen_q == 1, nheads > nheads_k) through every FA2 forward entry point, at batch sizes on
-both sides of the num_splits_heuristic fill threshold (batch * nheads_k >= 0.8 * 2 * num_SMs). FA2 packs the
-query heads into seqlen_q for this case (seqlenq_ngroups_swapped); none of tests/test_flash_attn.py reaches
+both sides of the num_splits_heuristic fill threshold (batch * nheads_k >= 0.8 * 2 * num_SMs) and of the split-KV
+kernel's 64-row block (64 and 128 query heads per KV head). FA2 packs the query heads into seqlen_q for this case
+(seqlenq_ngroups_swapped); none of tests/test_flash_attn.py reaches
 that packed path with flash_attn_func, and test_flash_attn_kvcache uses batch 2 only.
 
 Reference: grouped-query attention in fp32 without repeating K/V (out_ref) and the same in the input dtype
@@ -39,7 +40,7 @@ def ref_decode(q, k, v, key_padding_mask=None, softcap=0.0, upcast=True, reorder
 
 
 BATCH = [1, 48, 128, 256]
-HEADS = [(64, 8), (32, 1), (16, 2)]
+HEADS = [(64, 8), (32, 1), (16, 2), (64, 1), (128, 1)]
 HDIM = [64, 96, 128, 256]
 SEQLEN_K = [200, 1024, 3000]
 
