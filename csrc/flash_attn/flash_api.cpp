@@ -42,6 +42,19 @@ static_assert(std::is_trivially_copyable<at::PhiloxCudaState>::value,
               "the placement-new needs no matching delete");
 #endif
 
+inline void check_16b_aligned(const at::Tensor &t, const char *name) {
+    if (t.numel() == 0) { return; }
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
+                name, " data pointer must be 16-byte aligned");
+    const auto itemsize = t.element_size();
+    for (int i = 0; i < t.dim() - 1; ++i) {
+        if (t.size(i) > 1) {
+            TORCH_CHECK((t.stride(i) * itemsize) % 16 == 0,
+                        name, " stride(", i, ") must be 16-byte aligned");
+        }
+    }
+}
+
 void set_params_fprop(Flash_fwd_params &params,
                       // sizes
                       const size_t b,
@@ -75,6 +88,11 @@ void set_params_fprop(Flash_fwd_params &params,
     params = {};
 
     params.is_bf16 = q.dtype() == torch::kBFloat16;
+
+    check_16b_aligned(q, "q");
+    check_16b_aligned(k, "k");
+    check_16b_aligned(v, "v");
+    check_16b_aligned(out, "out");
 
     // Set the pointers and strides.
     params.q_ptr = q.data_ptr();
@@ -227,6 +245,11 @@ void set_params_dgrad(Flash_bwd_params &params,
                      softcap,
                      false, // seqlenq_ngroups_swapped
                      unpadded_lse);
+
+    check_16b_aligned(dout, "dout");
+    check_16b_aligned(dq, "dq");
+    check_16b_aligned(dk, "dk");
+    check_16b_aligned(dv, "dv");
 
     // Set the pointers and strides.
     params.do_ptr = dout.data_ptr();
@@ -1413,6 +1436,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
             k_padded = k;
             v_padded = v;
         }
+        check_16b_aligned(k_padded, "k");
+        check_16b_aligned(v_padded, "v");
         params.seqlen_knew = seqlen_knew;
         params.knew_ptr = k_padded.data_ptr();
         params.vnew_ptr = v_padded.data_ptr();

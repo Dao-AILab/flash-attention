@@ -24,8 +24,35 @@ else:
 
 # isort: on
 
+def _is_16b_aligned(x: torch.Tensor) -> Tuple[bool, bool]:
+    if x.numel() == 0 or x.ndim < 2 or x.dtype not in (torch.float16, torch.bfloat16):
+        return True, True
+    itemsize = x.element_size()
+    if (x.size(-1) * itemsize) % 16 != 0:
+        return True, True
+    aligned_offset = (x.storage_offset() * itemsize) % 16 == 0
+    if (
+        aligned_offset
+        and x.is_cuda
+        and not torch.compiler.is_compiling()
+        and not isinstance(x, torch._subclasses.FakeTensor)
+    ):
+        aligned_offset = x.data_ptr() % 16 == 0
+    aligned_strides = all(
+        (s * itemsize) % 16 == 0 for n, s in zip(x.shape[:-1], x.stride()[:-1]) if n > 1
+    )
+    return aligned_offset, aligned_strides
+
+
 def maybe_contiguous(x):
-    return x.contiguous() if x is not None and x.stride(-1) != 1 else x
+    if x is None:
+        return None
+    aligned_offset, aligned_strides = _is_16b_aligned(x)
+    if not aligned_offset:
+        return x.clone(memory_format=torch.contiguous_format)
+    if x.stride(-1) != 1 or not aligned_strides:
+        return x.contiguous()
+    return x
 
 
 def _get_block_size_n(device, head_dim, is_dropout, is_causal):
@@ -1594,6 +1621,8 @@ def flash_attn_with_kvcache(
     """
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
+    assert all(_is_16b_aligned(k_cache)), "k_cache pointer and non-singleton strides must be 16-byte aligned"
+    assert all(_is_16b_aligned(v_cache)), "v_cache pointer and non-singleton strides must be 16-byte aligned"
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)

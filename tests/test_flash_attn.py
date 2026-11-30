@@ -2997,3 +2997,67 @@ def test_flash_attn_varlen_paged_kv_lse_empty_blocks(d, dtype):
     assert lse.shape == lse_ref.shape
     torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_unaligned_stride_and_offset(d, dtype):
+    from flash_attn.flash_attn_interface import maybe_contiguous
+
+    torch.random.manual_seed(0)
+    device = "cuda"
+    batch_size, seqlen, nheads = 2, 16, 4
+
+    # 1. Non-16B-aligned head stride (sliced from width d + 2, so stride(-2) == d + 2).
+    q_buf = torch.randn(batch_size, seqlen, nheads, d + 2, device=device, dtype=dtype)
+    k_buf = torch.randn(batch_size, seqlen, nheads, d + 2, device=device, dtype=dtype)
+    v_buf = torch.randn(batch_size, seqlen, nheads, d + 2, device=device, dtype=dtype)
+    q = q_buf[..., :d].detach().requires_grad_(True)
+    k = k_buf[..., :d].detach().requires_grad_(True)
+    v = v_buf[..., :d].detach().requires_grad_(True)
+    q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
+    v_ref = v.detach().clone().requires_grad_(True)
+
+    out = flash_attn_func(q, k, v, causal=True)
+    out_ref, _ = attention_ref(q_ref, k_ref, v_ref, None, None, 0.0, causal=True)
+    g = torch.randn(batch_size, seqlen, nheads, d + 2, device=device, dtype=dtype)[..., :d]
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), g)
+    dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), g.contiguous())
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dq, dq_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dk, dk_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dv, dv_ref, atol=1e-2, rtol=1e-2)
+
+    # 2. +1-element storage offset view (is_contiguous() is True, but data_ptr() % 16 != 0).
+    numel = batch_size * seqlen * nheads * d
+    q_off = torch.randn(numel + 1, device=device, dtype=dtype)[1:].view(batch_size, seqlen, nheads, d).detach().requires_grad_(True)
+    k_off = torch.randn(numel + 1, device=device, dtype=dtype)[1:].view(batch_size, seqlen, nheads, d).detach().requires_grad_(True)
+    v_off = torch.randn(numel + 1, device=device, dtype=dtype)[1:].view(batch_size, seqlen, nheads, d).detach().requires_grad_(True)
+    assert q_off.is_contiguous() and q_off.data_ptr() % 16 != 0
+    q_off_ref = q_off.detach().clone(memory_format=torch.contiguous_format).requires_grad_(True)
+    k_off_ref = k_off.detach().clone(memory_format=torch.contiguous_format).requires_grad_(True)
+    v_off_ref = v_off.detach().clone(memory_format=torch.contiguous_format).requires_grad_(True)
+    out_off = flash_attn_func(q_off, k_off, v_off, causal=True)
+    out_off_ref, _ = attention_ref(q_off_ref, k_off_ref, v_off_ref, None, None, 0.0, causal=True)
+    g_off = torch.randn(numel + 1, device=device, dtype=dtype)[1:].view(batch_size, seqlen, nheads, d)
+    dq_off, dk_off, dv_off = torch.autograd.grad(out_off, (q_off, k_off, v_off), g_off)
+    dq_off_ref, dk_off_ref, dv_off_ref = torch.autograd.grad(
+        out_off_ref, (q_off_ref, k_off_ref, v_off_ref), g_off.clone(memory_format=torch.contiguous_format)
+    )
+    torch.testing.assert_close(out_off, out_off_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dq_off, dq_off_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dk_off, dk_off_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dv_off, dv_off_ref, atol=1e-2, rtol=1e-2)
+
+    # 3. Standard packed QKV slice remains zero-copy.
+    qkv = torch.randn(batch_size, seqlen, 3, nheads, d, device=device, dtype=dtype)
+    q_slice = qkv[:, :, 0]
+    assert maybe_contiguous(q_slice).data_ptr() == q_slice.data_ptr()
+
+    # 4. Unaligned k_cache raises cleanly instead of poisoning the CUDA context.
+    kc_unaligned = torch.randn(batch_size, seqlen, nheads, d + 2, device=device, dtype=dtype)[..., :d]
+    vc_aligned = torch.randn(batch_size, seqlen, nheads, d, device=device, dtype=dtype)
+    with pytest.raises((AssertionError, RuntimeError)):
+        flash_attn_with_kvcache(q_ref.detach(), kc_unaligned, vc_aligned)
+    torch.cuda.synchronize()
