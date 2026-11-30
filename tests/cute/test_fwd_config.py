@@ -1235,3 +1235,13 @@ def test_sm107_native_pv_schedule_follows_its_table(pv_normalizer, causal, head_
                     or other_config.sm_stats_early)
         with pytest.raises(ValueError, match="need sm_107 native MXFP8 PV"):
             validate_fwd_config(replace(other_config, sm_stats_early=True), other)
+
+
+@pytest.mark.parametrize("dims", [_HD128, _HD192], ids=["hd128", "hd192"])
+def test_block_sparse_noncausal_is_not_static_persistent(dims):
+    # A block mask (e.g. flex attention's causal block mask, which reaches FA4 as noncausal)
+    # gives Q tiles different amounts of work; an up-front static split would idle SMs.
+    dense = select_fwd_config(make_inputs(**dims))
+    sparse = select_fwd_config(make_inputs(use_block_sparsity=True, **dims))
+    assert dense.is_static_persistent
+    assert not sparse.is_static_persistent
