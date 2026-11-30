@@ -2383,8 +2383,7 @@ def _flash_attn_bwd(
     else:
         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
 
-    # Keep accumulator allocation, zeroing, and readback aligned with SM90's swapped MMA.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 32
+    hdim_multiple_of = config.hdim_multiple_of
     head_dim_rounded = (head_dim + hdim_multiple_of - 1) // hdim_multiple_of * hdim_multiple_of
 
     # Per-head scratch (dq_accum, dpsum, lse_log2, dQ_semaphore): a pack stores it per scratch
@@ -2683,6 +2682,7 @@ def _flash_attn_bwd(
                 PdS_stage=config.num_stages_PdS,
                 SdP_swapAB=config.SdP_swapAB,
                 dKV_swapAB=config.dKV_swapAB,
+                hdim_multiple_of=hdim_multiple_of,
                 dQ_swapAB=config.dQ_swapAB,
                 AtomLayoutMSdP=config.AtomLayoutMSdP,
                 AtomLayoutNdKV=config.AtomLayoutNdKV,

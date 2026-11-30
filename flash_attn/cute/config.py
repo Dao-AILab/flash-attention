@@ -2597,6 +2597,11 @@ class BwdConfig:
         return self.pack_factor > 1
 
     @property
+    def hdim_multiple_of(self) -> int:
+        """Backward head-tile alignment; swapped SM90 dK/dV uses the 64-row WGMMA axis."""
+        return 64 if self.dKV_swapAB else 32
+
+    @property
     def num_wg(self) -> int:
         """SM90 MMA warp groups; the producer warp group is the remaining 128 threads."""
         return self.num_threads // 128 - 1
@@ -3422,8 +3427,7 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
             f"{(config.num_stages_dO, config.num_stages_PdS)}"
         )
-    # Swapped dK/dV accumulators put head_dim on WGMMA's 64-row M axis.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 16
+    hdim_multiple_of = config.hdim_multiple_of
     tile_hdim = round_up(inputs.head_dim, hdim_multiple_of)
     tile_hdimv = round_up(inputs.head_dim_v, hdim_multiple_of)
     num_wg_dQ = 1 if config.dQ_single_wg else num_wg
