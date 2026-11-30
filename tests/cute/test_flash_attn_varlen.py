@@ -53,6 +53,37 @@ def test_varlen(
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires SM90 backward",
+)
+@pytest.mark.parametrize("head_dim", [72, 104])
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
+def test_sm90_varlen_backward_head_padding(head_dim):
+    torch.manual_seed(0)
+    cu = torch.tensor([0, 128, 384], device="cuda", dtype=torch.int32)
+    q, k, v = [
+        torch.randn(384, 2, head_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for _ in range(3)
+    ]
+    out, _ = flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=256, max_seqlen_k=256
+    )
+    dout = torch.randn_like(out)
+    (dq,) = torch.autograd.grad(out, q, dout)
+    if is_fake_mode():
+        return
+
+    q_ref, k_ref, v_ref = (x.detach().double() for x in (q, k, v))
+    q_ref.requires_grad_()
+    refs = []
+    for qi, ki, vi in zip(*(x.split([128, 256]) for x in (q_ref, k_ref, v_ref))):
+        scores = qi.transpose(0, 1) @ ki.permute(1, 2, 0) / head_dim**0.5
+        refs.append((scores.softmax(-1) @ vi.transpose(0, 1)).transpose(0, 1))
+    (dq_ref,) = torch.autograd.grad(torch.cat(refs), q_ref, dout.double())
+    torch.testing.assert_close(dq.double(), dq_ref, rtol=0.03, atol=0.01)
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
     reason="requires SM12x backward",
 )
@@ -153,7 +184,7 @@ def test_hd256_varlen_epilogue(seqlens, causal):
 )
 @pytest.mark.parametrize("mode", ("plain", "causal", "local"))
 @pytest.mark.parametrize("num_heads_q", (2, 8))
-@pytest.mark.parametrize("head_dim", (128, 256))
+@pytest.mark.parametrize("head_dim", (64, 128, 256))
 @pytest.mark.parametrize("poison", ("q", "do", "both"))
 def test_varlen_backward_ignores_nan_padded_q_or_do(mode, num_heads_q, head_dim, poison):
     torch.manual_seed(1234)

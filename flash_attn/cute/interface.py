@@ -278,9 +278,9 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
     """
     if mask_mod is not None:
         return False, False, window_size_left, window_size_right
-    if (window_size_left is not None and window_size_right is not None
-            and window_size_left < 0 and window_size_right < 0):
+    if window_size_left is not None and window_size_left < 0:
         window_size_left = None
+    if window_size_right is not None and window_size_right < 0:
         window_size_right = None
     if causal:
         window_size_right = 0
@@ -920,6 +920,7 @@ def _flash_attn_fwd(
     if qv is not None:
         assert arch // 10 in [10, 11], "only support Blackwell arch with qv"
     num_sms = get_num_sms_for_selection(device.index, arch)
+    auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
         config=config, pack_gqa=pack_gqa, arch=arch, num_sms=num_sms, dtype=q_dtype,
         head_dim=head_dim, head_dim_v=head_dim_v, num_heads=num_head, num_heads_kv=num_head_kv,
@@ -1115,6 +1116,7 @@ def _flash_attn_fwd(
             cluster_shape_m=cluster_shape_m,
             total_q=total_q if cu_seqlens_q is not None else None,
             use_clc_scheduler=config.use_clc_scheduler,
+            decode_window_left=SWAPAB.short_window_left(inputs) if use_swapab and auto_splits else None,
             **(SWAPAB.split_policy(head_dim) if use_swapab else {}),
         )
 
@@ -2381,8 +2383,7 @@ def _flash_attn_bwd(
     else:
         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
 
-    # Keep accumulator allocation, zeroing, and readback aligned with SM90's swapped MMA.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 32
+    hdim_multiple_of = config.hdim_multiple_of
     head_dim_rounded = (head_dim + hdim_multiple_of - 1) // hdim_multiple_of * hdim_multiple_of
 
     # Per-head scratch (dq_accum, dpsum, lse_log2, dQ_semaphore): a pack stores it per scratch
@@ -2681,6 +2682,7 @@ def _flash_attn_bwd(
                 PdS_stage=config.num_stages_PdS,
                 SdP_swapAB=config.SdP_swapAB,
                 dKV_swapAB=config.dKV_swapAB,
+                hdim_multiple_of=hdim_multiple_of,
                 dQ_swapAB=config.dQ_swapAB,
                 AtomLayoutMSdP=config.AtomLayoutMSdP,
                 AtomLayoutNdKV=config.AtomLayoutNdKV,
@@ -4404,6 +4406,7 @@ def _get_scheduler_metadata(
     use_clc_scheduler: bool = False,
     ctas_per_sm: int = 1,
     min_blocks_floor: Optional[Tuple[int, int]] = None,
+    decode_window_left: Optional[int] = None,
 ) -> SchedulerMetadataTensorsTorch:
     device = None
     for t in [cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k]:
@@ -4477,6 +4480,7 @@ def _get_scheduler_metadata(
             num_nheads_in_l2 is not None,
             tile_count_semaphore is not None,
             n_blocks_per_split is not None,
+            decode_window_left is not None,
             zfill_padded_output,
             ctas_per_sm,
             min_blocks_floor,
@@ -4545,6 +4549,7 @@ def _get_scheduler_metadata(
                 virtual_batch_idx_cute,
                 num_nheads_in_l2_cute,
                 n_blocks_per_split,
+                decode_window_left,
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
@@ -4568,6 +4573,7 @@ def _get_scheduler_metadata(
                 virtual_batch_idx,
                 num_nheads_in_l2,
                 n_blocks_per_split,
+                decode_window_left,
             )
     else:
         num_m_blocks = None

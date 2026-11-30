@@ -509,6 +509,14 @@ class FlashAttentionBackwardSm100:
         dKVaccum_order = AccumTileOrder.ROW_MAJOR if acc_m64 else AccumTileOrder.TMEM_FRAG_1CTA
         return dQaccum_order, dKVaccum_order
 
+    def _dkv_stage_ncol(self, tile_hdim: int) -> int:
+        """TMEM columns per load from one warpgroup's half of a padded dK or dV tile."""
+        ncol = math.gcd(32, tile_hdim // 2)
+        if self.use_2cta_instrs and self.dKV_postprocess and not self.acc_m64:
+            # The two warpgroups stage fp32 columns in one fp16/bf16 K or V tile.
+            ncol = min(ncol, tile_hdim // 4)
+        return ncol
+
     def _check_accum_tile_orders(self):
         """The reduce epilogues stream fixed-width column stages of a TMEM fragment with 1-D
         copies (dQacc_reduce, epilogue_dK_or_dV_reduce_ncol); check on sample coordinates that
@@ -554,10 +562,10 @@ class FlashAttentionBackwardSm100:
             assert self.dKVaccum_order == AccumTileOrder.TMEM_FRAG_1CTA
             # M=128 dK / dV: warpgroup w owns columns [w * hdim / 2, (w + 1) * hdim / 2) of
             # the tile_n rows as the flat block w * tile_n * hdim / 2, streamed as
-            # dK_reduce_ncol-column stages, thread t holding row t, 4 columns per copy.
+            # column stages, thread t holding row t, 4 columns per copy.
             assert self.tile_n == 128
-            ncol = self.dK_reduce_ncol
             for hd in (self.tile_hdim, self.tile_hdimv):
+                ncol = self._dkv_stage_ncol(hd)
                 layout = accum_tile_layout(self.dKVaccum_order, self.tile_n, hd)
                 for w in range(2):
                     for s in range(hd // 2 // ncol):
@@ -610,8 +618,6 @@ class FlashAttentionBackwardSm100:
         self.dQaccum_reduce_stage = self.tile_hdim // self.dQ_reduce_ncol
         self.dQaccum_reduce_stage_t2r = self.tile_hdim // self.dQ_reduce_ncol_t2r
         self.cluster_reduce_dQ = False and cute.size(self.cluster_shape_mn) > 1
-        # number of tma reduce adds for dKacc and dVacc epilogue (must divide hdim_per_wg)
-        self.dK_reduce_ncol = math.gcd(32, self.tile_hdim // 2)
         self._check_accum_tile_orders()
         # CTA group for MMA operations
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -790,14 +796,18 @@ class FlashAttentionBackwardSm100:
             self.tile_n,
             math.gcd(128 // (self.dk_dtype.width // 8), self.tile_hdimv // 2),  # 64 or 32
         )  # subtiles mma_tiler_dsq[:2] = mma_tiler_pdo[:2]
-        # headdim_64 gets 1 stage
+        if const_expr(self.dKV_postprocess and not self.acc_m64):
+            self.sdK_epi_tile = (self.tile_n, self._dkv_stage_ncol(self.tile_hdim))
+            self.sdV_epi_tile = (self.tile_n, self._dkv_stage_ncol(self.tile_hdimv))
         self.num_epi_stages = max(1, (self.tile_hdim // 2) // self.sdK_epi_tile[1])
         self.num_epi_stages_v = max(1, (self.tile_hdimv // 2) // self.sdV_epi_tile[1])
         self.sdK_flat_epi_tile = self.tile_n * (self.tile_hdim // 2) // self.num_epi_stages
         self.sdV_flat_epi_tile = self.tile_n * (self.tile_hdimv // 2) // self.num_epi_stages_v
         # fp32 staging of the dK / dV accumulate variant (dKV_postprocess); the direct-store
         # variant allocates sdO at this size as well (see sdO_alloc_bytes).
-        self.sdKV_accum_layout = cute.make_layout((self.tile_n * self.dK_reduce_ncol, 2))
+        self.sdV_accum_layout = cute.make_layout(
+            (self.tile_n * self._dkv_stage_ncol(self.tile_hdimv), 2)
+        )
         if const_expr(not self.dKV_postprocess):
             # One (tile_n, epi) stage per compute warpgroup; with the M=64 layout the whole CTA
             # stages the (tile_n, hdim) tile, i.e. hdim / epi stages (the same bytes for hdim 128).
@@ -819,8 +829,10 @@ class FlashAttentionBackwardSm100:
             self.sdK_layout = cute.make_layout((self.tile_n // 2) * self.tile_hdim)
             self.sdV_layout = cute.make_layout((self.tile_n // 2) * self.tile_hdimv)
         else:
-            # self.dK_reduce_ncol same for dV
-            self.sdK_layout = self.sdV_layout = self.sdKV_accum_layout
+            self.sdK_layout = cute.make_layout(
+                (self.tile_n * self._dkv_stage_ncol(self.tile_hdim), 2)
+            )
+            self.sdV_layout = self.sdV_accum_layout
 
     @cute.jit
     def __call__(
@@ -1137,7 +1149,6 @@ class FlashAttentionBackwardSm100:
         self.tma_copy_bytes["LSE"] = self.tile_m * Float32.width // 8
         self.tma_copy_bytes["dPsum"] = self.tile_m * Float32.width // 8
         self.tma_copy_bytes["dQ"] = self.tile_m * self.dQ_reduce_ncol * Float32.width // 8
-        self.tma_copy_bytes["dKacc"] = self.tile_n * self.dK_reduce_ncol * Float32.width // 8
         self.tma_copy_bytes["dS"] = cute.size_in_bytes(self.ds_dtype, self.sdS_layout)
         self.tma_copy_bytes["sdS_xchg"] = self.tma_copy_bytes["dS"] // 2  # Half of dS for exchange
 
@@ -1202,7 +1213,7 @@ class FlashAttentionBackwardSm100:
         # layout had sLSE / sdPsum / sdQaccum below it and ran 9-14% slower (measurements and a
         # microbenchmark in #3065). hdim 96 / 128 are above the line in both variants, and the
         # 2-CTA kernels stage dK / dV in sK / sV, so only the hdim 64 layout changes (+16 KiB).
-        sdO_layout_floor_bytes = cute.size_in_bytes(Float32, self.sdKV_accum_layout)
+        sdO_layout_floor_bytes = cute.size_in_bytes(Float32, self.sdV_accum_layout)
         sdO_alloc_bytes = max(
             cute.size_in_bytes(self.dv_dtype, self.sdV_layout),
             cute.size_in_bytes(self.do_dtype, self.sdO_layout),
@@ -5610,7 +5621,10 @@ class FlashAttentionBackwardSm100:
         if const_expr(not self.dKV_postprocess):
             sdKV = sdKV[None, None, wg_idx]  # (tile_n, 64) for bf16
         else:
-            sdKV = sdKV[None, wg_idx]  # (tile_n * 32) for fp32
+            sdKV = sdKV[None, wg_idx]
+            assert cute.size(sdKV) == flat_epi_tile, (
+                "dK/dV accumulation must stage exactly one destination tile per warpgroup"
+            )
 
         # (8, tile_n / 128, 64 / 8) = (8, 1, 8) or (4, tile_n * 32 / (128 * 4)) = (4, 8)
         tdKVsdKV_r2s = thr_copy_r2s_dKV.partition_D(sdKV)
@@ -5669,7 +5683,8 @@ class FlashAttentionBackwardSm100:
             )
 
         tmem_load_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.dK_reduce_ncol)), Float32
+            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self._dkv_stage_ncol(tile_hdim))),
+            Float32,
         )
 
         read_flag = const_expr(not deterministic_KV)
@@ -5735,7 +5750,7 @@ class FlashAttentionBackwardSm100:
                         copy_utils.cpasync_reduce_bulk_add_f32(
                             sdKV.iterator,
                             gdKV_epi[None, epi_stage].iterator,
-                            self.tma_copy_bytes["dKacc"],
+                            flat_epi_tile * Float32.width // 8,
                         )
                 if const_expr(epi_stage < num_epi_stages - 1):
                     cute.arch.cp_async_bulk_commit_group()

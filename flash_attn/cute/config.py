@@ -1405,6 +1405,21 @@ class SwapABPolicy:
         """Whether SwapAB prepares per-sequence split counts and launches split-major."""
         return num_splits > 1 and self.per_sequence_splits(inputs)
 
+    def short_window_left(self, inputs: FwdHeuristicInputs) -> int | None:
+        """Return the left window bound if it spans at most ``split_min_blocks`` KV blocks.
+
+        The bound must hold even when the first visible key is not block-aligned.
+        Return None for unbounded or longer windows.
+        """
+        left = inputs.window_size_left
+        if (
+            inputs.local
+            and left is not None
+            and 0 <= left <= (self.split_min_blocks - 1) * self.tile_n
+        ):
+            return left
+        return None
+
     def select_num_splits(self, inputs: FwdHeuristicInputs) -> int:
         """Automatic split count; with per-sequence splits, the cap of the per-sequence counts."""
         seqlen_k = self.seqlen_k_capacity(inputs)
@@ -1414,6 +1429,12 @@ class SwapABPolicy:
             return 1
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
+            left = self.short_window_left(inputs)
+            if left is not None:
+                unsplit_ctas = min(inputs.total_q, inputs.batch_size) * inputs.num_heads_kv
+                if unsplit_ctas >= self.static_target_ctas(inputs):
+                    return 1
+                grid_splits = min(grid_splits, ceil_div(left + self.tile_n, self.tile_n))
             return max(1, min(self.max_splits, ceil_div(seqlen_k, self.tile_n), grid_splits))
         pow2_splits = 1 << (max(1, self.static_target_ctas(inputs) // bh).bit_length() - 1)
         return min(pow2_splits, self.max_splits, max(1, seqlen_k // self.min_tokens_per_split))
@@ -2576,6 +2597,11 @@ class BwdConfig:
         return self.pack_factor > 1
 
     @property
+    def hdim_multiple_of(self) -> int:
+        """Backward head-tile alignment; swapped SM90 dK/dV uses the 64-row WGMMA axis."""
+        return 64 if self.dKV_swapAB else 32
+
+    @property
     def num_wg(self) -> int:
         """SM90 MMA warp groups; the producer warp group is the remaining 128 threads."""
         return self.num_threads // 128 - 1
@@ -3123,6 +3149,57 @@ def select_sm90_bwd_tile(
 # fmt: on
 
 
+def fit_sm90_bwd_tile_to_block_sparsity(
+    fields: dict,
+    head_dim: int,
+    head_dim_v: int,
+    sparse_block_size_q: int,
+    sparse_block_size_kv: int,
+) -> dict:
+    """Shrink the SM90 backward tile fields to fit explicit sparse blocks.
+
+    As in the forward, sparse Q blocks may span multiple M tiles but tile_n must match the
+    sparse KV block. A smaller tile_n changes which GEMM dimension can sit on WGMMA's 64-row
+    M axis, so the swap and atom-layout flags follow the tile. Unsupported sizes are rejected
+    by normalize_block_sparse_config_bwd.
+    """
+    tile_m = fields["tile_m"]
+    if sparse_block_size_q % 64 != 0:
+        return fields
+    if sparse_block_size_q % tile_m != 0:
+        tile_m = 64
+
+    updates = {}
+    tile_n = sparse_block_size_kv
+    if 32 <= tile_n < fields["tile_n"] and tile_n % 16 == 0:
+        num_wg = fields["num_threads"] // 128 - 1
+        split_channels = all(ceil_div(d, 64) % num_wg == 0 for d in (head_dim, head_dim_v))
+        if (
+            not split_channels
+            and tile_n % 64 == 0
+            and fields["SdP_swapAB"]
+            and not fields["dKV_swapAB"]
+        ):
+            # Keep keys on WGMMA's 64-row axis.
+            updates.update(AtomLayoutMSdP=num_wg * 64 // tile_n, AtomLayoutNdKV=tile_n // 64)
+        elif split_channels or tile_n % (16 * num_wg) == 0:
+            # With swapped dK/dV, split channels when possible. Splitting keys instead
+            # requires a multiple of 16 keys per warp group for correct dK/dV.
+            tile_m = 64
+            updates.update(
+                SdP_swapAB=False,
+                AtomLayoutMSdP=1,
+                dKV_swapAB=True,
+                AtomLayoutNdKV=1 if split_channels else num_wg,
+            )
+        else:
+            return fields
+        updates["tile_n"] = tile_n
+    if tile_m != fields["tile_m"]:
+        updates.update(tile_m=tile_m, dQ_swapAB=False, AtomLayoutMdQ=1)
+    return fields | updates if updates else fields
+
+
 def select_sm100_bwd_registers(
     inputs: BwdHeuristicInputs, *, use_2cta_instrs: bool
 ) -> Sm100BwdRegisters:
@@ -3196,6 +3273,14 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 V_in_regs=inputs.requested_V_in_regs,
                 spt=bwd_spt(inputs),
             )
+            if inputs.use_block_sparsity and inputs.sparse_block_size_kv is not None:
+                fields = fit_sm90_bwd_tile_to_block_sparsity(
+                    fields,
+                    inputs.head_dim,
+                    inputs.head_dim_v,
+                    bwd_sparse_q_block_size(inputs),
+                    inputs.sparse_block_size_kv,
+                )
             # Two MMA warp groups; with dQ_single_wg the one without dQ needs fewer registers.
             registers = (
                 Sm90BwdRegisters(mma=256, mma_no_dq=224, producer=24)
@@ -3342,8 +3427,7 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
             f"{(config.num_stages_dO, config.num_stages_PdS)}"
         )
-    # Swapped dK/dV accumulators put head_dim on WGMMA's 64-row M axis.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 16
+    hdim_multiple_of = config.hdim_multiple_of
     tile_hdim = round_up(inputs.head_dim, hdim_multiple_of)
     tile_hdimv = round_up(inputs.head_dim_v, hdim_multiple_of)
     num_wg_dQ = 1 if config.dQ_single_wg else num_wg
