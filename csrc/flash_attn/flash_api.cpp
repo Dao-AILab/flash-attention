@@ -3,6 +3,7 @@
  ******************************************************************************/
 
 // Include these 2 headers instead of torch/extension.h since we don't need all of the torch headers.
+#include <cstdint>
 #include <torch/python.h>
 #include <torch/nn/functional.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -26,6 +27,22 @@
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
 namespace FLASH_NAMESPACE {
+
+inline void check_16b_alignment(const at::Tensor &t, const char *name) {
+    if (t.numel() == 0) {
+        return;
+    }
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0,
+                name, " data pointer must be 16-byte aligned");
+    const int64_t elem_size = t.element_size();
+    for (int64_t d = 0; d + 1 < t.dim(); ++d) {
+        if (t.size(d) > 1) {
+            TORCH_CHECK((t.stride(d) * elem_size) % 16 == 0,
+                        name, " stride(", d, ") * element_size() must be 16-byte aligned, got stride ",
+                        t.stride(d), " with element_size ", elem_size);
+        }
+    }
+}
 
 #ifndef FLASHATTENTION_DISABLE_DROPOUT
 // Flash_fwd_params keeps philox state as an opaque uint64_t buffer (see flash.h) so the
@@ -404,6 +421,9 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    check_16b_alignment(q, "q");
+    check_16b_alignment(k, "k");
+    check_16b_alignment(v, "v");
 
     const auto sizes = q.sizes();
 
@@ -448,6 +468,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
         CHECK_DEVICE(out);
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
         CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size);
+        check_16b_alignment(out, "out");
         if (seqlenq_ngroups_swapped) {
             out = out.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2);
         }
@@ -600,6 +621,9 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    check_16b_alignment(q, "q");
+    check_16b_alignment(k, "k");
+    check_16b_alignment(v, "v");
     CHECK_CONTIGUOUS(cu_seqlens_q);
     CHECK_CONTIGUOUS(cu_seqlens_k);
 
@@ -671,6 +695,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
         CHECK_DEVICE(out);
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
         CHECK_SHAPE(out, sizes[0], sizes[1], head_size);
+        check_16b_alignment(out, "out");
         if (seqlenq_ngroups_swapped) {
             out = out.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2).reshape({batch_size * ngroups, num_heads_k, head_size});
         }
@@ -859,6 +884,11 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
     TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
     TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+    check_16b_alignment(q, "q");
+    check_16b_alignment(k, "k");
+    check_16b_alignment(v, "v");
+    check_16b_alignment(out, "out");
+    check_16b_alignment(dout, "dout");
 
     const auto sizes = q.sizes();
 
@@ -896,6 +926,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
         CHECK_DEVICE(dq);
         TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
         CHECK_SHAPE(dq, batch_size, seqlen_q, num_heads, head_size);
+        check_16b_alignment(dq, "dq");
     } else {
         dq = torch::empty_like(q);
     }
@@ -905,6 +936,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
         CHECK_DEVICE(dk);
         TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
         CHECK_SHAPE(dk, batch_size, seqlen_k, num_heads_k, head_size);
+        check_16b_alignment(dk, "dk");
     } else {
         dk = torch::empty_like(k);
     }
@@ -914,6 +946,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
         CHECK_DEVICE(dv);
         TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
         CHECK_SHAPE(dv, batch_size, seqlen_k, num_heads_k, head_size);
+        check_16b_alignment(dv, "dv");
     } else {
         dv = torch::empty_like(v);
     }
@@ -1077,6 +1110,11 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
     TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+    check_16b_alignment(q, "q");
+    check_16b_alignment(k, "k");
+    check_16b_alignment(v, "v");
+    check_16b_alignment(out, "out");
+    check_16b_alignment(dout, "dout");
     CHECK_CONTIGUOUS(cu_seqlens_q);
     CHECK_CONTIGUOUS(cu_seqlens_k);
 
@@ -1117,6 +1155,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         CHECK_DEVICE(dq);
         TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
         CHECK_SHAPE(dq, total_q, num_heads, head_size);
+        check_16b_alignment(dq, "dq");
     } else {
         dq = torch::empty_like(q);
     }
@@ -1126,6 +1165,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         CHECK_DEVICE(dk);
         TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
         CHECK_SHAPE(dk, total_k, num_heads_k, head_size);
+        check_16b_alignment(dk, "dk");
     } else {
         dk = torch::empty_like(k);
     }
@@ -1135,6 +1175,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         CHECK_DEVICE(dv);
         TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
         CHECK_SHAPE(dv, total_k, num_heads_k, head_size);
+        check_16b_alignment(dv, "dv");
     } else {
         dv = torch::empty_like(v);
     }
@@ -1352,6 +1393,9 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         kcache_padded = kcache;
         vcache_padded = vcache;
     }
+    check_16b_alignment(q_padded, "q");
+    check_16b_alignment(kcache_padded, "kcache");
+    check_16b_alignment(vcache_padded, "vcache");
 
     at::Tensor out;
     if (out_.has_value()) {
@@ -1361,6 +1405,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
         CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_og);
         if (head_size_og % 8 != 0) { out = torch::empty_like(q_padded); }
+        check_16b_alignment(out, "out");
     } else {
         out = torch::empty_like(q_padded);
     }
@@ -1417,6 +1462,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
             k_padded = k;
             v_padded = v;
         }
+        check_16b_alignment(k_padded, "k");
+        check_16b_alignment(v_padded, "v");
         params.seqlen_knew = seqlen_knew;
         params.knew_ptr = k_padded.data_ptr();
         params.vnew_ptr = v_padded.data_ptr();
