@@ -3172,8 +3172,8 @@ def fit_sm90_bwd_tile_to_block_sparsity(
     updates = {}
     tile_n = sparse_block_size_kv
     if head_dim == 192 and head_dim_v <= 128 and tile_n == 128:
-        # Widen the tuned N96 tile to match the metadata; drop a dO stage if needed for SMEM.
-        updates.update(tile_n=128, num_stages_dO=2 if head_dim_v <= 96 else 1)
+        # Swapped dK/dV pads V to 64 channels; two dO stages fit only at the first width.
+        updates.update(tile_n=128, num_stages_dO=2 if head_dim_v <= 64 else 1)
     elif 32 <= tile_n < fields["tile_n"] and tile_n % 16 == 0:
         num_wg = fields["num_threads"] // 128 - 1
         split_channels = all(ceil_div(d, 64) % num_wg == 0 for d in (head_dim, head_dim_v))

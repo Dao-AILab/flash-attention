@@ -1813,14 +1813,15 @@ def run_flex_reference_bwd(q, k, v, block_mask, grad_out, dtype=None):
 
 
 @pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90-only test")
-def test_sm90_block_sparse_bwd_hdim192_hdimv128():
+@pytest.mark.parametrize("headdim_v", [64, 96, 128])
+def test_sm90_block_sparse_bwd_hdim192_kv128(headdim_v):
     _run_mask_test(
         seqlen_q=257,
         seqlen_k=257,
         nheads=2,
         kv_mode="mha",
         headdim=192,
-        headdim_v=128,
+        headdim_v=headdim_v,
         dtype=torch.bfloat16,
         mask_name="causal",
         window_size=None,
