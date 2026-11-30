@@ -891,7 +891,16 @@ def can_use_static_persistent(
     """Whether static persistence supports this tile mapping."""
     if num_splits > 1 or use_clc_scheduler or inputs.has_varlen_q_semaphore:
         return False
-    dense_noncausal = not inputs.causal and not inputs.local and not inputs.is_varlen_q
+    # Block-sparse work per Q tile varies with the mask (a causal block mask is a triangle),
+    # so a static up-front tile split leaves SMs idle at the tail, and any SM held by a
+    # concurrent kernel (e.g. an NCCL collective) delays its whole share of tiles. Only
+    # truly dense noncausal calls have uniform tiles.
+    dense_noncausal = (
+        not inputs.causal
+        and not inputs.local
+        and not inputs.is_varlen_q
+        and not inputs.use_block_sparsity
+    )
     single_m_block = (
         inputs.packed_max_seqlen_q <= q_stage * tile_m
         and (not inputs.has_cu_seqlens_q or inputs.has_max_seqlen_q_hint)
