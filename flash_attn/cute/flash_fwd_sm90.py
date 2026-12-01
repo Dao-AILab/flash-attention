@@ -730,28 +730,29 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 # if work_tile.is_valid_tile:
                 m_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
-                if const_expr(self.ragged_tma_V) and batch_idx != v_desc_batch_idx:
-                    # Shrink the rows extent (mode 0) of V to this sequence's end: packed
-                    # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
-                    v_desc_batch_idx = batch_idx
-                    v_rows_end = (
-                        seqlen.offset_k + seqlen.seqlen_k
-                        if const_expr(seqlen.has_cu_seqlens_k)
-                        else seqlen.seqlen_k
-                    )
-                    v_rows_end = cutlass.max(v_rows_end, 1)
-                    v_shape = list(mV_gmem.shape)
-                    v_shape[0] = v_rows_end
-                    mV_bounded = cute.make_tensor(
-                        mV_gmem.iterator, cute.make_layout(tuple(v_shape), stride=mV_gmem.stride)
-                    )
-                    tensormap_manager.update_tensormap(
-                        (mV_bounded,), (tma_atom_V,), (tensormap_V_gmem,), 0, (None,)
-                    )
-                    tensormap_manager.fence_tensormap_update(tensormap_V_gmem)
-                    cute.arch.inline_ptx(
-                        "prefetch.tensormap [{$r0}];", read_only_args=[tensormap_V_gmem.toint()]
-                    )
+                if const_expr(self.ragged_tma_V):
+                    if batch_idx != v_desc_batch_idx:
+                        # Shrink the rows extent (mode 0) of V to this sequence's end: packed
+                        # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
+                        v_desc_batch_idx = batch_idx
+                        v_rows_end = (
+                            seqlen.offset_k + seqlen.seqlen_k
+                            if const_expr(seqlen.has_cu_seqlens_k)
+                            else seqlen.seqlen_k
+                        )
+                        v_rows_end = cutlass.max(v_rows_end, 1)
+                        v_shape = list(mV_gmem.shape)
+                        v_shape[0] = v_rows_end
+                        mV_bounded = cute.make_tensor(
+                            mV_gmem.iterator, cute.make_layout(tuple(v_shape), stride=mV_gmem.stride)
+                        )
+                        tensormap_manager.update_tensormap(
+                            (mV_bounded,), (tma_atom_V,), (tensormap_V_gmem,), 0, (None,)
+                        )
+                        tensormap_manager.fence_tensormap_update(tensormap_V_gmem)
+                        cute.arch.inline_ptx(
+                            "prefetch.tensormap [{$r0}];", read_only_args=[tensormap_V_gmem.toint()]
+                        )
                 mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
                 head_idx_kv = (
                     head_idx // self.qhead_per_kvhead if const_expr(not self.pack_gqa) else head_idx
