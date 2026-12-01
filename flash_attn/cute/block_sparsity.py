@@ -49,6 +49,43 @@ class BlockSparseTensorsTorch(NamedTuple):
     spt: bool | None = None
 
 
+class Sm90BlockSparseBwdSchedule:
+    """Prepare a reusable KV workload order for fixed-length SM90 MHA backward.
+
+    Pass this object as `block_sparse_tensors_bwd` to `flash_attn_func`.
+    Prepare a new schedule when the backward mask counts or batch/head shape
+    change. Construct it before CUDA Graph capture to amortize the sort.
+    """
+
+    def __init__(
+        self, tensors: BlockSparseTensorsTorch, *, batch_size: int, num_heads: int
+    ):
+        partial = tensors.mask_block_cnt
+        full = tensors.full_block_cnt
+        if partial.ndim != 3 or (
+            full is not None
+            and (full.ndim != 3 or full.device != partial.device or full.shape[-1] != partial.shape[-1])
+        ):
+            raise ValueError("Expected backward sparse counts shaped (batch, heads, KV tiles)")
+        # Partial and full counts can broadcast independently across batch and heads.
+        workload = partial.expand(batch_size, num_heads, -1).sum(dim=(0, 1), dtype=torch.int64)
+        if full is not None:
+            workload += full.expand(batch_size, num_heads, -1).sum(dim=(0, 1), dtype=torch.int64)
+        self._kv_tile_order = workload.argsort(descending=True, stable=True).to(torch.int32)
+        self._tensors = tensors
+        self._batch_size = batch_size
+        self._num_heads = num_heads
+
+    def _get_order(self, *, batch_size: int, num_heads: int, num_tiles: int, device: torch.device):
+        if (
+            (batch_size, num_heads) != (self._batch_size, self._num_heads)
+            or self._kv_tile_order.shape != (num_tiles,)
+            or self._kv_tile_order.device != device
+        ):
+            raise ValueError("SM90 backward schedule must match the batch, heads, KV tiles, and device")
+        return self._kv_tile_order
+
+
 def _ordered_to_dense_simple(
     num_blocks: torch.Tensor,
     indices: torch.Tensor,

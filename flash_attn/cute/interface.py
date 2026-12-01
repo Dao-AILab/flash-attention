@@ -90,6 +90,7 @@ from flash_attn.cute.flash_bwd_mla_dk_sm100 import dKGemmKernel
 from flash_attn.cute.utils import AuxData
 from flash_attn.cute.block_sparsity import (
     BlockSparseTensorsTorch,
+    Sm90BlockSparseBwdSchedule,
     get_sparse_q_block_size,
     to_cute_block_sparse_tensors,
     normalize_block_sparse_config,
@@ -2136,7 +2137,7 @@ def _flash_attn_bwd(
     mask_mod: Optional[Callable] = None,
     aux_tensors: Optional[list[torch.Tensor]] = None,
     aux_scalars: Optional[tuple] = None,
-    block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
+    block_sparse_tensors: BlockSparseTensorsTorch | Sm90BlockSparseBwdSchedule | None = None,
     dlse: Optional[torch.Tensor] = None,
     learnable_sink: Optional[torch.Tensor] = None,
     *,
@@ -2151,6 +2152,10 @@ def _flash_attn_bwd(
     fake_mode = is_fake_mode()
     arch = _get_device_arch()
     assert arch // 10 in [9, 10, 11, 12], "Unsupported compute capability. Supported: 9.x, 10.x, 11.x, 12.x"
+    sparse_bwd_schedule = None
+    if isinstance(block_sparse_tensors, Sm90BlockSparseBwdSchedule):
+        sparse_bwd_schedule = block_sparse_tensors
+        block_sparse_tensors = sparse_bwd_schedule._tensors
     if block_sparse_tensors is not None:
         assert (
             cu_seqlens_q is None
@@ -2523,6 +2528,7 @@ def _flash_attn_bwd(
 
     block_sparse_broadcast_pattern = None
     normalized_block_sparse_tensors = None
+    bwd_kv_tile_order = None
     if use_block_sparsity:
         (
             normalized_block_sparse_tensors,
@@ -2537,6 +2543,16 @@ def _flash_attn_bwd(
             q_subtile_factor=q_subtile_factor,
             kv_subtile_factor=kv_subtile_factor,
         )
+        if (
+            sparse_bwd_schedule is not None
+            and arch // 10 == 9
+            and not deterministic
+            and num_head == num_head_kv
+            and num_n_blocks <= 65535
+        ):
+            bwd_kv_tile_order = sparse_bwd_schedule._get_order(
+                batch_size=batch_size, num_heads=num_head, num_tiles=num_n_blocks, device=device
+            )
         if deterministic:
             if normalized_block_sparse_tensors.dq_write_order is None:
                 raise ValueError(
@@ -2613,7 +2629,7 @@ def _flash_attn_bwd(
             + (4 if cu_seqlens_q is not None or seqused_q is not None else 0)
         )
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
-    compile_key = compile_key + (bwd_tensormap_workspace is not None,)
+    compile_key = compile_key + (bwd_tensormap_workspace is not None, bwd_kv_tile_order is not None)
     compiled_bwd = _flash_attn_bwd.compile_cache.get(compile_key)
     if compiled_bwd is None:
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -2761,6 +2777,12 @@ def _flash_attn_bwd(
                 if bwd_tensormap_workspace is not None
                 else None
             )
+        if arch // 10 == 9:
+            compile_args.append(
+                to_cute_tensor(bwd_kv_tile_order, assumed_align=4)
+                if bwd_kv_tile_order is not None
+                else None
+            )
         compile_args.append(current_stream)
 
         # TODO: check @can_implement
@@ -2804,6 +2826,8 @@ def _flash_attn_bwd(
         ]
         if arch // 10 in [9, 10, 11]:
             call_args.append(bwd_tensormap_workspace)
+        if arch // 10 == 9:
+            call_args.append(bwd_kv_tile_order)
         compiled_bwd(*call_args)
     # Postprocess: convert dq_accum from float32 to dq in bf16/fp16
     if arch // 10 == 9:
@@ -3506,7 +3530,7 @@ class FlashAttnFunc(torch.autograd.Function):
         aux_tensors: Optional[list] = None,
         aux_scalars: Optional[tuple] = None,
         block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
-        block_sparse_tensors_bwd: Optional[BlockSparseTensorsTorch] = None,
+        block_sparse_tensors_bwd: BlockSparseTensorsTorch | Sm90BlockSparseBwdSchedule | None = None,
         return_lse: bool = False,
         gather_bwd_recompute_p: bool = False,
         gather_bwd_token_chunk: Optional[int] = None,
@@ -3885,7 +3909,7 @@ def flash_attn_func(
     aux_tensors: Optional[list] = None,
     aux_scalars: Optional[tuple] = None,
     block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
-    block_sparse_tensors_bwd: Optional[BlockSparseTensorsTorch] = None,
+    block_sparse_tensors_bwd: BlockSparseTensorsTorch | Sm90BlockSparseBwdSchedule | None = None,
     return_lse: bool = False,
     gather_bwd_recompute_p: bool = False,
     gather_bwd_token_chunk: Optional[int] = None,
@@ -3893,6 +3917,9 @@ def flash_attn_func(
     scales: TensorwiseScales | BlockScales | None = None,
 ):
     """Compute attention.
+
+    Wrap `block_sparse_tensors_bwd` in `Sm90BlockSparseBwdSchedule` to opt into
+    workload ordering for fixed-length nondeterministic SM90 MHA backward.
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
