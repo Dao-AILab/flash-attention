@@ -259,6 +259,50 @@ def test_flash_attn_sm120_num_splits(num_splits):
         flash_attn_func(q, k, v, num_splits=3)
 
 
+@pytest.mark.skipif(not IS_SM120, reason="SM120-only fp16-accumulate backward")
+@pytest.mark.parametrize("fp16_acc_mode", ["1", "2"], ids=["fp32_s", "split_fp16_s"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("nheads_kv", [4, 2], ids=["mha", "gqa"])
+@pytest.mark.parametrize("dout_scale", [1.0, 1e-7], ids=["unit_do", "tiny_do"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm120_bwd_fp16_acc(
+    fp16_acc_mode, dtype, causal, nheads_kv, dout_scale, monkeypatch
+):
+    from flash_attn.cute import utils
+
+    monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", fp16_acc_mode)
+    utils._get_bwd_fp16_acc_override.cache_clear()
+    try:
+        torch.manual_seed(0)
+        q = torch.randn(2, 130, 4, 128, device="cuda", dtype=dtype, requires_grad=True)
+        k = torch.randn(2, 130, nheads_kv, 128, device="cuda", dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        out, _ = flash_attn_func(q, k, v, causal=causal)
+        dout = torch.randn_like(out) * dout_scale
+        grads = torch.autograd.grad(out, (q, k, v), dout)
+        if is_fake_mode():
+            return
+        q_ref = q.detach().float().requires_grad_()
+        k_ref = k.detach().float().requires_grad_()
+        v_ref = v.detach().float().requires_grad_()
+        out_ref = torch.nn.functional.scaled_dot_product_attention(
+            q_ref.transpose(1, 2),
+            k_ref.transpose(1, 2),
+            v_ref.transpose(1, 2),
+            is_causal=causal,
+            enable_gqa=(nheads_kv != 4),
+        ).transpose(1, 2)
+        grads_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), dout.float())
+        for g, g_ref in zip(grads, grads_ref, strict=True):
+            torch.testing.assert_close(
+                g.float(), g_ref, atol=0.05 * dout_scale, rtol=0.05
+            )
+    finally:
+        monkeypatch.delenv("FLASH_ATTENTION_BWD_FP16_ACC", raising=False)
+        utils._get_bwd_fp16_acc_override.cache_clear()
+
+
 @pytest.mark.skipif(
     torch.cuda.get_device_capability()[0] not in [10, 11] or USE_FAKE_TENSOR,
     reason="SM100/SM110 runtime layout-cache test",
