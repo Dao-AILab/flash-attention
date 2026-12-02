@@ -650,6 +650,7 @@ def _flash_attn_fwd(
     gather_bwd_recompute_p: bool = False,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
+    reverse_q_tiles: bool | None = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -1254,6 +1255,26 @@ def _flash_attn_fwd(
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
 
+    if reverse_q_tiles is None:
+        reverse_q_tiles = os.getenv("FLASH_ATTENTION_SM90_FWD_REVERSE_Q_TILES") == "1"
+    reverse_q_tiles = (
+        reverse_q_tiles
+        and arch // 10 == 9
+        and use_block_sparsity
+        and not causal
+        and not local
+        and q is not None
+        and qv is None
+        and page_table is None
+        and cu_seqlens_q is None
+        and cu_seqlens_k is None
+        and seqused_q is None
+        and seqused_k is None
+        and not config.pack_gqa
+        and num_splits == 1
+        and q.shape[1] <= 65535 * config.tile_m
+    )
+
     compile_key = (
         # use_dynamic_varlen only decides who allocates the semaphore, whose presence is keyed
         # below: a routed call and one passing its own semaphore share a kernel when their
@@ -1315,6 +1336,8 @@ def _flash_attn_fwd(
         fa_logging.get_fa_log_level(),
         tensormap_workspace is not None,
     )
+    if reverse_q_tiles:
+        compile_key += ("reverse_q_tiles",)
 
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
@@ -1444,6 +1467,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                reverse_q_tiles=reverse_q_tiles,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
