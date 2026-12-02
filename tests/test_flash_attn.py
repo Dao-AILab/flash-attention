@@ -2997,3 +2997,49 @@ def test_flash_attn_varlen_paged_kv_lse_empty_blocks(d, dtype):
     assert lse.shape == lse_ref.shape
     torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("strided_tensor", ["q", "dout"])
+def test_flash_attn_bwd_large_row_stride(strided_tensor, dtype):
+    # Regression test for #3231: stepping query-side pointers back one block in
+    # compute_dq_dk_dv_1colblock must use 64-bit index_t, not -int(kBlockM * *_row_stride).
+    total_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if total_gib < 8:
+        pytest.skip("needs >=8 GiB GPU memory for >2^31 element strided view")
+
+    device = "cuda"
+    torch.manual_seed(0)
+    d = 128
+    s = (1 << 25) + d  # 64 * s > 2^31 (kBlockM=64 for d=128 bwd)
+    q0 = torch.randn(1, 65, 1, d, device=device, dtype=dtype)
+    dout0 = torch.randn(1, 65, 1, d, device=device, dtype=dtype)
+    k0 = torch.randn(1, 64, 1, d, device=device, dtype=dtype)
+    v0 = torch.randn(1, 64, 1, d, device=device, dtype=dtype)
+
+    qr = q0.float().transpose(1, 2).detach().requires_grad_()
+    kr = k0.float().transpose(1, 2).detach().requires_grad_()
+    vr = v0.float().transpose(1, 2).detach().requires_grad_()
+    F.scaled_dot_product_attention(qr, kr, vr).backward(dout0.float().transpose(1, 2))
+
+    buf = torch.empty(64 * s + d, device=device, dtype=dtype)
+    strided = buf.as_strided((1, 65, 1, d), (65 * s, s, d, 1))
+    if strided_tensor == "q":
+        strided.copy_(q0)
+        q = strided.detach().requires_grad_()
+        dout = dout0
+    else:
+        strided.copy_(dout0)
+        q = q0.clone().requires_grad_()
+        dout = strided
+    k = k0.clone().requires_grad_()
+    v = v0.clone().requires_grad_()
+
+    out = flash_attn_func(q, k, v)
+    out.backward(dout)
+    torch.cuda.synchronize()
+
+    tol = 1e-2 if dtype == torch.float16 else 3e-2
+    torch.testing.assert_close(q.grad.float(), qr.grad.transpose(1, 2), atol=tol, rtol=tol)
+    torch.testing.assert_close(k.grad.float(), kr.grad.transpose(1, 2), atol=tol, rtol=tol)
+    torch.testing.assert_close(v.grad.float(), vr.grad.transpose(1, 2), atol=tol, rtol=tol)
