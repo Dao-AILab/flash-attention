@@ -1253,7 +1253,32 @@ def _flash_attn_fwd(
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
 
+    # SM90: persistent CTAs claim tiles from an atomic counter so that the next tile's Q and
+    # K load during the current tile's epilogue. With at most one wave of tiles there is
+    # nothing to overlap, and zeroing the counter would only add a launch. Non-causal tiles
+    # with long KV already amortize the per-tile cost, and there the persistent kernel's
+    # mainloop measured up to 2% slower (hdim 128, seqlen_k >= 16k).
+    sm90_persistent = (
+        arch // 10 == 9
+        and os.environ.get("FA_DISABLE_SM90_PERSISTENT", "0") != "1"
+        and (causal or local or host_max_seqlen_k <= 8192)
+        and cu_seqlens_q is None
+        and seqused_q is None
+        and not use_block_sparsity
+        and config.tile_m <= 2 * config.tile_n  # sO must fit in the two sV stages it aliases
+        and batch_size
+        * (num_head_kv if config.pack_gqa else num_head)
+        * (
+            (seqlen_q * (qhead_per_kvhead if config.pack_gqa else 1) + config.tile_m - 1)
+            // config.tile_m
+        )
+        > num_sms
+    )
+    if sm90_persistent:
+        tile_count_semaphore = torch.zeros(1, dtype=torch.int32, device=device)
+
     compile_key = (
+        sm90_persistent,
         # use_dynamic_varlen only decides who allocates the semaphore, whose presence is keyed
         # below: a routed call and one passing its own semaphore share a kernel when their
         # configs otherwise match (the route keeps the unrouted exp2 emulation, so SM100 hd256
@@ -1443,6 +1468,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                is_persistent=sm90_persistent,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -1647,6 +1673,7 @@ def _flash_attn_fwd(
                 ])
                 if arch // 10 == 9:
                     compile_args.append(tensormap_workspace_tensor)
+                    compile_args.append(tile_count_semaphore_tensor if sm90_persistent else None)
             compile_args.append(current_stream)
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(*compile_args, options="--enable-tvm-ffi")
 
@@ -1743,6 +1770,7 @@ def _flash_attn_fwd(
                 ])
                 if arch // 10 == 9:
                     call_args.append(tensormap_workspace)
+                    call_args.append(tile_count_semaphore if sm90_persistent else None)
             _flash_attn_fwd.compile_cache[compile_key](*call_args)
     if is_split_kv:
         # Combine writes a seqlen-contiguous LSE. The MLA LSE is (..., s, h) contiguous, so
