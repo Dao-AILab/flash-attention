@@ -1536,7 +1536,13 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
 }
 } // namespace FLASH_NAMESPACE
 
+// Free-threaded Python: the functions below keep no state between calls. The only process-wide
+// state they touch is the default CUDA generator (dropout), which is advanced under its mutex.
+#ifdef Py_GIL_DISABLED
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m, pybind11::mod_gil_not_used()) {
+#else
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#endif
     m.doc() = "FlashAttention";
     m.def("fwd", &FLASH_NAMESPACE::mha_fwd, "Forward pass");
     m.def("varlen_fwd", &FLASH_NAMESPACE::mha_varlen_fwd, "Forward pass (variable length)");
