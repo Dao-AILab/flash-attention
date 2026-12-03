@@ -22,17 +22,20 @@ def _load_sass_diff():
 
 sass_diff = _load_sass_diff()
 
-# B inserts one FADD at 0x30. The conditional branch keeps jumping to the FADD that
-# reads R1, but that instruction moves from 0x60 to 0x70 along with the rest of the tail.
+# B inserts one FADD at 0x30. Both conditional branches keep jumping to the instruction
+# they jumped to, but those instructions move along with the rest of the tail, from 0x60
+# to 0x70 and from 0x90 to 0xa0.
 DUMP_A = """\
         /*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;
         /*0010*/                   ISETP.GE.AND P0, PT, R0, 0x20, PT ;
         /*0020*/               @P0 BRA 0x60 ;
         /*0030*/                   FADD R2, R2, R3 ;
         /*0040*/                   FFMA R4, R2, R3, R4 ;
-        /*0050*/                   EXIT ;
+        /*0050*/                   ISETP.LE.AND P1, PT, R4, 0x10, PT ;
         /*0060*/                   FADD R6, R1, R2 ;
-        /*0070*/                   EXIT ;
+        /*0070*/               @P1 BRA 0x90 ;
+        /*0080*/                   EXIT ;
+        /*0090*/                   EXIT ;
 """
 
 DUMP_B = """\
@@ -42,9 +45,11 @@ DUMP_B = """\
         /*0030*/                   FADD R9, R2, R3 ;
         /*0040*/                   FADD R2, R2, R3 ;
         /*0050*/                   FFMA R4, R2, R3, R4 ;
-        /*0060*/                   EXIT ;
+        /*0060*/                   ISETP.LE.AND P1, PT, R4, 0x10, PT ;
         /*0070*/                   FADD R6, R1, R2 ;
-        /*0080*/                   EXIT ;
+        /*0080*/               @P1 BRA 0xa0 ;
+        /*0090*/                   EXIT ;
+        /*00a0*/                   EXIT ;
 """
 
 
@@ -70,10 +75,10 @@ def _diff(tmp_path, a, b, ignore_branch_targets=False):
     return sass_diff.diff_sass(a_lines, b_lines)
 
 
-def test_exact_diff_reports_the_retargeted_branch(tmp_path):
-    # The branch line itself differs (0x60 -> 0x70) and is replaced by itself plus the
-    # inserted FADD.
-    assert _regions(_diff(tmp_path, DUMP_A, DUMP_B)) == [("replace", 1, 2)]
+def test_exact_diff_reports_every_retargeted_branch(tmp_path):
+    # Both branch lines differ (0x60 -> 0x70, 0x90 -> 0xa0) even though neither branch
+    # moves; the first region also holds the inserted FADD.
+    assert _regions(_diff(tmp_path, DUMP_A, DUMP_B)) == [("replace", 1, 2), ("replace", 1, 1)]
 
 
 def test_ignore_branch_targets_reports_only_the_inserted_instruction(tmp_path):
