@@ -3,7 +3,7 @@
 import functools
 
 from flash_attn.cute import utils as cute_utils
-from flash_attn.cute.utils import hash_callable
+from flash_attn.cute.utils import AuxData, hash_callable, make_aux_data
 
 
 def with_positional_default(value):
@@ -18,6 +18,20 @@ def with_keyword_default(value):
         return arg
 
     return inner
+
+
+class TestMakeAuxData:
+    """Tests for make_aux_data function."""
+
+    def test_none_when_there_is_nothing_to_pass(self):
+        """An empty AuxData is not a valid JIT argument, so the entry points get None instead."""
+        assert make_aux_data(None, None) is None
+
+    def test_aux_data_when_there_are_tensors_or_scalars(self):
+        tensors, scalars = [object()], (1.5, 2)
+        assert make_aux_data(tensors, None) == AuxData(tensors, None)
+        assert make_aux_data(None, scalars) == AuxData(None, scalars)
+        assert make_aux_data(tensors, scalars) == AuxData(tensors, scalars)
 
 
 class TestHashCallable:
