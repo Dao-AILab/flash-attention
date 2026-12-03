@@ -293,17 +293,25 @@ def test_compilation_count():
         nonlocal compilation_count
         compilation_count += 1
 
-    old_cache_func = JITFunction.cache_hook
+    # Triton 3.4 moved the JIT cache hook from the JITFunction.cache_hook class
+    # attribute to the triton.knobs.runtime.jit_cache_hook knob.
+    if hasattr(JITFunction, "cache_hook"):
+        hook_owner, hook_name = JITFunction, "cache_hook"
+    else:
+        import triton.knobs
+
+        hook_owner, hook_name = triton.knobs.runtime, "jit_cache_hook"
+    old_cache_hook = getattr(hook_owner, hook_name)
 
     try:
         if hasattr(rotary_kernel, "cache"):
             rotary_kernel.cache.clear()
         else:  # Triton 3.3 replaces cache with per-device device_caches
             device = triton.runtime.driver.active.get_current_device()
-            # device_caches[device] returns a 4-tuple: (kernel_cache, target, backend, binder)
+            # device_caches[device] returns a tuple whose first element is the kernel cache
             rotary_kernel.device_caches[device][0].clear()
 
-        JITFunction.cache_hook = count_compilations
+        setattr(hook_owner, hook_name, count_compilations)
 
         for seqlen in (128, 256):
             for batch_size in (4, 32):
@@ -318,4 +326,4 @@ def test_compilation_count():
         #   * for the backward pass (conjugate=True)
         assert compilation_count == 2
     finally:
-        JITFunction.cache_hook = old_cache_func
+        setattr(hook_owner, hook_name, old_cache_hook)
