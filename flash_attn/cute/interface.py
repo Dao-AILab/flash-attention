@@ -2810,6 +2810,11 @@ def _flash_attn_bwd(
         # dQ postprocess: match main kernel's MMA WG count, unless dQ_single_wg
         num_threads_post_dQ = 128 if config.dQ_single_wg else config.num_wg * 128
         num_threads_post_dKV = config.num_wg * 128
+    elif arch // 10 in [8, 12]:
+        # The accumulators are stored in the main kernel's MMA fragment order, which depends
+        # on its thread count.
+        num_threads_post_dQ = config.num_threads
+        num_threads_post_dKV = config.num_threads
     else:
         num_threads_post_dQ = 128
         num_threads_post_dKV = 128

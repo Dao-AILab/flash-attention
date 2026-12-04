@@ -121,9 +121,9 @@ def legacy_bwd_policy(inputs: BwdHeuristicInputs) -> dict:
             pack_factor=1,
             head_loop=False,
         )
-        # 64 x 64 tiles exceed SM120's 99 KB at hdim 256: tile_n halves until the tiles fit.
+        # 64 x 64 tiles exceed SM120's 99 KB at hdim 256: 8 warps, 64 x 32, V in registers.
         if (head_dim, head_dim_v) == (256, 256):
-            legacy.update(n=16, NdKV=1)
+            legacy.update(n=32, NdKV=2, MdQ=2, V_in_regs=True, num_threads=256)
     elif arch // 10 == 9:
         legacy = legacy_sm90_tile(head_dim, head_dim_v, causal, local, sparse_q)
         # In this sweep only the explicit 64x64 sparse block needs a smaller tile.
@@ -336,23 +336,36 @@ def test_selection_matches_the_legacy_policy(device_arch):
 
 
 def test_sm120_bwd_tiles_fit_smem():
-    """SM120 keeps the 64 x 64 tiles wherever they fit in SMEM, else the largest KV tile that fits."""
+    """SM120: 4 warps with 64 x 64 tiles where they fit; else 8 warps with 64 x 32 tiles (V in
+    registers only if V does not fit in SMEM) where the head dims split over the warps; else
+    4 warps with the largest KV tile that fits."""
+    limit = 99 * 1024
     for d, dv in itertools.product(range(8, 257, 8), repeat=2):
         inputs = make_inputs(device_arch=120, head_dim=d, head_dim_v=dv)
         config = select_bwd_config(inputs)
 
-        def smem(tile_n):
+        def smem(tile_n, V_in_regs=False):
             return sm120_bwd_smem_bytes(
                 inputs,
                 tile_m=config.tile_m,
                 tile_n=tile_n,
                 num_stages_Q=config.num_stages_Q,
                 num_stages_dO=config.num_stages_dO,
+                V_in_regs=V_in_regs,
             )
 
-        assert not config.V_in_regs, (d, dv)
-        assert smem(config.tile_n) <= 99 * 1024, (d, dv)
-        assert config.tile_n == 64 or smem(2 * config.tile_n) > 99 * 1024, (d, dv)
+        # Padded (to 32) head dims that are multiples of 64 split over the 8-warp MMAs.
+        hdims_split = all(-(-x // 32) * 32 % 64 == 0 for x in (d, dv))
+        assert smem(config.tile_n, config.V_in_regs) <= limit, (d, dv)
+        if smem(64) <= limit:
+            assert (config.num_threads, config.tile_n, config.V_in_regs) == (128, 64, False), (d, dv)
+        elif hdims_split and smem(32, True) <= limit:
+            expected = (256, 32, smem(32) > limit)
+            assert (config.num_threads, config.tile_n, config.V_in_regs) == expected, (d, dv)
+            assert (config.AtomLayoutNdKV, config.AtomLayoutMdQ) == (2, 2), (d, dv)
+        else:
+            assert (config.num_threads, config.V_in_regs) == (128, False), (d, dv)
+            assert config.tile_n == 16 or smem(2 * config.tile_n) > limit, (d, dv)
 
 
 _GQA8 = dict(num_heads=16, num_heads_kv=2, num_sms=148, max_seqlen_q=2048, max_seqlen_k=2048)
