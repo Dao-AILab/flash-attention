@@ -2997,3 +2997,95 @@ def test_flash_attn_varlen_paged_kv_lse_empty_blocks(d, dtype):
     assert lse.shape == lse_ref.shape
     torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["mha", "gqa"])
+def test_flash_attn_zero_seqlen_q(mha_type, dtype):
+    # Regression test for #3267: seqlen_q == 0 with seqlen_k > 0 must not launch with grid.x == 0.
+    device = "cuda"
+    nheads = 4
+    nheads_k = nheads if mha_type == "mha" else 2
+    d = 64
+
+    q = torch.empty(2, 0, nheads, d, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(2, 16, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(2, 16, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    out = flash_attn_func(q, k, v)
+    assert out.shape == (2, 0, nheads, d)
+    out.backward(torch.empty_like(out))
+    assert q.grad.shape == q.shape
+    assert torch.equal(k.grad, torch.zeros_like(k))
+    assert torch.equal(v.grad, torch.zeros_like(v))
+
+    qv = torch.empty(0, nheads, d, device=device, dtype=dtype, requires_grad=True)
+    kv = torch.randn(16, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    vv = torch.randn(16, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    cu_q = torch.tensor([0, 0, 0], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 8, 16], dtype=torch.int32, device=device)
+    out_v = flash_attn_varlen_func(qv, kv, vv, cu_q, cu_k, max_seqlen_q=0, max_seqlen_k=8)
+    assert out_v.shape == (0, nheads, d)
+    out_v.backward(torch.empty_like(out_v))
+    assert qv.grad.shape == qv.shape
+    assert torch.equal(kv.grad, torch.zeros_like(kv))
+    assert torch.equal(vv.grad, torch.zeros_like(vv))
+
+    q_kv = torch.empty(2, 0, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(2, 16, nheads_k, d, device=device, dtype=dtype)
+    v_cache = torch.randn(2, 16, nheads_k, d, device=device, dtype=dtype)
+    out_kv = flash_attn_with_kvcache(q_kv, k_cache, v_cache)
+    assert out_kv.shape == (2, 0, nheads, d)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["mha", "gqa"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
+    # Regression test for #3278: seqlen_k == 0 with seqlen_q > 0 must not launch bwd with grid.x == 0
+    # and must zero dq rather than returning uninitialized memory.
+    device = "cuda"
+    nheads = 4
+    nheads_k = nheads if mha_type == "mha" else 2
+    d = 64
+
+    q = torch.randn(2, 4, nheads, d, device=device, dtype=dtype, requires_grad=True)
+    k = torch.empty(2, 0, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    v = torch.empty(2, 0, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    out = flash_attn_func(q, k, v, deterministic=deterministic)
+    assert out.shape == q.shape
+    assert torch.equal(out, torch.zeros_like(out))
+    # Poison allocator cache to verify dq is explicitly zeroed.
+    poison = torch.full_like(q, 123.0)
+    del poison
+    out.backward(torch.ones_like(out))
+    assert torch.equal(q.grad, torch.zeros_like(q))
+    assert k.grad.shape == k.shape
+    assert v.grad.shape == v.shape
+
+    qv = torch.randn(6, nheads, d, device=device, dtype=dtype, requires_grad=True)
+    kv = torch.empty(0, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    vv = torch.empty(0, nheads_k, d, device=device, dtype=dtype, requires_grad=True)
+    cu_q = torch.tensor([0, 3, 6], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 0, 0], dtype=torch.int32, device=device)
+    out_v = flash_attn_varlen_func(
+        qv, kv, vv, cu_q, cu_k, max_seqlen_q=3, max_seqlen_k=0, deterministic=deterministic
+    )
+    assert out_v.shape == qv.shape
+    assert torch.equal(out_v, torch.zeros_like(out_v))
+    poison_v = torch.full_like(qv, 123.0)
+    del poison_v
+    out_v.backward(torch.ones_like(out_v))
+    assert torch.equal(qv.grad, torch.zeros_like(qv))
+    assert kv.grad.shape == kv.shape
+    assert vv.grad.shape == vv.shape
+
+    q_kv = torch.randn(2, 4, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.empty(2, 0, nheads_k, d, device=device, dtype=dtype)
+    v_cache = torch.empty(2, 0, nheads_k, d, device=device, dtype=dtype)
+    out_kv, lse_kv = flash_attn_with_kvcache(
+        q_kv, k_cache, v_cache, return_softmax_lse=True
+    )
+    assert torch.equal(out_kv, torch.zeros_like(q_kv))
+    assert torch.isinf(lse_kv).all()
+    torch.cuda.synchronize()
