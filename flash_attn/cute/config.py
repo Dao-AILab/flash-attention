@@ -3431,18 +3431,62 @@ SM100_BWD_THREADS_PER_CTA = 512
 SM100_BWD_TILE_M = 128
 
 
+# Per-CTA opt-in SMEM limit for the SM120 backward.
+_SM120_BWD_SMEM_BYTES = 99 * 1024
+
+
+def sm120_bwd_smem_bytes(
+    inputs: BwdHeuristicInputs,
+    *,
+    tile_m: int,
+    tile_n: int,
+    num_stages_Q: int,
+    num_stages_dO: int,
+) -> int:
+    """Dynamic SMEM bytes of the 16-bit SM80-style backward (FlashAttentionBackwardSm80).
+
+    Q, K, V, and dO tiles (1 KB aligned), then LSE, dPsum, P, and dS (128 B aligned); the
+    struct rounds up to its 1 KB alignment.
+    """
+    qk_row_bytes = round_up(inputs.head_dim, 32) * 2
+    vo_row_bytes = round_up(inputs.head_dim_v, 32) * 2
+    q_bytes = round_up(tile_m * qk_row_bytes * num_stages_Q, 1024)
+    k_bytes = round_up(tile_n * qk_row_bytes, 1024)
+    v_bytes = round_up(tile_n * vo_row_bytes, 1024)
+    do_bytes = round_up(tile_m * vo_row_bytes * num_stages_dO, 1024)
+    lse_bytes = round_up(round_up(tile_m, 64) * num_stages_Q * 4, 128)
+    pds_bytes = round_up(tile_m * tile_n * 2, 128)
+    return round_up(q_bytes + k_bytes + v_bytes + do_bytes + 2 * lse_bytes + 2 * pds_bytes, 1024)
+
+
 def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
-    """The one SM120 backward configuration: SM80 MMA, 99 KB SMEM, 128 threads (4 warps)."""
+    """The SM120 backward configuration: SM80 MMA, 99 KB SMEM, 128 threads (4 warps).
+
+    64 x 64 tiles. Where they exceed SMEM (head dims above 160), the KV tile halves until
+    the tiles fit: 16 rows fit every head dim up to 256. V stays in SMEM: with all four warps
+    along M, each warp would hold the whole V tile in registers, and the kernel spills.
+    """
     stages = 2 if inputs.head_dim <= 64 else 1
+    tile_m, tile_n = 64, 64
+    while (
+        tile_n > 16
+        and sm120_bwd_smem_bytes(
+            inputs, tile_m=tile_m, tile_n=tile_n, num_stages_Q=stages, num_stages_dO=stages
+        )
+        > _SM120_BWD_SMEM_BYTES
+    ):
+        tile_n //= 2
     return {
         **_SM90_ONLY_NEUTRAL_FIELDS,
         **_SM100_ONLY_NEUTRAL_FIELDS,
-        "tile_m": 64,
-        "tile_n": 64,
+        "tile_m": tile_m,
+        "tile_n": tile_n,
         "num_stages_Q": stages,
         "num_stages_dO": stages,
+        # Warps along M for S / dP, as the causal R2P mask expects; a KV tile under 64
+        # rows also spreads the dK / dV warps along the head dim.
         "AtomLayoutMSdP": 4,
-        "AtomLayoutNdKV": 4,
+        "AtomLayoutNdKV": min(4, tile_n // 16),
         "AtomLayoutMdQ": 4,
         "num_threads": 128,
         "spt": False,
