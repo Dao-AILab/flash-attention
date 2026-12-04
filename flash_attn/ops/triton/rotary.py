@@ -139,6 +139,8 @@ def apply_rotary(
     assert seqlen_ro >= seqlen, "seqlen_ro must be >= seqlen"
 
     cos, sin = cos.contiguous(), sin.contiguous()
+    if is_varlen:
+        cu_seqlens = cu_seqlens.contiguous()
     if isinstance(seqlen_offsets, torch.Tensor):
         assert seqlen_offsets.shape == (batch,)
         assert seqlen_offsets.dtype in [torch.int32, torch.int64]
