@@ -3431,22 +3431,91 @@ SM100_BWD_THREADS_PER_CTA = 512
 SM100_BWD_TILE_M = 128
 
 
+# Per-CTA opt-in SMEM limit for the SM120 backward.
+_SM120_BWD_SMEM_BYTES = 99 * 1024
+
+
+def sm120_bwd_smem_bytes(
+    inputs: BwdHeuristicInputs,
+    *,
+    tile_m: int,
+    tile_n: int,
+    num_stages_Q: int,
+    num_stages_dO: int,
+    V_in_regs: bool = False,
+) -> int:
+    """Dynamic SMEM bytes of the 16-bit SM80-style backward (FlashAttentionBackwardSm80).
+
+    Q, K, V, and dO tiles (1 KB aligned; with V_in_regs, Q and V share one buffer), then LSE,
+    dPsum, P, and dS (128 B aligned); the struct rounds up to its 1 KB alignment.
+    """
+    qk_row_bytes = round_up(inputs.head_dim, 32) * 2
+    vo_row_bytes = round_up(inputs.head_dim_v, 32) * 2
+    q_bytes = round_up(tile_m * qk_row_bytes * num_stages_Q, 1024)
+    v_bytes = round_up(tile_n * vo_row_bytes, 1024)
+    qv_bytes = max(q_bytes, v_bytes) if V_in_regs else q_bytes + v_bytes
+    k_bytes = round_up(tile_n * qk_row_bytes, 1024)
+    do_bytes = round_up(tile_m * vo_row_bytes * num_stages_dO, 1024)
+    lse_bytes = round_up(round_up(tile_m, 64) * num_stages_Q * 4, 128)
+    pds_bytes = round_up(tile_m * tile_n * 2, 128)
+    return round_up(qv_bytes + k_bytes + do_bytes + 2 * lse_bytes + 2 * pds_bytes, 1024)
+
+
 def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
-    """The one SM120 backward configuration: SM80 MMA, 99 KB SMEM, 128 threads (4 warps)."""
+    """The SM120 backward configuration: SM80 MMA, 99 KB SMEM.
+
+    4 warps with 64 x 64 tiles wherever they fit (head dims up to 160). Otherwise 8 warps with
+    64 x 32 tiles, V in SMEM if it fits and else in registers (V_in_regs, Q and V share SMEM),
+    where the padded head dims are multiples of 64. Failing that, 4 warps and a KV tile halved
+    until it fits (16 rows fit every head dim up to 256).
+
+    S / dP keep 4 warps along M; with 8 warps the other two split the KV tile, so each warp
+    holds half of the V tile when V_in_regs (with 4 warps, all of it, and the kernel spills).
+    """
     stages = 2 if inputs.head_dim <= 64 else 1
-    return {
-        **_SM90_ONLY_NEUTRAL_FIELDS,
-        **_SM100_ONLY_NEUTRAL_FIELDS,
-        "tile_m": 64,
-        "tile_n": 64,
-        "num_stages_Q": stages,
-        "num_stages_dO": stages,
-        "AtomLayoutMSdP": 4,
-        "AtomLayoutNdKV": 4,
-        "AtomLayoutMdQ": 4,
-        "num_threads": 128,
-        "spt": False,
-    }
+    tile_m = 64
+    hdim, hdim_v = round_up(inputs.head_dim, 32), round_up(inputs.head_dim_v, 32)
+
+    def fits(tile_n: int, V_in_regs: bool = False) -> bool:
+        smem_bytes = sm120_bwd_smem_bytes(
+            inputs,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            num_stages_Q=stages,
+            num_stages_dO=stages,
+            V_in_regs=V_in_regs,
+        )
+        return smem_bytes <= _SM120_BWD_SMEM_BYTES
+
+    def fields(num_threads, tile_n, V_in_regs, AtomLayoutNdKV, AtomLayoutMdQ) -> dict:
+        return {
+            **_SM90_ONLY_NEUTRAL_FIELDS,
+            **_SM100_ONLY_NEUTRAL_FIELDS,
+            "tile_m": tile_m,
+            "tile_n": tile_n,
+            "num_stages_Q": stages,
+            "num_stages_dO": stages,
+            "AtomLayoutMSdP": 4,
+            "AtomLayoutNdKV": AtomLayoutNdKV,
+            "AtomLayoutMdQ": AtomLayoutMdQ,
+            "num_threads": num_threads,
+            "V_in_regs": V_in_regs,
+            "spt": False,
+        }
+
+    if fits(64):
+        return fields(128, 64, False, AtomLayoutNdKV=4, AtomLayoutMdQ=4)
+    # 8 warps: dK / dV put 2 warps along the 32-row KV tile and 4 along the head dims, dQ 2
+    # along its 64 rows and 4 along the head dim, so the head dims split in 64-column steps.
+    if hdim % 64 == 0 and hdim_v % 64 == 0:
+        for V_in_regs in (False, True):
+            if fits(32, V_in_regs):
+                return fields(256, 32, V_in_regs, AtomLayoutNdKV=2, AtomLayoutMdQ=2)
+    tile_n = 32
+    while tile_n > 16 and not fits(tile_n):
+        tile_n //= 2
+    # A KV tile under 64 rows also spreads the dK / dV warps along the head dim.
+    return fields(128, tile_n, False, AtomLayoutNdKV=tile_n // 16, AtomLayoutMdQ=4)
 
 
 @lru_cache(maxsize=1024)
