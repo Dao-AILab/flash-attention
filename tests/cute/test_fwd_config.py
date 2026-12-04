@@ -1128,3 +1128,13 @@ def test_mxfp8_pv_keeps_hardware_exp2():
     assert fp8.ex2_emu_freq > 0
     config = select_fwd_config(pv)
     assert (config.ex2_emu_freq, config.ex2_emu_start_frg) == (0, 0)
+
+
+@pytest.mark.parametrize("dims", [_HD128, _HD192], ids=["hd128", "hd192"])
+def test_block_sparse_noncausal_is_not_static_persistent(dims):
+    # A block mask (e.g. flex attention's causal block mask, which reaches FA4 as noncausal)
+    # gives Q tiles different amounts of work; an up-front static split would idle SMs.
+    dense = select_fwd_config(make_inputs(**dims))
+    sparse = select_fwd_config(make_inputs(use_block_sparsity=True, **dims))
+    assert dense.is_static_persistent
+    assert not sparse.is_static_persistent
