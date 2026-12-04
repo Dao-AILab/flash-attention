@@ -947,33 +947,34 @@ class FlashAttentionBackwardSm90:
             while work_tile.is_valid_tile:
                 n_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
-                if const_expr(self.ragged_kv_tma) and batch_idx != kv_desc_batch_idx:
-                    # Shrink the rows extent (mode 0) of K and V to this sequence's end: packed
-                    # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
-                    kv_desc_batch_idx = batch_idx
-                    kv_rows_end = (
-                        seqlen.offset_k + seqlen.seqlen_k
-                        if const_expr(seqlen.has_cu_seqlens_k)
-                        else seqlen.seqlen_k
-                    )
-                    kv_rows_end = cutlass.max(kv_rows_end, 1)
-                    bounded = []
-                    for t in (mK_gmem, mV_gmem):
-                        shape = list(t.shape)
-                        shape[0] = kv_rows_end
-                        bounded.append(
-                            cute.make_tensor(
-                                t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
+                if const_expr(self.ragged_kv_tma):
+                    if batch_idx != kv_desc_batch_idx:
+                        # Shrink the rows extent (mode 0) of K and V to this sequence's end: packed
+                        # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
+                        kv_desc_batch_idx = batch_idx
+                        kv_rows_end = (
+                            seqlen.offset_k + seqlen.seqlen_k
+                            if const_expr(seqlen.has_cu_seqlens_k)
+                            else seqlen.seqlen_k
+                        )
+                        kv_rows_end = cutlass.max(kv_rows_end, 1)
+                        bounded = []
+                        for t in (mK_gmem, mV_gmem):
+                            shape = list(t.shape)
+                            shape[0] = kv_rows_end
+                            bounded.append(
+                                cute.make_tensor(
+                                    t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
+                                )
                             )
+                        tensormap_manager.update_tensormap(
+                            tuple(bounded), (tma_atom_K, tma_atom_V), tensormap_gmem, 0, (None, None)
                         )
-                    tensormap_manager.update_tensormap(
-                        tuple(bounded), (tma_atom_K, tma_atom_V), tensormap_gmem, 0, (None, None)
-                    )
-                    for p in tensormap_gmem:
-                        tensormap_manager.fence_tensormap_update(p)
-                        cute.arch.inline_ptx(
-                            "prefetch.tensormap [{$r0}];", read_only_args=[p.toint()]
-                        )
+                        for p in tensormap_gmem:
+                            tensormap_manager.fence_tensormap_update(p)
+                            cute.arch.inline_ptx(
+                                "prefetch.tensormap [{$r0}];", read_only_args=[p.toint()]
+                            )
                 head_idx_kv = (
                     head_idx
                     if const_expr(self.qhead_per_kvhead == 1)
