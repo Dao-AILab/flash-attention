@@ -5765,12 +5765,15 @@ class FlashAttentionBackwardSm100:
                 barrier_id=barrier_id + wg_idx, number_of_threads=128 + cute.arch.WARP_SIZE
             )
 
+        # The last stage's store / add is not waited in the loop. Wait for it here on every
+        # path: nothing reuses the staging buffer, but the warp returns after the epilogue
+        # and the copy must have read its SMEM source before the CTA exits.
+        if leader_warp:
+            cute.arch.cp_async_bulk_commit_group()
+            cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
         # semaphore release
         # NOTE: arrive_inc calls red_release which issues membar
         if const_expr(deterministic_KV):
-            if leader_warp:
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
             cute.arch.barrier(barrier_id=barrier_id + wg_idx, number_of_threads=128)
             barrier.arrive_inc(mdKV_semaphore_cur.iterator, tidx, wg_idx, 1)
 
