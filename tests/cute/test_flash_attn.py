@@ -4964,6 +4964,59 @@ def test_flash_attn_sm90_fwd_unused_v_tail(dtype, d, causal, nheads_kv, varlen):
     assert torch.equal(out, ref)
 
 
+@pytest.mark.skipif(not IS_SM90, reason="SM90 local forward V tail")
+@pytest.mark.parametrize("packed", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm90_fwd_local_unused_v_tail(packed):
+    """Local-window V loads must ignore rows beyond each sequence's used length."""
+    torch.manual_seed(0)
+    batch, seqlen_q, capacity, nheads, nheads_kv, d = 4, 512, 640, 8, 2, 128
+    lengths = (513, 319, 257, 0)
+    seqused_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    if packed:
+        q = torch.randn(batch * seqlen_q, nheads, d, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(batch * capacity, nheads_kv, d, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        cu_seqlens_q = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * seqlen_q
+        cu_seqlens_k = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * capacity
+        valid = (
+            torch.arange(capacity, device="cuda")[None, :] < seqused_k[:, None]
+        ).flatten()
+    else:
+        q = torch.randn(batch, seqlen_q, nheads, d, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(batch, capacity, nheads_kv, d, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        valid = torch.arange(capacity, device="cuda")[None, :] < seqused_k[:, None]
+    v_zero = v.clone()
+    v_zero[~valid] = 0
+    poison = ~valid.reshape(batch, capacity)
+    for index, length in enumerate(lengths):
+        if length == 0:
+            poison[index, 0] = False
+    if packed:
+        poison = poison.flatten()
+    kwargs = dict(
+        seqused_k=seqused_k,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=capacity,
+        window_size=(64, 16),
+        return_lse=True,
+    )
+    if packed:
+        kwargs.update(cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k)
+
+    ref = flash_attn_varlen_func(q, k, v_zero, **kwargs)
+    if is_fake_mode():
+        return
+
+    v_nan = v.clone()
+    v_nan[poison] = float("nan")
+    out = flash_attn_varlen_func(q, k, v_nan, **kwargs)
+    assert torch.isfinite(out[0]).all()
+    assert torch.equal(out[0], ref[0])
+    assert torch.equal(out[1], ref[1])
+
+
 # Regression tests for #3068: ragged K/V TMA loads must stay inside the tensor (the
 # per-CTA descriptor rewrite), the rewritten descriptor must be acquired on every
 # producer path, and the descriptor workspace must cover the schedulers' padded grid.
