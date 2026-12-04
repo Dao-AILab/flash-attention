@@ -1268,7 +1268,7 @@ class FlashAttentionForwardSm100:
                 defer_sync=True,
             )
         else:
-            pipeline_kv = pipeline.PipelineAsyncUmma.create(
+            pipeline_kv = pipeline_custom.PipelineAsyncUmma.create(
                 barrier_storage=storage.mbar_load_KV.data_ptr(),
                 num_stages=self.kv_stage,
                 producer_group=load_threads,

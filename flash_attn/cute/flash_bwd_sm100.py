@@ -1708,21 +1708,21 @@ class FlashAttentionBackwardSm100:
             cutlass.pipeline.Agent.Thread, len(self.compute_warp_ids) * self.cta_group_size
         )
         # With split_P_dS, this pipeline guards only the S TMEM buffer (P has pipeline_P).
-        pipeline_S_P = cutlass.pipeline.PipelineUmmaAsync.create(
+        pipeline_S_P = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=pipeline_producer_group_MMA_AsyncThread,
             consumer_group=pipeline_consumer_group_MMA_AsyncThread,
             barrier_storage=storage.S_mbar_ptr.data_ptr(),
             cta_layout_vmnk=cluster_layout_vmnk,
         )
-        pipeline_dP = cutlass.pipeline.PipelineUmmaAsync.create(
+        pipeline_dP = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=pipeline_producer_group_MMA_AsyncThread,
             consumer_group=pipeline_consumer_group_MMA_AsyncThread,
             barrier_storage=storage.dP_mbar_ptr.data_ptr(),
             cta_layout_vmnk=cluster_layout_vmnk,
         )
-        pipeline_dKV = cutlass.pipeline.PipelineUmmaAsync.create(
+        pipeline_dKV = pipeline.PipelineUmmaAsync.create(
             num_stages=2,
             producer_group=pipeline_producer_group_MMA_AsyncThread,
             consumer_group=pipeline_consumer_group_MMA_AsyncThread,
@@ -1733,7 +1733,7 @@ class FlashAttentionBackwardSm100:
             cutlass.pipeline.Agent.Thread,
             len(self.reduce_warp_ids) * self.cta_group_size,
         )  # Compute
-        pipeline_dQ = cutlass.pipeline.PipelineUmmaAsync.create(
+        pipeline_dQ = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=pipeline_producer_group_MMA_AsyncThread,
             consumer_group=pipeline_consumer_group_MMA_AsyncThread_dQ,
@@ -1750,7 +1750,7 @@ class FlashAttentionBackwardSm100:
         pipeline_PdS_consumer_group = cutlass.pipeline.CooperativeGroup(
             cutlass.pipeline.Agent.Thread, len([self.mma_warp_id])
         )  # MMA
-        pipeline_dS = cutlass.pipeline.PipelineAsyncUmma.create(
+        pipeline_dS = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
             producer_group=pipeline_PdS_producer_group,
             consumer_group=pipeline_PdS_consumer_group,
@@ -1758,7 +1758,7 @@ class FlashAttentionBackwardSm100:
             cta_layout_vmnk=cluster_layout_vmnk,
         )
         if const_expr(self.split_P_dS):
-            pipeline_P = cutlass.pipeline.PipelineAsyncUmma.create(
+            pipeline_P = pipeline.PipelineAsyncUmma.create(
                 num_stages=1,
                 producer_group=pipeline_PdS_producer_group,
                 consumer_group=pipeline_PdS_consumer_group,
@@ -1771,14 +1771,14 @@ class FlashAttentionBackwardSm100:
         pipeline_Lx = pipeline_Dx = None
         fold_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 1)
         if const_expr(self.fold_LSE_dPsum):
-            pipeline_Lx = cutlass.pipeline.PipelineAsyncUmma.create(
+            pipeline_Lx = pipeline.PipelineAsyncUmma.create(
                 num_stages=self.Q_stage,
                 producer_group=fold_group,
                 consumer_group=pipeline_PdS_consumer_group,
                 barrier_storage=storage.Lx_mbar_ptr.data_ptr(),
                 cta_layout_vmnk=cluster_layout_vmnk,
             )
-            pipeline_Dx = cutlass.pipeline.PipelineAsyncUmma.create(
+            pipeline_Dx = pipeline.PipelineAsyncUmma.create(
                 num_stages=self.dPsum_stage,
                 producer_group=fold_group,
                 consumer_group=pipeline_PdS_consumer_group,

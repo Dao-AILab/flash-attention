@@ -49,6 +49,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int64, Int32, Uint32, Boolean, const_expr
 import cutlass.pipeline as pipeline
+import flash_attn.cute.pipeline as pipeline_custom
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute import FastDivmodDivisorV2
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -836,8 +837,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             pipeline.Agent.Thread, self.num_cpasync_load_threads if const_expr(self.use_cpasync_kv) else 1
         )
         TmaUmma = pipeline.PipelineTmaUmma
-        AsyncUmma = pipeline.PipelineAsyncUmma
-        UmmaAsync = pipeline.PipelineUmmaAsync
+        AsyncUmma = pipeline_custom.PipelineAsyncUmma
+        UmmaAsync = pipeline_custom.PipelineUmmaAsync
         Async = pipeline.PipelineAsync
 
         def make_pipeline(cls, mbar_ptr, num_stages, producer, consumer, tx_count=None):
@@ -1680,8 +1681,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 if const_expr(self.use_cpasync_kv):
                     # cp.async: the full barrier's noinc arrival fires once all of a thread's
                     # earlier copies (every Qv part) have landed
+                    # (consumer_wait issues tcgen05.fence::after_thread_sync)
                     pipeline_KV.consumer_wait(kv_state_S)
-                    fa_sm100_utils.tcgen05_fence_after_thread_sync()
                     utccp(a_Qv, tSrVd[None, None, None, stage_q], sVd[None, None, None, stage_q])
                 else:
                     # TMA: each part lands on its own barrier (the full barrier covers only the
