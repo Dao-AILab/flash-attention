@@ -1053,7 +1053,7 @@ def test_flash_attn_output(
             and (
                 (dv == d and d <= 128)
                 or (d == 192 and dv == 128)
-                or (IS_SM100 and d == 256 and dv == 256)
+                or ((IS_SM100 or IS_SM120) and d == 256 and dv == 256)
             )
             # and False
             and not ((causal or local) and seqlen_k < seqlen_q)
@@ -1995,7 +1995,7 @@ def test_flash_attn_varlen_output(
             and (
                 (dv == d and d <= 128)
                 or (d == 192 and dv == 128)
-                or (IS_SM100 and d == 256 and dv == 256)
+                or ((IS_SM100 or IS_SM120) and d == 256 and dv == 256)
             )
             and not has_learnable_sink
             # and False
@@ -2978,8 +2978,8 @@ def test_flash_attn_bwd_preallocated_outputs(seqlen_q, seqlen_k, d, causal, dtyp
 def test_flash_attn_lse_grad(seqlen_q, seqlen_k, d, nheads_kv, causal, dtype):
     """Test that gradient flows through the returned LSE tensor (hdim 256 MHA / GQA: the
     SM100 general backward)."""
-    if d == 256 and not (IS_SM100 or IS_SM110):
-        pytest.skip("hdim 256 backward is SM100/SM110 only")
+    if d == 256 and not (IS_SM100 or IS_SM110 or IS_SM120):
+        pytest.skip("hdim 256 backward is SM100/SM110/SM120 only")
     device = "cuda"
     torch.random.manual_seed(42)
     batch_size = 2
