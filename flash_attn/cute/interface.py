@@ -41,15 +41,6 @@ from flash_attn.cute.config import (
     validate_fwd_config,
     validate_mla_fwd_config,
 )
-
-
-if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
-    from flash_attn.cute import cute_dsl_ptxas  # noqa: F401
-
-    # Patch to dump ptx and then use system ptxas to compile to cubin
-    cute_dsl_ptxas.patch()
-
-
 from flash_attn.cute import utils
 from flash_attn.cute import fa_logging
 from flash_attn.cute.cute_dsl_utils import (

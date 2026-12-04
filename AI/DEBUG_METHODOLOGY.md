@@ -148,9 +148,9 @@ reshuffles codegen. Consequences:
 3. **Config flags that flip a bug are not evidence about mechanism** — the
    honest reading is "codegen-sensitive defect." The perturbation control turns
    that suspicion into a test.
-4. **Pin the toolchain.** Record `nvidia-cutlass-dsl`, `ptxas`
-   (`CUTE_DSL_PTXAS_PATH` if custom), and driver versions in the ledger; a
-   miscompile theory is only testable against a fixed toolchain.
+4. **Pin the toolchain.** Record `nvidia-cutlass-dsl`, its CUDA flavor
+   (cu12 or cu13, which selects the bundled ptxas), and driver versions in the
+   ledger; a miscompile theory is only testable against a fixed toolchain.
 
 ---
 
