@@ -2947,6 +2947,7 @@ def _flash_attn_bwd_sparse_mla(
     recompute_p: bool = False,
     token_chunk: Optional[int] = None,
     o_lo: Optional[torch.Tensor] = None,
+    dlse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     fake_mode = is_fake_mode()
     arch = _get_device_arch()
@@ -2986,6 +2987,7 @@ def _flash_attn_bwd_sparse_mla(
         maybe_contiguous(t)
         for t in (q, k, v, qv, out, dout, lse, p, row_max, o_lo)
     ]
+    dlse = maybe_contiguous(dlse)
     if o_lo is not None:
         _validate_tensor(o_lo, "o_lo", out.shape, out.dtype, v.device)
     gather_kv_indices, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, learnable_sink = [
@@ -3097,14 +3099,14 @@ def _flash_attn_bwd_sparse_mla(
     q_kernel = q if recompute_p else None
     k_kernel = k if recompute_p else None
 
-    # Preprocess kernel: compute (o * dout).sum(dim=-1), and scale_p (default
-    # mode) or lse_log2 (recompute_p mode).
+    # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, and scale_p
+    # (default mode) or lse_log2 (recompute_p mode).
     # Padded counts use trivial packing: not all head counts divide the 128-row tile.
     # Non-power-of-two tiles (e.g. 48 rows for 24 heads) produced incorrect dpsum.
     _bwd_preprocess(
         out, dout, dpsum[..., :nheads], lse,
         lse_log2[..., :nheads] if lse_log2 is not None else None, None,
-        cu_seqlens_q, seqused_q, None,
+        cu_seqlens_q, seqused_q, dlse,
         dtype, head_dim, head_dim_v, m_block_size,
         row_max=row_max,
         scale_p=scale_p[..., :nheads] if scale_p is not None else None,
@@ -3614,6 +3616,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 recompute_p=ctx.gather_bwd_recompute_p,
                 token_chunk=ctx.gather_bwd_token_chunk,
                 o_lo=o_lo,
+                dlse=dlse,
             )
             if ctx.shared_kv:
                 return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 16)
@@ -3809,6 +3812,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 recompute_p=ctx.gather_bwd_recompute_p,
                 token_chunk=ctx.gather_bwd_token_chunk,
                 o_lo=o_lo,
+                dlse=dlse,
             )
             if ctx.shared_kv:
                 return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 18)

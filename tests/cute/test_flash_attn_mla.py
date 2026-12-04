@@ -3734,6 +3734,90 @@ def test_flash_attn_mla_dispatch_heuristic_end_to_end(shape, monkeypatch):
     assert err <= 2 * err_pt + 1e-3, (err, err_pt)
 
 
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("nheads", [128, 24])
+@pytest.mark.parametrize("recompute_p", [False, True])
+@pytest.mark.parametrize("use_out", [False, True], ids=["lse_only", "out_and_lse"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_sparse_bwd_lse(varlen, nheads, recompute_p, use_out):
+    """dLSE must reach Q, K, V, Qv and the sink, alone and alongside a dO."""
+    if not IS_SM100:
+        pytest.skip()
+    torch.manual_seed(0)
+    device, dtype = "cuda", torch.bfloat16
+    q_lens = (37, 53) if varlen else (64, 64)
+    k_lens = (256, 384) if varlen else (256, 256)
+    q_shape = (sum(q_lens),) if varlen else (2, q_lens[0])
+    k_shape = (sum(k_lens),) if varlen else (2, k_lens[0])
+    q = torch.randn(*q_shape, nheads, 64, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(*k_shape, 1, 64, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(*k_shape, 1, 512, device=device, dtype=dtype, requires_grad=True)
+    qv = torch.randn(*q_shape, nheads, 512, device=device, dtype=dtype, requires_grad=True)
+    sink = torch.randn(nheads, device=device, dtype=dtype, requires_grad=True)
+    inputs = (q, k, v, qv, sink)
+    indices = [
+        torch.rand(sq, sk, device=device).topk(128, dim=-1).indices.int()
+        for sq, sk in zip(q_lens, k_lens)
+    ]
+    indices_packed = torch.cat(indices) if varlen else torch.stack(indices)
+    kwargs = dict(
+        qv=qv,
+        gather_kv_indices=indices_packed,
+        causal=True,
+        learnable_sink=sink,
+        return_lse=True,
+        gather_bwd_recompute_p=recompute_p,
+    )
+    if varlen:
+        cu_q = torch.tensor((0, q_lens[0], sum(q_lens)), device=device, dtype=torch.int32)
+        cu_k = torch.tensor((0, k_lens[0], sum(k_lens)), device=device, dtype=torch.int32)
+        out, lse = flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+            max_seqlen_q=max(q_lens), max_seqlen_k=max(k_lens), **kwargs,
+        )
+    else:
+        out, lse = flash_attn_func(q, k, v, **kwargs)
+    dlse = torch.randn_like(lse) + 0.25
+    # A combined loss (CE(out) + lambda * LSE) hands the backward a dO and a dLSE at once.
+    # The LSE-only case leaves dO unset, which is where upstream drops dLSE entirely.
+    dout = torch.randn_like(out) if use_out else None
+    outputs, grad_outputs = ((out, lse), (dout, dlse)) if use_out else (lse, dlse)
+    grads = torch.autograd.grad(outputs, inputs, grad_outputs)
+    if is_fake_mode():
+        return
+
+    fp32_inputs = tuple(t.detach().float().requires_grad_() for t in inputs)
+    ref_q, ref_k, ref_v, ref_qv, ref_sink = fp32_inputs
+    if varlen:
+        ref_q, ref_qv = (t.split(q_lens) for t in (ref_q, ref_qv))
+        ref_k, ref_v = (t.split(k_lens) for t in (ref_k, ref_v))
+    out_per_doc, lse_per_doc = [], []
+    for i, indices_doc in enumerate(indices):
+        out_doc, _, lse_doc = attention_ref(
+            ref_q[i][None], ref_k[i][None], ref_v[i][None], qv=ref_qv[i][None],
+            causal=True, learnable_sink=ref_sink, return_lse=True,
+            gather_kv_indices=indices_doc[None],
+        )
+        out_per_doc.append(out_doc.squeeze(0))
+        lse_per_doc.append(lse_doc.squeeze(0).transpose(0, 1))
+    combine = torch.cat if varlen else torch.stack
+    out_ref, lse_ref = combine(out_per_doc), combine(lse_per_doc)
+    torch.testing.assert_close(lse, lse_ref, atol=2e-3, rtol=1e-3)
+    if use_out:
+        torch.testing.assert_close(out.float(), out_ref.float(), atol=2e-2, rtol=1e-2)
+    outputs_ref, grad_outputs_ref = (
+        ((out_ref, lse_ref), (dout.float(), dlse)) if use_out else (lse_ref, dlse)
+    )
+    grads_ref = torch.autograd.grad(outputs_ref, fp32_inputs, grad_outputs_ref)
+    for name, actual, expected in zip(("dQ", "dK", "dV", "dQv", "dSink"), grads, grads_ref):
+        # A lost dLSE shows up as an identically-zero gradient, so check that first: it
+        # names the failure instead of reporting a relative-L2 ratio against a zero norm.
+        assert expected.abs().max() > 0, f"{name}: reference gradient is identically zero"
+        assert actual.abs().max() > 0, f"{name}: gradient is identically zero"
+        rel_l2 = (actual.float() - expected).norm() / expected.norm()
+        assert rel_l2.item() < 2e-2, f"{name}: {rel_l2.item():.3g} relative L2 error"
+
+
 @pytest.mark.parametrize(
     "head_counts",
     [((64, 1), (128, 2)), ((128, 2), (64, 1))],
