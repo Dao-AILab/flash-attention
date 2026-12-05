@@ -43,32 +43,43 @@ def rotary_kernel(
 ):
     BLOCK_K: tl.constexpr = triton.next_power_of_2(ROTARY_DIM)
     ROTARY_DIM_HALF = ROTARY_DIM // 2
-    pid_head = tl.program_id(axis=0)
-    pid_m = tl.program_id(axis=1)
-    pid_batch = tl.program_id(axis=2)
+    n_head_blocks = tl.cdiv(nheads, BLOCK_H)
+    n_m_blocks = tl.cdiv(seqlen, BLOCK_M)
+    pid = tl.program_id(axis=0)
+    pid_head = pid % n_head_blocks
+    pid_mb = pid // n_head_blocks
+    pid_m = pid_mb % n_m_blocks
+    pid_batch = pid_mb // n_m_blocks
 
     if not IS_VARLEN:
-        X = X + pid_batch * stride_x_batch
-        OUT = OUT + pid_batch * stride_out_batch
+        X = X + pid_batch.to(tl.int64) * stride_x_batch
+        OUT = OUT + pid_batch.to(tl.int64) * stride_out_batch
     else:
         start_idx = tl.load(CU_SEQLENS + pid_batch)
         seqlen = tl.load(CU_SEQLENS + pid_batch + 1) - start_idx
-        X = X + start_idx * stride_x_seqlen
-        OUT = OUT + start_idx * stride_out_seqlen
+        X = X + start_idx.to(tl.int64) * stride_x_seqlen
+        OUT = OUT + start_idx.to(tl.int64) * stride_out_seqlen
 
     if pid_m * BLOCK_M >= seqlen:
         return
 
-    rh = pid_head * BLOCK_H + tl.arange(0, BLOCK_H)
-    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    h_start = pid_head * BLOCK_H
+    m_start = pid_m * BLOCK_M
+    X = X + h_start.to(tl.int64) * stride_x_nheads + m_start.to(tl.int64) * stride_x_seqlen
+    OUT = OUT + h_start.to(tl.int64) * stride_out_nheads + m_start.to(tl.int64) * stride_out_seqlen
+
+    rh_local = tl.arange(0, BLOCK_H)
+    rm_local = tl.arange(0, BLOCK_M)
+    rh = h_start + rh_local
+    rm = m_start + rm_local
     if not IS_SEQLEN_OFFSETS_TENSOR:
         rm_cs = rm + SEQLEN_OFFSETS
     else:
         rm_cs = rm + tl.load(SEQLEN_OFFSETS + pid_batch)
 
     rk_half = tl.arange(0, BLOCK_K // 2)
-    COS = COS + (rm_cs[:, None] * ROTARY_DIM_HALF + rk_half[None, :])
-    SIN = SIN + (rm_cs[:, None] * ROTARY_DIM_HALF + rk_half[None, :])
+    COS = COS + (rm_cs[:, None].to(tl.int64) * ROTARY_DIM_HALF + rk_half[None, :])
+    SIN = SIN + (rm_cs[:, None].to(tl.int64) * ROTARY_DIM_HALF + rk_half[None, :])
     mask_cs = (rm_cs[:, None] < seqlen_ro) & (rk_half[None, :] < ROTARY_DIM_HALF)
     cos = tl.load(COS, mask=mask_cs, other=1.0).to(tl.float32)
     sin = tl.load(SIN, mask=mask_cs, other=0.0).to(tl.float32)
@@ -77,8 +88,8 @@ def rotary_kernel(
 
     if not INTERLEAVED:
         # Load the 1st and 2nd halves of X, do calculation, then store to 1st and 2nd halves of OUT
-        X = X + (rh[:, None, None] * stride_x_nheads + rm[None, :, None] * stride_x_seqlen + rk_half[None, None, :] * stride_x_headdim)
-        OUT = OUT + (rh[:, None, None] * stride_out_nheads + rm[None, :, None] * stride_out_seqlen + rk_half[None, None, :] * stride_out_headdim)
+        X = X + (rh_local[:, None, None] * stride_x_nheads + rm_local[None, :, None] * stride_x_seqlen + rk_half[None, None, :] * stride_x_headdim)
+        OUT = OUT + (rh_local[:, None, None] * stride_out_nheads + rm_local[None, :, None] * stride_out_seqlen + rk_half[None, None, :] * stride_out_headdim)
         mask = (rh[:, None, None] < nheads) & (rm[None, :, None] < seqlen) & (rk_half[None, None, :] < ROTARY_DIM_HALF)
         x0 = tl.load(X, mask=mask, other=0.0).to(tl.float32)
         x1 = tl.load(X + ROTARY_DIM_HALF * stride_x_headdim, mask=mask, other=0.0,).to(tl.float32)
@@ -88,8 +99,8 @@ def rotary_kernel(
         tl.store(OUT + ROTARY_DIM_HALF * stride_out_headdim, o1, mask=mask)
     else:
         rk = tl.arange(0, BLOCK_K)
-        X = X + (rh[:, None, None] * stride_x_nheads + rm[None, :, None] * stride_x_seqlen + rk[None, None, :] * stride_x_headdim)
-        OUT = OUT + (rh[:, None, None] * stride_out_nheads + rm[None, :, None] * stride_out_seqlen + rk[None, None, :] * stride_out_headdim)
+        X = X + (rh_local[:, None, None] * stride_x_nheads + rm_local[None, :, None] * stride_x_seqlen + rk[None, None, :] * stride_x_headdim)
+        OUT = OUT + (rh_local[:, None, None] * stride_out_nheads + rm_local[None, :, None] * stride_out_seqlen + rk[None, None, :] * stride_out_headdim)
         mask = (rh[:, None, None] < nheads) & (rm[None, :, None] < seqlen) & (rk[None, None, :] < ROTARY_DIM)
         x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
         x0, x1 = tl.split(tl.reshape(x, [BLOCK_H, BLOCK_M, BLOCK_K // 2, 2]))
@@ -150,7 +161,12 @@ def apply_rotary(
     if rotary_dim < headdim and not inplace:
         output[..., rotary_dim:].copy_(x[..., rotary_dim:])
 
-    grid = lambda META: (triton.cdiv(nheads, META["BLOCK_H"]), triton.cdiv(seqlen, META["BLOCK_M"]), batch)  # noqa
+    if batch == 0 or seqlen == 0 or nheads == 0 or rotary_dim == 0:
+        return output
+
+    grid = lambda META: (
+        triton.cdiv(nheads, META["BLOCK_H"]) * triton.cdiv(seqlen, META["BLOCK_M"]) * batch,
+    )  # noqa
     BLOCK_M = 8 if rotary_dim <= 128 else 4
 
     # Need this, otherwise Triton tries to launch from cuda:0 and we get
