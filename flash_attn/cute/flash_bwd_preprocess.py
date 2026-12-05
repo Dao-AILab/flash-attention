@@ -170,6 +170,8 @@ class FlashAttentionBackwardPreprocess:
         softmax_scale: Float32,
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
         mOlo: Optional[cute.Tensor] = None,  # same shape/dtype as mO: bf16 rounding residual of O
+        mdO_scale: Optional[cute.Tensor] = None,  # (batch, nheads) Float32
+        mdO_scaled: Optional[cute.Tensor] = None,  # same shape as mdO, Float16
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -207,17 +209,24 @@ class FlashAttentionBackwardPreprocess:
                 raise TypeError("ScaleP tensor must be Float32")
             if const_expr(mRowMax.element_type not in [Float32]):
                 raise TypeError("RowMax tensor must be Float32")
+        if const_expr(mdO_scale is not None):
+            assert self.pack_gqa == PackGQA.OFF
+            assert mdO_scaled is not None
+            if const_expr(mdO_scale.element_type not in [Float32]):
+                raise TypeError("dO_scale tensor must be Float32")
+            if const_expr(mdO_scaled.element_type not in [cutlass.Float16]):
+                raise TypeError("dO_scaled tensor must be Float16")
 
         self._setup_attributes()
 
         # (b, s, h, d)  -> (s, d, h, b)  or
         # (total, h, d) -> (total, d, h)
         QO_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
-        mO, mdO, mOlo = [
+        mO, mdO, mOlo, mdO_scaled = [
             cute.make_tensor(mX.iterator, cute.select(mX.layout, mode=QO_layout_transpose))
             if mX is not None
             else None
-            for mX in (mO, mdO, mOlo)
+            for mX in (mO, mdO, mOlo, mdO_scaled)
         ]
 
         if const_expr(not self.nheads_major):
@@ -313,6 +322,8 @@ class FlashAttentionBackwardPreprocess:
             mdLSE,
             mRowMax,
             mScaleP,
+            mdO_scale,
+            mdO_scaled,
             softmax_scale_log2,
             self.gmem_tiled_copy_O,
             self.gmem_tiled_copy_dQaccum,
@@ -340,6 +351,8 @@ class FlashAttentionBackwardPreprocess:
         mdLSE: Optional[cute.Tensor],
         mRowMax: Optional[cute.Tensor],
         mScaleP: Optional[cute.Tensor],
+        mdO_scale: Optional[cute.Tensor],
+        mdO_scaled: Optional[cute.Tensor],
         softmax_scale_log2: Float32,
         gmem_tiled_copy_O: cute.TiledCopy,
         gmem_tiled_copy_dQaccum: cute.TiledCopy,
@@ -437,6 +450,18 @@ class FlashAttentionBackwardPreprocess:
 
             tOrO = cute.make_rmem_tensor_like(tOgO)
             tOrdO = cute.make_rmem_tensor_like(tOgdO)
+            inv_do_scale = (
+                Float32(1.0) / Float32(mdO_scale[batch_idx, head_idx])
+                if const_expr(mdO_scale is not None)
+                else Float32(1.0)
+            )
+            tOgdO_scaled = None
+            if const_expr(mdO_scaled is not None):
+                mdO_scaled_cur = seqlen.offset_batch(mdO_scaled, batch_idx, dim=3)[
+                    None, None, head_idx
+                ]
+                gdO_scaled = cute.local_tile(mdO_scaled_cur, blk_shape, (m_block, 0))
+                tOgdO_scaled = gmem_thr_copy_O.partition_D(gdO_scaled)
             if const_expr(self.check_hdim_v_oob):
                 tOrO.fill(0.0)
                 tOrdO.fill(0.0)
@@ -453,12 +478,28 @@ class FlashAttentionBackwardPreprocess:
                         tOpO_cur = tOpO[None, m, None] if const_expr(tOpO is not None) else None
                         copy(tOgO[None, m, None], tOrO[None, m, None], pred=tOpO_cur)
                         copy(tOgdO[None, m, None], tOrdO[None, m, None], pred=tOpO_cur)
+                if const_expr(mdO_scaled is not None):
+                    tOrdO_scaled_m = cute.make_rmem_tensor_like(tOgdO_scaled[None, 0, None])
+                    for m in cutlass.range(cute.size(tOrO.shape[1]), unroll_full=True):
+                        if t0OcO[0, m, 0][0] < seqlen_limit - tOcO[0][0]:
+                            tOpO_cur = tOpO[None, m, None] if const_expr(tOpO is not None) else None
+                            tOrdO_scaled_m.store(
+                                (tOrdO[None, m, None].load().to(Float32) * inv_do_scale).to(
+                                    cutlass.Float16
+                                )
+                            )
+                            copy(tOrdO_scaled_m, tOgdO_scaled[None, m, None], pred=tOpO_cur)
                 # O and dO loads are done; signal that the next kernel can start.
                 # Correctness is ensured by griddepcontrol_wait() in bwd_sm90 before it reads our outputs.
                 if const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_launch_dependents()
                 # Sum across the "k" dimension
-                pdpsum = (tOrO.load().to(Float32) * tOrdO.load().to(Float32)).reduce(
+                dO_f32 = (
+                    tOrdO.load().to(Float32) * inv_do_scale
+                    if const_expr(mdO_scale is not None)
+                    else tOrdO.load().to(Float32)
+                )
+                pdpsum = (tOrO.load().to(Float32) * dO_f32).reduce(
                     cute.ReductionOp.ADD, init_val=0.0, reduction_profile=(0, None, 1)
                 )
             else:
@@ -482,7 +523,18 @@ class FlashAttentionBackwardPreprocess:
                     # non-residual path; their partial sums are masked at the gmem write.
                     o_lo_f32 = tOrOlo[None, m, None].load().to(Float32)
                     o_f32 = tOrO[None, m, None].load().to(Float32) + o_lo_f32
-                    PdP_part[m] = (o_f32 * tOrdO[None, m, None].load().to(Float32)).reduce(
+                    dO_f32_m = (
+                        tOrdO[None, m, None].load().to(Float32) * inv_do_scale
+                        if const_expr(mdO_scale is not None)
+                        else tOrdO[None, m, None].load().to(Float32)
+                    )
+                    if const_expr(mdO_scaled is not None):
+                        if t0OcO[0, m, 0][0] < seqlen_limit - tOcO[0][0]:
+                            tOpO_cur = tOpO[None, m, None] if const_expr(tOpO is not None) else None
+                            tOrdO_scaled_m = cute.make_rmem_tensor_like(tOgdO_scaled[None, 0, None])
+                            tOrdO_scaled_m.store(dO_f32_m.to(cutlass.Float16))
+                            copy(tOrdO_scaled_m, tOgdO_scaled[None, m, None], pred=tOpO_cur)
+                    PdP_part[m] = (o_f32 * dO_f32_m).reduce(
                         cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0
                     )
                 if const_expr(self.use_pdl):
@@ -510,7 +562,10 @@ class FlashAttentionBackwardPreprocess:
                     if row < seqlen_limit:
                         PdPsum_val = PdP_sum[m]
                         if const_expr(mdLSE is not None):
-                            PdPsum_val -= gdLSE[row]
+                            dlse_val = gdLSE[row]
+                            if const_expr(mdO_scale is not None):
+                                dlse_val *= inv_do_scale
+                            PdPsum_val -= dlse_val
                     # Without padded per-sequence offsets there is no slack past seqlen: the
                     # zero-filled tail would alias the next sequence (or fall off the buffer).
                     if const_expr(self.use_padded_offsets) or row < seqlen_limit:

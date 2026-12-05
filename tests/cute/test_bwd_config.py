@@ -454,6 +454,9 @@ def test_fold_LSE_dPsum_is_off_outside_its_scope(changes):
             if changes.get("device_arch") not in (90, 120)
         ),
         (make_inputs(**_HD64, device_arch=120), {"fold_LSE_dPsum": True}, "SM100 options"),
+        (make_inputs(**_HD64, device_arch=90), {"fp16_acc": True}, "SM120 options"),
+        (make_inputs(**_HD64, device_arch=100), {"fp16_acc": True}, "SM120 options"),
+        (make_inputs(**_HD64, device_arch=120), {"fp16_acc_s": True}, "fp16_acc_s requires fp16_acc"),
     ],
 )
 def test_invalid_configs_are_rejected(inputs, changes, error):
@@ -863,3 +866,38 @@ def test_cross_compiled_gqa_backward_needs_num_sms_only_to_pack(
                 q, k, v, out, torch.empty_like(out), lse, score_mod=score_mod,
                 score_mod_bwd=score_mod,
             )
+
+
+def test_sm120_fp16_acc_config_and_override(monkeypatch):
+    """SM120 fp16_acc is opt-in via FLASH_ATTENTION_BWD_FP16_ACC=1/2 or explicit config."""
+    from flash_attn.cute import utils
+
+    default_inputs = make_inputs(device_arch=120)
+    default_cfg = select_bwd_config(default_inputs)
+    assert default_cfg.fp16_acc is False and default_cfg.fp16_acc_s is False
+
+    opt_in_cfg = select_bwd_config(make_inputs(device_arch=120, requested_fp16_acc=True))
+    assert opt_in_cfg.fp16_acc is True and opt_in_cfg.fp16_acc_s is False
+    split_s_cfg = select_bwd_config(make_inputs(device_arch=120, requested_fp16_acc_s=True))
+    assert split_s_cfg.fp16_acc is True and split_s_cfg.fp16_acc_s is True
+    validate_bwd_config(replace(default_cfg, fp16_acc=True), default_inputs)
+    validate_bwd_config(replace(default_cfg, fp16_acc=True, fp16_acc_s=True), default_inputs)
+
+    try:
+        monkeypatch.delenv("FLASH_ATTENTION_BWD_FP16_ACC", raising=False)
+        utils._get_bwd_fp16_acc_override.cache_clear()
+        assert utils._get_bwd_fp16_acc_override() == 0
+
+        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", "1")
+        utils._get_bwd_fp16_acc_override.cache_clear()
+        assert utils._get_bwd_fp16_acc_override() == 1
+
+        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", "2")
+        utils._get_bwd_fp16_acc_override.cache_clear()
+        assert utils._get_bwd_fp16_acc_override() == 2
+
+        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", "0")
+        utils._get_bwd_fp16_acc_override.cache_clear()
+        assert utils._get_bwd_fp16_acc_override() == 0
+    finally:
+        utils._get_bwd_fp16_acc_override.cache_clear()
