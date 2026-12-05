@@ -3350,7 +3350,7 @@ def fit_sm90_bwd_tile_to_block_sparsity(
     sparse_block_size_q: int,
     sparse_block_size_kv: int,
 ) -> dict:
-    """Shrink the SM90 backward tile fields to fit explicit sparse blocks.
+    """Fit the SM90 backward tile fields to explicit sparse blocks.
 
     As in the forward, sparse Q blocks may span multiple M tiles but tile_n must match the
     sparse KV block. A smaller tile_n changes which GEMM dimension can sit on WGMMA's 64-row
@@ -3365,7 +3365,10 @@ def fit_sm90_bwd_tile_to_block_sparsity(
 
     updates = {}
     tile_n = sparse_block_size_kv
-    if 32 <= tile_n < fields["tile_n"] and tile_n % 16 == 0:
+    if head_dim == 192 and head_dim_v <= 128 and tile_n == 128:
+        # Swapped dK/dV pads V to 64 channels; two dO stages fit only at the first width.
+        updates.update(tile_n=128, num_stages_dO=2 if head_dim_v <= 64 else 1)
+    elif 32 <= tile_n < fields["tile_n"] and tile_n % 16 == 0:
         num_wg = fields["num_threads"] // 128 - 1
         split_channels = all(ceil_div(d, 64) % num_wg == 0 for d in (head_dim, head_dim_v))
         if (
