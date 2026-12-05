@@ -17,6 +17,7 @@ from typing import Optional, Tuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.pipeline as pipeline
+import flash_attn.cute.pipeline as pipeline_custom
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
@@ -860,21 +861,21 @@ class _SwapABCore:
             tx_count=kv_tx_bytes,
             defer_sync=True,
         )
-        pipeline_s = pipeline.PipelineUmmaAsync.create(
+        pipeline_s = pipeline_custom.PipelineUmmaAsync.create(
             barrier_storage=storage.mbar_s.data_ptr(),
             num_stages=self.num_stages_s,
             producer_group=one_thread,
             consumer_group=wg_threads,
             defer_sync=True,
         )
-        pipeline_p = pipeline.PipelineAsyncUmma.create(
+        pipeline_p = pipeline_custom.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_p.data_ptr(),
             num_stages=self.num_stages_p,
             producer_group=wg_threads,
             consumer_group=one_thread,
             defer_sync=True,
         )
-        pipeline_o = pipeline.PipelineUmmaAsync.create(
+        pipeline_o = pipeline_custom.PipelineUmmaAsync.create(
             barrier_storage=storage.mbar_o.data_ptr(),
             num_stages=self.num_stages_o,
             producer_group=one_thread,
