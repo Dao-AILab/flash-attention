@@ -89,6 +89,7 @@ from flash_attn.cute.flash_bwd_mla_dk_sm100 import dKGemmKernel
 
 
 from flash_attn.cute.utils import AuxData
+from flash_attn.cute.mask import _sm90_padded_mask_table_mod
 from flash_attn.cute.block_sparsity import (
     BlockSparseTensorsTorch,
     get_sparse_q_block_size,
@@ -664,6 +665,7 @@ def _flash_attn_fwd(
     gather_bwd_recompute_p: bool = False,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
+    reverse_q_tiles: bool | None = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -1270,6 +1272,26 @@ def _flash_attn_fwd(
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
 
+    if reverse_q_tiles is None:
+        reverse_q_tiles = os.getenv("FLASH_ATTENTION_SM90_FWD_REVERSE_Q_TILES") == "1"
+    reverse_q_tiles = (
+        reverse_q_tiles
+        and arch // 10 == 9
+        and use_block_sparsity
+        and not causal
+        and not local
+        and q is not None
+        and qv is None
+        and page_table is None
+        and cu_seqlens_q is None
+        and cu_seqlens_k is None
+        and seqused_q is None
+        and seqused_k is None
+        and not config.pack_gqa
+        and num_splits == 1
+        and q.shape[1] <= 65535 * config.tile_m
+    )
+
     compile_key = (
         # use_dynamic_varlen only decides who allocates the semaphore, whose presence is keyed
         # below: a routed call and one passing its own semaphore share a kernel when their
@@ -1331,6 +1353,8 @@ def _flash_attn_fwd(
         fa_logging.get_fa_log_level(),
         tensormap_workspace is not None,
     )
+    if reverse_q_tiles:
+        compile_key += ("reverse_q_tiles",)
 
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
@@ -1460,6 +1484,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                reverse_q_tiles=reverse_q_tiles,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -2545,6 +2570,7 @@ def _flash_attn_bwd(
 
     block_sparse_broadcast_pattern = None
     normalized_block_sparse_tensors = None
+    use_padded_mask_pairs = False
     if use_block_sparsity:
         (
             normalized_block_sparse_tensors,
@@ -2559,6 +2585,30 @@ def _flash_attn_bwd(
             q_subtile_factor=q_subtile_factor,
             kv_subtile_factor=kv_subtile_factor,
         )
+        if (
+            arch // 10 == 9
+            and mask_mod is _sm90_padded_mask_table_mod
+            and not causal
+            and not local
+            and (tile_m, tile_n) == (64, 64)
+            and not config.SdP_swapAB
+            and config.AtomLayoutMSdP == 1
+            and config.num_wg == 2
+            and aux_tensors is not None
+            and len(aux_tensors) == 1
+        ):
+            table = aux_tensors[0]
+            use_padded_mask_pairs = (
+                table.dtype == torch.uint8
+                and table.device == device
+                and table.ndim == 2
+                and table.is_contiguous()
+                and getattr(table, "_fa4_mask_table_seqlens", None) == (seqlen_q, seqlen_k)
+                and table.shape[0] >= seqlen_q_rounded
+                and table.shape[1] >= seqlen_k_rounded
+                and table.shape[1] % 2 == 0
+                and (fake_mode or table.data_ptr() % 2 == 0)
+            )
         if deterministic:
             if normalized_block_sparse_tensors.dq_write_order is None:
                 raise ValueError(
@@ -2635,7 +2685,7 @@ def _flash_attn_bwd(
             + (4 if cu_seqlens_q is not None or seqused_q is not None else 0)
         )
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
-    compile_key = compile_key + (bwd_tensormap_workspace is not None,)
+    compile_key = compile_key + (bwd_tensormap_workspace is not None, use_padded_mask_pairs)
     compiled_bwd = _flash_attn_bwd.compile_cache.get(compile_key)
     if compiled_bwd is None:
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -2719,6 +2769,7 @@ def _flash_attn_bwd(
                 dQ_single_wg=config.dQ_single_wg,
                 spt=config.spt,
                 registers=config.registers,
+                use_padded_mask_pairs=use_padded_mask_pairs,
             )
         else:
             fa_bwd_obj = FlashAttentionBackwardSm100(

@@ -51,6 +51,19 @@ from flash_attn.cute.utils import AuxData
 from flash_attn.cute.config import Sm90Registers
 
 
+class SingleTileQReverseScheduler(SingleTileScheduler):
+    @staticmethod
+    def get_grid_shape(params: SingleTileScheduler.Params, *, loc=None, ip=None):
+        return (params.num_head, params.num_block, params.num_batch)
+
+    @staticmethod
+    def create(params: SingleTileScheduler.Params, ctx=None, *, loc=None, ip=None):
+        head_idx, q_tile, batch_idx = cute.arch.block_idx()
+        return SingleTileScheduler(
+            params, (params.num_block - 1 - q_tile, head_idx, batch_idx), loc=loc, ip=ip
+        )
+
+
 class FlashAttentionForwardSm90(FlashAttentionForwardBase):
     def __init__(
         self,
@@ -59,11 +72,13 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mma_pv_is_rs: bool = True,
         paged_kv_non_tma: bool = False,
         registers: Sm90Registers,
+        reverse_q_tiles: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
+        self.reverse_q_tiles = reverse_q_tiles
         self.mma_pv_is_rs = mma_pv_is_rs
         self.buffer_align_bytes = 1024
         self.use_tma_KV = not paged_kv_non_tma
@@ -340,6 +355,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(mCuSeqlensQ is not None or mSeqUsedQ is not None):
             # TODO: dispatch to DynamicPersistentVarlenScheduler when appropriate
             TileScheduler = SingleTileVarlenScheduler
+        elif const_expr(self.reverse_q_tiles):
+            TileScheduler = SingleTileQReverseScheduler
         else:
             TileScheduler = (
                 SingleTileScheduler
