@@ -32,6 +32,7 @@ from flash_attn.cute.interface import (
 )
 from flash_attn.cute.block_sparsity import (
     BlockSparseTensorsTorch,
+    Sm90BlockSparseBwdSchedule,
     fast_sampling,
     normalize_block_sparse_config_bwd,
     compute_dq_write_order,
@@ -2129,6 +2130,55 @@ def test_sm90_block_sparse_bwd_tile_fits_block_size(headdim, block_size, use_mas
     """Same as the forward test: the SM90 backward must fit its tile to the block-sparse
     block size instead of rejecting it."""
     _run_sm90_block_sparse_tile_fit(headdim, block_size, True, use_mask_mod)
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90-only test")
+def test_sm90_block_sparse_bwd_workload_order():
+    torch.manual_seed(0)
+    batch_size, num_heads, seqlen = 2, 4, 193
+    block_size = (128, 64)
+
+    @cute.jit
+    def mask_mod(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+        return (q_idx <= kv_idx) & (kv_idx >= 64)
+
+    def mask_ref(batch, head, q_idx, kv_idx):
+        return (q_idx <= kv_idx) & (kv_idx >= 64)
+
+    block_mask = create_block_mask(mask_ref, 1, 1, seqlen, seqlen, device="cuda", BLOCK_SIZE=block_size)
+    _, _, kv_cnt, kv_idx, full_kv_cnt, full_kv_idx, q_cnt, q_idx, full_q_cnt, full_q_idx, *_ = (
+        block_mask.as_tuple()
+    )
+    sparse_fwd = BlockSparseTensorsTorch(
+        kv_cnt, kv_idx, full_kv_cnt, full_kv_idx, block_size=block_size
+    )
+    sparse_bwd = BlockSparseTensorsTorch(
+        q_cnt, q_idx, full_q_cnt, full_q_idx, block_size=block_size
+    )
+    schedule = Sm90BlockSparseBwdSchedule(sparse_bwd, batch_size=batch_size, num_heads=num_heads)
+    # The empty first KV tile must move behind the nonempty tiles and still write zero gradients.
+    assert schedule._kv_tile_order[-1].item() == 0
+    qkv = tuple(
+        torch.randn(
+            batch_size, seqlen, num_heads, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        for _ in range(3)
+    )
+    dout = torch.randn_like(qkv[0])
+
+    def run(bwd_metadata):
+        out, _ = flash_attn_func(
+            *qkv, mask_mod=mask_mod, block_sparse_tensors=sparse_fwd,
+            block_sparse_tensors_bwd=bwd_metadata,
+        )
+        return out, *torch.autograd.grad(out, qkv, dout)
+
+    baseline = run(sparse_bwd)
+    sorted_result = run(schedule)
+    for actual, expected in zip(sorted_result, baseline):
+        torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+    for grad in sorted_result[2:]:
+        assert torch.count_nonzero(grad[:, :64]).item() == 0
 
 
 def _run_sm90_block_sparse_tile_fit(headdim, block_size, check_bwd, use_mask_mod=False):
