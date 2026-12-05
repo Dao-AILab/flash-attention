@@ -64,7 +64,7 @@ __global__ void prepare_varlen_num_blocks_kernel(
     static_assert(BLOCK_DIM_X * ITEMS_PER_THREAD == NumWarps * 32);
     using BlockMergeSort = cub::BlockMergeSort<int4, BLOCK_DIM_X, ITEMS_PER_THREAD>;
 
-    __shared__ int total_blocks_smem[kSmemSize];
+    __shared__ unsigned long long total_blocks_smem[kSmemSize];
 
     // Allocate shared memory for BlockMergeSort operations
     __shared__ typename BlockMergeSort::TempStorage temp_storage;
@@ -90,8 +90,8 @@ __global__ void prepare_varlen_num_blocks_kernel(
             seqlen = seqlen_q_static;
         }
         if(packgqa) { seqlen *= qhead_per_khead; }
-        return batch_idx < num_batch && lane < kNumBatchPerWarp
-            ? blockm_divmod.div(seqlen + blockm_divmod.divisor - 1) : 0;
+        return batch_idx < num_batch && lane < kNumBatchPerWarp && seqlen > 0
+            ? blockm_divmod.div(seqlen - 1) + 1 : 0;
     };
 
     auto get_num_n_blocks = [&](int batch_idx) {
@@ -116,8 +116,8 @@ __global__ void prepare_varlen_num_blocks_kernel(
         }
         // if (threadIdx.x == 0) { printf("seqlen = %d, seqlen_new = %d, leftpad_k = %d\n", seqlen, seqlen_new, leftpad_k); }
         seqlen = seqlen - leftpad_k + seqlen_new;
-        return batch_idx < num_batch && lane < kNumBatchPerWarp
-            ? blockn_divmod.div(seqlen + blockn_divmod.divisor - 1) : 0;
+        return batch_idx < num_batch && lane < kNumBatchPerWarp && seqlen > 0
+            ? blockn_divmod.div(seqlen - 1) + 1 : 0;
     };
 
     int warp_idx = threadIdx.x / cutlass::NumThreadsPerWarp;
@@ -143,7 +143,7 @@ __global__ void prepare_varlen_num_blocks_kernel(
         // for batch size > 992, we expect GPU occupancy to not be an issue except in degenerate cases (e.g., most are zero-length)
         num_splits_dynamic = 1;
     } else {
-        int total_blocks = num_m_blocks * num_n_blocks;
+        unsigned long long total_blocks = static_cast<unsigned long long>(num_m_blocks) * num_n_blocks;
         // Warp sum
         #pragma unroll
         for (int i = cutlass::NumThreadsPerWarp / 2; i >= 1; i /= 2) {
@@ -153,9 +153,11 @@ __global__ void prepare_varlen_num_blocks_kernel(
         __syncthreads();
         total_blocks = total_blocks_smem[0];
         // 10% margin
-        int blocks_per_sm = static_cast<int>(ceilf(float(total_blocks) * 1.1f * float(num_head) / float(num_sm)));
-        // blocks_per_sm = std::max(1, blocks_per_sm);  // 1 is the minimum number of blocks per SM
-        num_splits_dynamic = std::max(std::min((num_n_blocks + blocks_per_sm - 1) / blocks_per_sm, num_splits_static), 1);
+        float blocks_per_sm_f = ceilf(static_cast<float>(total_blocks) * 1.1f * static_cast<float>(num_head) / static_cast<float>(num_sm));
+        int blocks_per_sm = std::max(1, static_cast<int>(std::min(blocks_per_sm_f, static_cast<float>(INT_MAX))));
+        num_splits_dynamic = std::max(
+            std::min(static_cast<int>((static_cast<int64_t>(num_n_blocks) + blocks_per_sm - 1) / blocks_per_sm), num_splits_static),
+            1);
         // num_n_blocks per work tile for the batch
         num_n_blocks = cutlass::ceil_div(num_n_blocks, num_splits_dynamic); 
     }
@@ -164,8 +166,10 @@ __global__ void prepare_varlen_num_blocks_kernel(
         if(lane == kNumBatchPerWarp || batch_idx >= num_batch) {
             num_n_blocks = INT_MIN; // sort last
         } else if (is_causal) {
-            // sort by shortest member to process
-            num_n_blocks = num_n_blocks * blockn_divmod.divisor - num_m_blocks * blockm_divmod.divisor;
+            // sort by shortest member to process (in kBlockN units to avoid int32 overflow near INT_MAX)
+            int const m_in_n_blocks = blockn_divmod.div(
+                static_cast<int>(std::min<int64_t>(static_cast<int64_t>(num_m_blocks) * blockm_divmod.divisor, INT_MAX)));
+            num_n_blocks = num_n_blocks - m_in_n_blocks;
         }
         int4 batch_coords[ITEMS_PER_THREAD]; // 1 item per thread
         batch_coords[0] = make_int4(num_n_blocks, num_m_blocks, num_splits_dynamic, batch_idx);
@@ -183,9 +187,11 @@ __global__ void prepare_varlen_num_blocks_kernel(
         //         batch_coords[0].x, batch_coords[0].y, batch_coords[0].z, batch_coords[0].w);
         // } __syncthreads();
 
-        if (is_causal) {
+        if (is_causal && batch_coords[0].x > INT_MIN) {
             // reset value to num_n_blocks
-            batch_coords[0].x = blockn_divmod.div(batch_coords[0].x + batch_coords[0].y * blockm_divmod.divisor);
+            int const sorted_m_in_n_blocks = blockn_divmod.div(
+                static_cast<int>(std::min<int64_t>(static_cast<int64_t>(batch_coords[0].y) * blockm_divmod.divisor, INT_MAX)));
+            batch_coords[0].x = batch_coords[0].x + sorted_m_in_n_blocks;
         }
 
         // When sorting, we re-index some metadata by 'virtual batch index'
