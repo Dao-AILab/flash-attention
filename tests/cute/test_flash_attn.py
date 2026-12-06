@@ -260,7 +260,6 @@ def test_flash_attn_sm120_num_splits(num_splits):
 
 
 @pytest.mark.skipif(not IS_SM120, reason="SM120-only fp16-accumulate backward")
-@pytest.mark.parametrize("fp16_acc_mode", ["1", "2"], ids=["fp32_s", "split_fp16_s"])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("nheads_kv", [4, 2], ids=["mha", "gqa"])
 @pytest.mark.parametrize(
@@ -270,7 +269,7 @@ def test_flash_attn_sm120_num_splits(num_splits):
 )
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_sm120_bwd_fp16_acc(
-    fp16_acc_mode, dtype, causal, nheads_kv, dout_scale, monkeypatch
+    dtype, causal, nheads_kv, dout_scale, monkeypatch
 ):
     from flash_attn.cute import utils
 
@@ -285,7 +284,7 @@ def test_flash_attn_sm120_bwd_fp16_acc(
         utils._get_bwd_fp16_acc_override.cache_clear()
         grads_stock = torch.autograd.grad(out, (q, k, v), dout, retain_graph=True)
 
-        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", fp16_acc_mode)
+        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", "1")
         utils._get_bwd_fp16_acc_override.cache_clear()
         grads = torch.autograd.grad(out, (q, k, v), dout)
     finally:
@@ -310,6 +309,101 @@ def test_flash_attn_sm120_bwd_fp16_acc(
         stock_err = (g_stock.float() - g_ref).abs().max().item()
         atol = 2 * eps * g_ref.abs().max().item()
         assert (g.float() - g_ref).abs().max().item() <= stock_mult * stock_err + atol
+
+
+@pytest.mark.skipif(not IS_SM120, reason="SM120-only fp16-accumulate backward")
+@pytest.mark.parametrize("with_dlse", [False, True], ids=["do", "do_dlse"])
+@pytest.mark.parametrize("nheads_kv", [4, 2], ids=["mha", "gqa"])
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm120_bwd_fp16_acc_block_scale(
+    varlen, nheads_kv, with_dlse, monkeypatch
+):
+    """dO is scaled per m block of 64 query rows: its size here differs by row and by sequence
+    (1 down to 1e-5), so a partial multiplied back by another block's scale shows. dLSE joins
+    dPsum in dO's units and has to enter the scale: it is 1e3 times dO, and head 0 has no dO
+    at all (a loss through LSE only)."""
+    from flash_attn.cute import utils
+
+    torch.manual_seed(0)
+    dtype, nheads, d = torch.bfloat16, 4, 128
+    lens_q, lens_k = (130, 64, 77), (100, 70, 90)
+    if varlen:
+        total_q, total_k = sum(lens_q), sum(lens_k)
+        q = torch.randn(total_q, nheads, d, device="cuda", dtype=dtype, requires_grad=True)
+        k = torch.randn(total_k, nheads_kv, d, device="cuda", dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        cu_q, cu_k = (
+            torch.tensor([0, *itertools.accumulate(lens)], device="cuda", dtype=torch.int32)
+            for lens in (lens_q, lens_k)
+        )
+        out, lse = flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+            max_seqlen_q=max(lens_q), max_seqlen_k=max(lens_k), return_lse=True,
+        )
+        # one sequence each
+        bounds = [
+            (slice(sq, sq + lq), slice(sk, sk + lk))
+            for sq, lq, sk, lk in zip(
+                itertools.accumulate((0,) + lens_q), lens_q,
+                itertools.accumulate((0,) + lens_k), lens_k,
+            )
+        ]
+        row_scale = torch.cat(
+            [10.0 ** (-seq - 3 * torch.arange(lq) / lq) for seq, lq in enumerate(lens_q)]
+        ).to("cuda")
+        dout = torch.randn_like(out) * row_scale[:, None, None]
+        dlse = torch.randn_like(lse) * 1e3 * row_scale[None, :]
+    else:
+        batch, seqlen_q, seqlen_k = 2, 200, 130
+        q = torch.randn(batch, seqlen_q, nheads, d, device="cuda", dtype=dtype, requires_grad=True)
+        k = torch.randn(batch, seqlen_k, nheads_kv, d, device="cuda", dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        out, lse = flash_attn_func(q, k, v, return_lse=True)
+        row_scale = torch.stack(
+            [10.0 ** (-2 * b - 3 * torch.arange(seqlen_q) / seqlen_q) for b in range(batch)]
+        ).to("cuda")
+        dout = torch.randn_like(out) * row_scale[:, :, None, None]
+        dlse = torch.randn_like(lse) * 1e3 * row_scale[:, None, :]
+    if with_dlse:
+        dout[..., 0, :] = 0
+    outputs, grad_outputs = ((out, lse), (dout, dlse)) if with_dlse else (out, dout)
+    try:
+        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", "0")
+        utils._get_bwd_fp16_acc_override.cache_clear()
+        grads_stock = torch.autograd.grad(outputs, (q, k, v), grad_outputs, retain_graph=True)
+
+        monkeypatch.setenv("FLASH_ATTENTION_BWD_FP16_ACC", "1")
+        utils._get_bwd_fp16_acc_override.cache_clear()
+        grads = torch.autograd.grad(outputs, (q, k, v), grad_outputs)
+    finally:
+        monkeypatch.delenv("FLASH_ATTENTION_BWD_FP16_ACC", raising=False)
+        utils._get_bwd_fp16_acc_override.cache_clear()
+    if is_fake_mode():
+        return
+
+    # fp32 reference, one sequence at a time
+    q_ref, k_ref, v_ref = (t.detach().float().requires_grad_() for t in (q, k, v))
+    k_rep, v_rep = (t.repeat_interleave(nheads // nheads_kv, dim=-2) for t in (k_ref, v_ref))
+    if not varlen:
+        bounds = [(b, b) for b in range(batch)]
+    loss = 0.0
+    for rows_q, rows_k in bounds:
+        # (seqlen, nheads, d) -> (nheads, seqlen_q, seqlen_k)
+        scores = torch.einsum("shd,thd->hst", q_ref[rows_q], k_rep[rows_k]) / math.sqrt(d)
+        out_ref = torch.einsum("hst,thd->shd", scores.softmax(dim=-1), v_rep[rows_k])
+        loss = loss + (out_ref * dout[rows_q].float()).sum()
+        if with_dlse:
+            dlse_seq = dlse[:, rows_q] if varlen else dlse[rows_q]
+            loss = loss + (scores.logsumexp(dim=-1) * dlse_seq).sum()
+    grads_ref = torch.autograd.grad(loss, (q_ref, k_ref, v_ref))
+    eps = torch.finfo(dtype).eps
+    for name, g, g_stock, g_ref in zip("qkv", grads, grads_stock, grads_ref, strict=True):
+        assert torch.isfinite(g).all(), f"d{name} is not finite"
+        stock_err = (g_stock.float() - g_ref).abs().max().item()
+        atol = 2 * eps * g_ref.abs().max().item()
+        err = (g.float() - g_ref).abs().max().item()
+        assert err <= 2 * stock_err + atol, f"d{name}: {err=} against {stock_err=}"
 
 
 @pytest.mark.skipif(

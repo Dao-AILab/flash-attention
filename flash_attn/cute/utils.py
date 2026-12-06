@@ -152,12 +152,10 @@ def _get_bwd_tile_n_override() -> Optional[int]:
 
 
 @cache
-def _get_bwd_fp16_acc_override() -> int:
-    """FLASH_ATTENTION_BWD_FP16_ACC: 1 opts in to fp16-accumulate MMA on SM120 backward
-    (dP/dV/dK/dQ in fp16, S in fp32); 2 also splits S = Q @ K^T into two fp16 accumulators
-    (one per half of head_dim, summed in fp32); unset or 0 keeps fp32."""
-    value = _env_choice("FLASH_ATTENTION_BWD_FP16_ACC", (0, 1, 2))
-    return 0 if value is None else value
+def _get_bwd_fp16_acc_override() -> bool:
+    """FLASH_ATTENTION_BWD_FP16_ACC=1 opts in to fp16-accumulate MMAs on the SM120 backward
+    (dP, dV, dK and dQ accumulate in fp16; S = Q @ K^T stays in fp32). Unset or 0 keeps fp32."""
+    return _env_choice("FLASH_ATTENTION_BWD_FP16_ACC", (0, 1)) == 1
 
 
 def _compute_base_hash(func: Callable) -> str:

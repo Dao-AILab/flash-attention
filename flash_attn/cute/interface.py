@@ -1892,7 +1892,12 @@ def _compile_bwd_preprocess(
     softmax_scale = Float32(1.0)
     mCuTotalMBlocks = fake_tensor(Int32, (batchp1,), divisibility=1) if has_cu_total_m_blocks else None
     mOlo = fake_tensor(dtype, mO.shape, divisibility=128 // dtype.width) if has_o_lo else None
-    mdOScale = fake_tensor(Float32, (batch, mO.shape[-2]), divisibility=1) if has_do_scale else None
+    # one scale per m block, in dPsum's row order
+    mdOScale = (
+        fake_tensor(Float32, (*mPdPsum.shape[:-1], cute.sym_int()), divisibility=1)
+        if has_do_scale
+        else None
+    )
     mdOScaled = (
         fake_tensor(cutlass.Float16, mdO.shape, divisibility=128 // cutlass.Float16.width)
         if has_do_scale
@@ -1938,6 +1943,10 @@ def _bwd_preprocess(
     """Backward preprocess: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
 
     If o_lo (the bf16 rounding residual of out) is given, dpsum is formed from out + o_lo.
+
+    If do_scale and dout_scaled are given (the fp16-accumulate backward), the kernel writes each
+    m block's max |dout| (and |dlse|) to do_scale and dout divided by it, in fp16, to
+    dout_scaled; dpsum is in the same units.
     """
     assert (do_scale is None) == (dout_scaled is None)
     if row_max is not None:
@@ -2111,7 +2120,6 @@ def _get_bwd_inputs(
     sizes and spt.
     """
     block_size = block_sparse_tensors.block_size if block_sparse_tensors is not None else None
-    fp16_acc_mode = utils._get_bwd_fp16_acc_override()
     inputs = BwdHeuristicInputs(
         **fields,
         device_arch=arch,
@@ -2124,49 +2132,11 @@ def _get_bwd_inputs(
         requested_pack_gqa=utils._get_bwd_pack_gqa_override(),
         requested_head_loop=utils._get_bwd_head_loop_override(),
         disable_2cta=utils._get_disable_2cta_default(),
-        requested_fp16_acc=fp16_acc_mode >= 1,
-        requested_fp16_acc_s=fp16_acc_mode >= 2,
+        requested_fp16_acc=utils._get_bwd_fp16_acc_override(),
     )
     if bwd_selection_reads_num_sms(inputs):
         inputs = inputs._replace(num_sms=get_num_sms_for_selection(device_index, arch))
     return inputs
-
-
-def _compute_do_scale(
-    dout: torch.Tensor,
-    batch_size: int,
-    num_head: int,
-    seqlen_q: int,
-    cu_seqlens_q: Optional[torch.Tensor],
-    seqused_q: Optional[torch.Tensor],
-    *,
-    fake_mode: bool,
-) -> torch.Tensor:
-    """Per-(batch, head) max(|dO|) in float32, clamped at 1e-30 for fp16-acc dO scaling."""
-    device = dout.device
-    if fake_mode:
-        return torch.empty((batch_size, num_head), dtype=torch.float32, device=device)
-    if cu_seqlens_q is None and seqused_q is None:
-        return dout.abs().amax(dim=(1, 3)).float().clamp_min(1e-30)
-    if cu_seqlens_q is None:
-        valid = torch.arange(seqlen_q, device=device)[None, :] < seqused_q[:, None]
-        row_max = dout.abs().amax(dim=-1).float().masked_fill(~valid[:, :, None], 0.0)
-        return row_max.amax(dim=1).clamp_min(1e-30)
-    total_q = dout.shape[0]
-    t_idx = torch.arange(total_q, device=device)
-    b_idx = torch.searchsorted(cu_seqlens_q[1:], t_idx, right=True).clamp_max(batch_size - 1)
-    seq_end = (
-        cu_seqlens_q[b_idx] + seqused_q[b_idx]
-        if seqused_q is not None
-        else cu_seqlens_q[b_idx + 1]
-    )
-    valid = t_idx < seq_end
-    row_max = dout.abs().amax(dim=-1).float().masked_fill(~valid[:, None], 0.0)
-    do_scale = torch.zeros((batch_size, num_head), dtype=torch.float32, device=device)
-    do_scale.scatter_reduce_(
-        0, b_idx[:, None].expand(-1, num_head), row_max, reduce="amax", include_self=True
-    )
-    return do_scale.clamp_min_(1e-30)
 
 
 def _flash_attn_bwd(
@@ -2574,8 +2544,10 @@ def _flash_attn_bwd(
     dsink = torch.empty_like(learnable_sink) if learnable_sink is not None else None
 
     if config.fp16_acc:
-        do_scale = _compute_do_scale(
-            dout, batch_size, num_head, seqlen_q, cu_seqlens_q, seqused_q, fake_mode=fake_mode
+        # The preprocess writes dout / do_scale in fp16 and one do_scale per m block of tile_m
+        # query rows (dpsum's row order); the main kernel multiplies it back.
+        do_scale = torch.empty(
+            *scratch_shape[:-1], scratch_shape[-1] // tile_m, dtype=torch.float32, device=device
         )
         dout_scaled = torch.empty(dout.shape, dtype=torch.float16, device=device)
         q_bwd = q.to(torch.float16) if q.dtype != torch.float16 else q
@@ -2757,7 +2729,6 @@ def _flash_attn_bwd(
                 score_mod_bwd=score_mod_bwd,
                 out_dtype=dtype,
                 fp16_acc=config.fp16_acc,
-                fp16_acc_s=config.fp16_acc_s,
             )
         elif arch // 10 == 9:
             fa_bwd_obj = FlashAttentionBackwardSm90(
@@ -2850,7 +2821,7 @@ def _flash_attn_bwd(
         ]
         if arch // 10 in [8, 12]:
             compile_args.append(
-                to_cute_tensor(do_scale, assumed_align=4, leading_dim=1)
+                to_cute_tensor(do_scale, assumed_align=4)
                 if do_scale is not None
                 else None
             )

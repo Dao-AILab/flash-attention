@@ -45,7 +45,6 @@ def gemm(
     A_in_regs: cutlass.Constexpr[bool] = False,
     B_in_regs: cutlass.Constexpr[bool] = False,
     swap_AB: cutlass.Constexpr[bool] = False,
-    acc_hi: Optional[cute.Tensor] = None,
 ) -> None:
     if cutlass.const_expr(swap_AB):
         gemm(
@@ -61,20 +60,16 @@ def gemm(
             A_in_regs=B_in_regs,
             B_in_regs=A_in_regs,
             swap_AB=False,
-            acc_hi=acc_hi,
         )
     else:
-        k_steps = cute.size(tCsA.shape[2])
-        if cutlass.const_expr(acc_hi is not None):
-            assert k_steps % 2 == 0
         tCrA_copy_view = smem_thr_copy_A.retile(tCrA)
         tCrB_copy_view = smem_thr_copy_B.retile(tCrB)
         if cutlass.const_expr(not A_in_regs):
             cute.copy(smem_thr_copy_A, tCsA[None, None, 0], tCrA_copy_view[None, None, 0])
         if cutlass.const_expr(not B_in_regs):
             cute.copy(smem_thr_copy_B, tCsB[None, None, 0], tCrB_copy_view[None, None, 0])
-        for k in cutlass.range_constexpr(k_steps):
-            if k < k_steps - 1:
+        for k in cutlass.range_constexpr(cute.size(tCsA.shape[2])):
+            if k < cute.size(tCsA.shape[2]) - 1:
                 if cutlass.const_expr(not A_in_regs):
                     cute.copy(
                         smem_thr_copy_A, tCsA[None, None, k + 1], tCrA_copy_view[None, None, k + 1]
@@ -83,10 +78,7 @@ def gemm(
                     cute.copy(
                         smem_thr_copy_B, tCsB[None, None, k + 1], tCrB_copy_view[None, None, k + 1]
                     )
-            target_acc = (
-                acc_hi if cutlass.const_expr(acc_hi is not None and k >= k_steps // 2) else acc
-            )
-            cute.gemm(tiled_mma, target_acc, tCrA[None, None, k], tCrB[None, None, k], target_acc)
+            cute.gemm(tiled_mma, acc, tCrA[None, None, k], tCrB[None, None, k], acc)
             if cutlass.const_expr(k == 0 and hook_fn is not None):
                 hook_fn()
 
