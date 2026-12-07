@@ -576,6 +576,8 @@ elif not SKIP_CUDA_BUILD and IS_ROCM:
         ck_framework_flags = [f"-DCK_CMAKE_GPU_TARGET_IDS={ck_target_ids}"]
         # CK's unified framework selects device code from the first configured target
         # and does not yet support gfx1250, so use it only for single non-gfx1250 builds.
+        # TODO: Revert to `"gfx1250" in kernel_targets` once CK selects the target per
+        # kernel (ROCm/rocm-libraries#17264) and the CK submodule is bumped.
         if len(kernel_targets) > 1 or "gfx1250" in kernel_targets:
             ck_framework_flags += ["-DUSE_NEW_UNIFIED_FRAMEWORK=0"]
         cc_flag += ck_framework_flags
