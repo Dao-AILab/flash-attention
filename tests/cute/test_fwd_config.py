@@ -1238,10 +1238,14 @@ def test_sm107_native_pv_schedule_follows_its_table(pv_normalizer, causal, head_
 
 
 @pytest.mark.parametrize("dims", [_HD128, _HD192], ids=["hd128", "hd192"])
-def test_block_sparse_noncausal_is_not_static_persistent(dims):
+def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
     # A block mask (e.g. flex attention's causal block mask, which reaches FA4 as noncausal)
     # gives Q tiles different amounts of work; an up-front static split would idle SMs.
     dense = select_fwd_config(make_inputs(**dims))
     sparse = select_fwd_config(make_inputs(use_block_sparsity=True, **dims))
-    assert dense.is_static_persistent
-    assert not sparse.is_static_persistent
+    assert dense.is_static_persistent and not dense.use_clc_scheduler
+    assert sparse.use_clc_scheduler and not sparse.is_static_persistent
+    # Global LPT was measured on dense causal only; few tiles per SM would otherwise enable it.
+    few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
+    causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
+    assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global

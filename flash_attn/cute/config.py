@@ -1000,6 +1000,21 @@ def is_2cta_eligible(
     )
 
 
+def prefers_block_sparse_clc(inputs: FwdHeuristicInputs, *, num_splits: int) -> bool:
+    """Whether a block-sparse forward runs CLC by default.
+
+    Block-sparse work per tile is data dependent, so we are as permissive as possible with
+    dynamic scheduling, which measured good performance wins in this setting (GB300, flex
+    block masks at hd 128 and 192/128).
+    """
+    return (
+        inputs.device_capacity == 10
+        and inputs.use_block_sparsity
+        and not inputs.is_varlen
+        and num_splits == 1
+    )
+
+
 def can_use_static_persistent(
     inputs: FwdHeuristicInputs,
     *,
@@ -1012,10 +1027,7 @@ def can_use_static_persistent(
     """Whether static persistence supports this tile mapping."""
     if num_splits > 1 or use_clc_scheduler or inputs.has_varlen_q_semaphore:
         return False
-    # Block-sparse work per Q tile varies with the mask (a causal block mask is a triangle),
-    # so a static up-front tile split leaves SMs idle at the tail, and any SM held by a
-    # concurrent kernel (e.g. an NCCL collective) delays its whole share of tiles. Only
-    # truly dense noncausal calls have uniform tiles.
+    # Block-sparse work per tile is data dependent; see prefers_block_sparse_clc.
     dense_noncausal = (
         not inputs.causal
         and not inputs.local
@@ -1187,6 +1199,8 @@ def select_lpt_global(
         )
         and not inputs.local
         and not inputs.is_varlen
+        # Measured on dense causal only.
+        and not inputs.use_block_sparsity
         and num_tiles <= _GLOBAL_LPT_MAX_TILES_PER_SM * inputs.num_sms
     )
 
@@ -1896,10 +1910,12 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         num_n_blocks=num_n_blocks,
         is_split_kv=is_split_kv,
     )
-    # CLC runs by default only on measured cells; explicit configs may choose it elsewhere.
+    # CLC runs by default only on measured dense causal cells and on block-sparse calls;
+    # explicit configs may choose it elsewhere.
     default_clc, _ = causal_clc_policy(
         inputs, num_splits=num_splits, q_stage=q_stage, use_2cta_instrs=use_2cta_instrs
     )
+    default_clc = default_clc or prefers_block_sparse_clc(inputs, num_splits=num_splits)
     use_clc_scheduler = (
         is_sm100_family
         and (tuned.clc or default_clc)
