@@ -81,3 +81,55 @@ def test_cross_entropy_loss(
     out_pt.backward(g)
     out.backward(g)
     assert torch.allclose(x.grad, x_pt.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32] + ([torch.bfloat16] if is_sm8x else [])
+)
+@pytest.mark.parametrize("vocab_size,finite_start", [(32768, 20000), (50257, 40000)])
+@pytest.mark.parametrize("logit_scale", [1.0, 0.7])
+@pytest.mark.parametrize("lse_square_scale", [0.0, 1e-2])
+def test_cross_entropy_leading_neg_inf_blocks(
+    vocab_size, finite_start, logit_scale, lse_square_scale, dtype
+):
+    """Multi-block rows whose leading block(s) are all -inf must not poison online LSE with NaN."""
+    device = "cuda"
+    rtol, atol = (1e-5, 1e-6) if dtype == torch.float32 else (1e-3, 1e-4)
+    torch.random.manual_seed(0)
+
+    logits_pt = torch.full((4, vocab_size), float("-inf"), device=device, dtype=dtype)
+    logits_pt[:, finite_start : finite_start + 16] = torch.randn(
+        (4, 16), device=device, dtype=dtype
+    )
+    # Include a row whose finite logits live in block 0 as a mixed-batch control.
+    logits_pt[3, :] = float("-inf")
+    logits_pt[3, 0:16] = torch.randn(16, device=device, dtype=dtype)
+
+    labels = torch.tensor(
+        [finite_start, finite_start + 5, -100, 3], device=device, dtype=torch.long
+    )
+
+    logits_pt.requires_grad_(True)
+    logits = logits_pt.detach().clone().requires_grad_(True)
+
+    model = CrossEntropyLoss(
+        reduction="none",
+        logit_scale=logit_scale,
+        lse_square_scale=lse_square_scale,
+    )
+    out = model(logits, labels)
+
+    logits_pt_scaled = (logits_pt.float() * logit_scale) if logit_scale != 1.0 else logits_pt.float()
+    out_pt = F.cross_entropy(logits_pt_scaled, labels, reduction="none")
+    if lse_square_scale > 0.0:
+        lse_pt = torch.logsumexp(logits_pt_scaled, dim=-1)
+        out_pt = out_pt + torch.where(labels != -100, lse_square_scale * (lse_pt**2), 0.0)
+
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out, out_pt, rtol=rtol, atol=atol)
+
+    grad_out = torch.tensor([1.0, 0.5, 1.0, 0.25], device=device, dtype=out.dtype)
+    out.backward(grad_out)
+    out_pt.backward(grad_out)
+    assert torch.isfinite(logits.grad).all()
+    assert torch.allclose(logits.grad, logits_pt.grad, rtol=rtol, atol=atol)
