@@ -12,7 +12,9 @@ from quack import layout_utils
 import flash_attn.cute.utils as utils
 
 
-def pack_gqa_layout(T, qhead_per_kvhead, nheads_kv, head_idx, seqlen_idx=0):
+def pack_gqa_layout(
+    T, qhead_per_kvhead, nheads_kv, head_idx, seqlen_idx=0, kv_head_stride_factor=None
+):
     """Reshape a tensor to fold qhead_per_kvhead into the seqlen dimension (mode ``seqlen_idx``,
     0 by default).
 
@@ -31,7 +33,9 @@ def pack_gqa_layout(T, qhead_per_kvhead, nheads_kv, head_idx, seqlen_idx=0):
     shape_packed[seqlen_idx] = (qhead_per_kvhead, T.shape[seqlen_idx])
     stride_packed[seqlen_idx] = (head_stride, T.stride[seqlen_idx])
     shape_packed[head_idx] = nheads_kv
-    stride_packed[head_idx] = head_stride * qhead_per_kvhead
+    stride_packed[head_idx] = head_stride * (
+        qhead_per_kvhead if kv_head_stride_factor is None else kv_head_stride_factor
+    )
     return cute.make_tensor(
         T.iterator, cute.make_layout(tuple(shape_packed), stride=tuple(stride_packed))
     )
@@ -58,7 +62,7 @@ def _heads_first_order(T, head_idx):
     return [head_idx, *range(1, head_idx), 0, *range(head_idx + 1, cute.rank(T))]
 
 
-def qheads_first_tma_view(T, qhead_per_kvhead_valid, head_idx):
+def qheads_first_tma_view(T, qhead_per_kvhead_valid, head_idx, nheads_kv=1):
     """Return a heads-first TMA source with a dynamic extent equal to the real head count.
 
     .. note:: In-kernel Q-head padding (MLA).
@@ -75,12 +79,32 @@ def qheads_first_tma_view(T, qhead_per_kvhead_valid, head_idx):
         padding. TMA loads zero padded Q rows in forward and dO/P rows in backward.
         These rows produce dS = 0 and contribute nothing to dK/dV.
     """
-    T = select_modes(T, _heads_first_order(T, head_idx))
-    shape = (cutlass.Int32(qhead_per_kvhead_valid), *T.shape[1:])
-    return cute.make_tensor(T.iterator, cute.make_layout(shape, stride=T.stride))
+    if nheads_kv == 1:
+        T = select_modes(T, _heads_first_order(T, head_idx))
+        shape = (cutlass.Int32(qhead_per_kvhead_valid), *T.shape[1:])
+        return cute.make_tensor(T.iterator, cute.make_layout(shape, stride=T.stride))
+    # GQA (nheads_kv > 1): split head mode into (qhead_per_kvhead_valid, nheads_kv),
+    # producing a 5D (batched) or 4D (varlen) tensor with dynamic head extent so TMA
+    # zero-fills padded rows independently for every KV head.
+    head_stride = T.stride[head_idx]
+    shape = (
+        cutlass.Int32(qhead_per_kvhead_valid),
+        *T.shape[1:head_idx],
+        T.shape[0],
+        nheads_kv,
+        *T.shape[head_idx + 1 :],
+    )
+    stride = (
+        head_stride,
+        *T.stride[1:head_idx],
+        T.stride[0],
+        head_stride * qhead_per_kvhead_valid,
+        *T.stride[head_idx + 1 :],
+    )
+    return cute.make_tensor(T.iterator, cute.make_layout(shape, stride=stride))
 
 
-def regroup_padded_qheads(tma_tensor, qhead_per_kvhead, head_idx):
+def regroup_padded_qheads(tma_tensor, qhead_per_kvhead, head_idx, nheads_kv=1):
     """Fold a ``qheads_first_tma_view`` coordinate tensor into the pack-GQA layout
     ``((qhead_per_kvhead, seqlen), ..., 1, ...)``: ``pack_gqa_layout`` with the tile's head
     count, after undoing the heads-first permutation.
@@ -90,11 +114,27 @@ def regroup_padded_qheads(tma_tensor, qhead_per_kvhead, head_idx):
     reuses the head basis instead.
     """
     T = tma_tensor
-    order = _heads_first_order(T, head_idx)
-    shape = [T.shape[i] for i in order]
-    stride = [T.stride[i] for i in order]
-    shape[0], stride[0] = (qhead_per_kvhead, shape[0]), (stride[head_idx], stride[0])
-    shape[head_idx] = 1
+    if nheads_kv == 1:
+        order = _heads_first_order(T, head_idx)
+        shape = [T.shape[i] for i in order]
+        stride = [T.stride[i] for i in order]
+        shape[0], stride[0] = (qhead_per_kvhead, shape[0]), (stride[head_idx], stride[0])
+        shape[head_idx] = 1
+        return cute.make_tensor(T.iterator, cute.make_layout(tuple(shape), stride=tuple(stride)))
+    # Inverse of the GQA 5D/4D qheads_first_tma_view:
+    # (qh_valid, ..., seqlen, nheads_kv, ...) -> ((qhead_per_kvhead, seqlen), ..., nheads_kv, ...)
+    shape = [
+        (qhead_per_kvhead, T.shape[head_idx]),
+        *T.shape[1:head_idx],
+        T.shape[head_idx + 1],
+        *T.shape[head_idx + 2 :],
+    ]
+    stride = [
+        (T.stride[0], T.stride[head_idx]),
+        *T.stride[1:head_idx],
+        T.stride[head_idx + 1],
+        *T.stride[head_idx + 2 :],
+    ]
     return cute.make_tensor(T.iterator, cute.make_layout(tuple(shape), stride=tuple(stride)))
 
 

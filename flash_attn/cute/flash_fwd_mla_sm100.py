@@ -31,7 +31,7 @@ from flash_attn.cute import utils as fa_utils
 from flash_attn.cute import copy_utils as fa_copy_utils
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
-from flash_attn.cute.mask import AttentionMask
+from flash_attn.cute.mask import AttentionMask, AuxData
 import flash_attn.cute.blackwell_helpers as fa_sm100_utils
 from flash_attn.cute.flash_fwd_sm100 import DescaleTensors
 from flash_attn.cute.softmax import SoftmaxSm100, apply_learnable_sink, load_learnable_sink
@@ -77,7 +77,13 @@ class FlashAttentionMLAForwardSm100:
         use_clc_scheduler: bool = True,
         has_qk: bool = True,
         rescale_threshold: float = 8.0,
+        separate_kv: bool = False,
+        mask_mod: Optional[Callable] = None,
     ):
+        assert not (separate_kv and has_qk), "separate_kv requires has_qk=False"
+        self.separate_kv = separate_kv
+        self.mask_mod = mask_mod
+        self.mask_mod_vec_size = getattr(mask_mod, "__vec_size__", 1) if mask_mod is not None else 1
         self.is_causal = is_causal
         # Lazy online-softmax rescaling: the running row max (and hence the O/row_sum
         # rescale) is only updated when the new block max exceeds it by more than this
@@ -413,6 +419,7 @@ class FlashAttentionMLAForwardSm100:
         window_size_right: Int32 | int | None = None,
         learnable_sink: Optional[cute.Tensor] = None,
         mOlo: Optional[cute.Tensor] = None,          # same shape/dtype as mO: bf16 rounding residual of O
+        aux_data: AuxData = AuxData(),
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -424,6 +431,8 @@ class FlashAttentionMLAForwardSm100:
 
         if const_expr(self.has_qk):
             assert mQ is not None and mK is not None, "has_qk requires mQ and mK"
+        elif const_expr(self.separate_kv):
+            assert mQ is None and mK is not None, "separate_kv requires mQ is None and mK is not None"
         else:
             assert mQ is None and mK is None, "not has_qk disallows mQ and mK"
 
@@ -483,7 +492,10 @@ class FlashAttentionMLAForwardSm100:
             else None
         )
         # (b, s_q, h) -> (s_q, h, b) or (total_q, h) -> (total_q, h)
-        LSE_layout_transpose = [1, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 1]
+        if const_expr(self.separate_kv):
+            LSE_layout_transpose = [2, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 0]
+        else:
+            LSE_layout_transpose = [1, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 1]
         mLSE = (
             cute.make_tensor(mLSE.iterator, cute.select(mLSE.layout, mode=LSE_layout_transpose))
             if mLSE is not None
@@ -515,14 +527,15 @@ class FlashAttentionMLAForwardSm100:
                 for mX in (mQ, mQv, mO, mP)
             ]
         if const_expr(self.pack_gqa):
+            nheads_kv_pack = mV.shape[2] if const_expr(self.separate_kv) else self.nheads_kv
             mQ, mQv, mO, mP, mRowMax, mOlo = [
-                pack_gqa_layout(mX, self.qhead_per_kvhead, self.nheads_kv, head_idx=2)
+                pack_gqa_layout(mX, self.qhead_per_kvhead, nheads_kv_pack, head_idx=2)
                 if mX is not None
                 else None
                 for mX in (mQ, mQv, mO, mP, mRowMax, mOlo)
             ]
             if const_expr(mLSE is not None):
-                mLSE = pack_gqa_layout(mLSE, self.qhead_per_kvhead, self.nheads_kv, head_idx=1)
+                mLSE = pack_gqa_layout(mLSE, self.qhead_per_kvhead, nheads_kv_pack, head_idx=1)
         if const_expr(not self.pad_qheads):
             mQ_valid, mQv_valid, mO_valid, mP_valid = mQ, mQv, mO, mP
 
@@ -598,8 +611,8 @@ class FlashAttentionMLAForwardSm100:
         _tma_specs = [
             ("tma_atom_Q",  "tma_tensor_Q",  A, mQ_valid,  self.sQ_layout,  self.mma_tiler_QK,  tiled_mma_QK,  False),
             ("tma_atom_Qv", "tma_tensor_Qv", A, mQv_valid, self.sQv_layout, self.mma_tiler_QvV, tiled_mma_QvV, False),
-            ("tma_atom_K",  "tma_tensor_K",  B, mK,  self.sK_layout,  self.mma_tiler_QK,  tiled_mma_QK,  True),
-            ("tma_atom_V",  "tma_tensor_V",  B, mV,  self.sV_layout,  self.mma_tiler_QvV, tiled_mma_QvV, True),
+            ("tma_atom_K",  "tma_tensor_K",  B, mK if const_expr(self.has_qk) else None, self.sK_layout, self.mma_tiler_QK, tiled_mma_QK, True),
+            ("tma_atom_V",  "tma_tensor_V",  B, mK if const_expr(self.separate_kv) else mV, self.sV_layout, self.mma_tiler_QvV, tiled_mma_QvV, True),
             ("tma_atom_Vt", "tma_tensor_Vt", B, mVt, self.sVt_layout, self.mma_tiler_PVt, tiled_mma_PVt, True),
         ]
         _tmas = {}
@@ -785,6 +798,7 @@ class FlashAttentionMLAForwardSm100:
             mIndexTopk,
             mPageTable,
             learnable_sink,
+            aux_data,
             tma_atom_Q,
             tma_atom_Qv,
             tma_atom_K,
@@ -844,6 +858,7 @@ class FlashAttentionMLAForwardSm100:
         mIndexTopk: Optional[cute.Tensor],
         mPageTable: Optional[cute.Tensor],
         learnable_sink: Optional[cute.Tensor],
+        aux_data: AuxData,
         tma_atom_Q: cute.CopyAtom,
         tma_atom_Qv: cute.CopyAtom,
         tma_atom_K: Optional[cute.CopyAtom],
@@ -1266,6 +1281,7 @@ class FlashAttentionMLAForwardSm100:
                 sP_out=sP_out,
                 mCuSeqlensQ=mCuSeqlensQ,
                 learnable_sink=learnable_sink,
+                aux_data=aux_data,
             )
             tmem_alloc_barrier.arrive()
 
@@ -1674,10 +1690,10 @@ class FlashAttentionMLAForwardSm100:
                         mK.element_type,
                         arch=100,
                     )
-                # PagedKVManager for V/Vt: "K" mode → V (non-transposed), "V" mode → Vt (transposed)
+                # PagedKVManager for V/Vt: "K" mode → K (if separate_kv) or V, "V" mode → Vt (transposed)
                 paged_kv_V = PagedKVManager.create(
                     mPageTable,
-                    mV,
+                    mK if const_expr(self.separate_kv) else mV,
                     mVt_cta,
                     page_size_divmod,
                     batch_idx,
@@ -2577,6 +2593,7 @@ class FlashAttentionMLAForwardSm100:
         sP_out: Optional[cute.Tensor] = None,
         mCuSeqlensQ: Optional[cute.Tensor] = None,
         learnable_sink: Optional[cute.Tensor] = None,
+        aux_data: AuxData = AuxData(),
     ):
         # ==== softmax warpgroup ====
         # Description: computes softmax on S and writes the result to P
@@ -2687,6 +2704,23 @@ class FlashAttentionMLAForwardSm100:
                 )
 
             mask = AttentionMaskCls(seqlen)
+            if const_expr(self.mask_mod is not None):
+                head_divmod = (
+                    cute.fast_divmod_create_divisor_v2(self.qhead_per_kvhead)
+                    if const_expr(self.pack_gqa)
+                    else None
+                )
+                fastdiv_mods = (
+                    (
+                        cute.fast_divmod_create_divisor_v2(seqlen.seqlen_q),
+                        cute.fast_divmod_create_divisor_v2(seqlen.seqlen_k),
+                    )
+                    if const_expr(aux_data.tensors is not None)
+                    else (None, None)
+                )
+            else:
+                head_divmod = None
+                fastdiv_mods = (None, None)
             mask_fn = partial(
                 mask.apply_mask_sm100,
                 m_block=cluster_m_block,
@@ -2694,8 +2728,14 @@ class FlashAttentionMLAForwardSm100:
                 thr_tmem_load=tmem_load_thr,
                 mask_causal=self.is_causal,
                 mask_local=self.is_local,
+                mask_mod=self.mask_mod,
                 batch_idx=batch_idx,
                 head_idx=head_idx,
+                aux_data=aux_data,
+                fastdiv_mods=fastdiv_mods,
+                head_divmod=head_divmod,
+                vec_size=self.mask_mod_vec_size,
+                check_q_boundary=const_expr(self.mask_mod is not None),
                 r2p=False,  # TODO: fix r2p for 2cta
             )
             disable_mask = self.disable_bitmask and self.is_topk_gather
@@ -2795,7 +2835,10 @@ class FlashAttentionMLAForwardSm100:
                         1 - stage,
                         n_block,
                         mask_fn=partial(mask_fn, mask_seqlen=False)
-                        if const_expr(self.is_topk_gather and not self.disable_bitmask)
+                        if const_expr(
+                            (self.is_topk_gather and not self.disable_bitmask)
+                            or self.mask_mod is not None
+                        )
                         else None,
                     )
                     n_block -= 1
