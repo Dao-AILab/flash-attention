@@ -59,6 +59,9 @@ class FwdConfig:
     per-split KV range also depends on the M tile extent, q_stage * tile_m.
     ex2_emu_freq and ex2_emu_start_frg are the SM100/SM110 softmax exp2 emulation
     (freq 0 keeps hardware exp2 throughout); other architectures carry 0 and 0.
+    approximate_softmax (default False) opts into packed BF16 exponentials. A device-side
+    norm check selects the packed path or falls back to the configured exp2 path, with no
+    minimum sequence length.
     overlap_sO_sQ and kv_stage are the SM100 forward SMEM layout (see
     sm100_fwd_smem_bytes); other architectures carry False and 0.
     use_swapab selects the SM100/SM103 SwapAB decode kernel (flash_fwd_decode_sm100.py), where
@@ -2794,6 +2797,9 @@ class BwdConfig:
     passes of one tile per KV head that keeps K / V resident and dK / dV in TMEM.
     fold_LSE_dPsum folds the LSE / dPsum subtractions into the S / dP MMAs (NOTE [hdim64 LSE /
     dPsum fold into the S / dP MMA] in flash_bwd_sm100.py).
+    bf16_dq (default False, set via bwd_config=) writes dQ directly in BF16, rounding each
+    KV tile's contribution before accumulation instead of using the FP32 dQ buffer. It uses
+    the dense, unpacked head-dim-128 two-CTA backward kernel.
     """
 
     device_capacity: int
