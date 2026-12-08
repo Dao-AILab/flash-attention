@@ -4206,14 +4206,21 @@ def _compile_fwd_combine(
     )
 
 
-def combine_kernel_geometry(head_dim: int, num_splits: int) -> Tuple[int, int, int]:
-    """Return the combine kernel's (tile_m, k_block_size, log_max_splits) codegen key."""
+def combine_kernel_geometry(
+    head_dim: int, num_splits: int, partial_width: int = 32
+) -> Tuple[int, int, int]:
+    """Return the combine kernel's (tile_m, k_block_size, log_max_splits) codegen key.
+
+    partial_width is the bit width of the out_partial dtype (32 for fp32, 16 for fp16 / bf16).
+    """
     # If hdim is 96 or 192, it's faster to round them to 128 or 256 respectively
     # so that kBlockM is smaller and we have more parallelism.
     k_block_size = 64 if head_dim <= 64 else 128
     # We want kBlockM to be as small as possible to maximize parallelism.
     # E.g., if hdim is 64, we want kBlockM to be 16 so that we can use 256 threads, each reading 4 elements (floats).
-    tile_m = 16 if k_block_size == 64 else 8
+    # Each thread loads 128 bits of O_partial per row, so the 256 threads cover twice as many rows
+    # of 16-bit partials: kBlockM is 32 (hdim <= 64) or 16.
+    tile_m = (16 if k_block_size == 64 else 8) * (32 // partial_width)
     # If kBlockM == 8 then the minimum number of splits is 32.
     # TODO: we can deal w this by using 128 threads instead
     log_max_splits = max(math.ceil(math.log2(num_splits)), 5 if tile_m == 8 else 4)
@@ -4275,11 +4282,12 @@ def _flash_attn_fwd_combine(
     num_head = out_partial.shape[-2]
     num_splits = out_partial.shape[0]
     assert num_splits <= 256
-    tile_m, k_block_size, log_max_splits = combine_kernel_geometry(head_dim, num_splits)
-
     # Create combine kernel configuration
     dtype = torch2cute_dtype_map[out.dtype]
     dtype_partial = torch2cute_dtype_map[out_partial.dtype]
+    tile_m, k_block_size, log_max_splits = combine_kernel_geometry(
+        head_dim, num_splits, dtype_partial.width
+    )
     compile_key = (
         _get_device_arch() if _arch is None else _arch,
         dtype,
