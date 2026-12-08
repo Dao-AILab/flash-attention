@@ -1412,6 +1412,21 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
 
 
 @dataclass(frozen=True)
+class SplitRule:
+    """Options of the prepare kernel's per-sequence split rule; the defaults are the one-wave rule.
+
+    min_blocks_floor = (low_ctas, min_blocks) raises the one-wave rule's blocks per split to
+    min(ceil(tiles / low_ctas), min_blocks). wave_saturating_ctas, when set, lets
+    FlashPrepareScheduler.wave_model_splits coarsen the counts of sequences of about one length.
+    """
+
+    ctas_per_sm: int = 1
+    min_blocks_floor: tuple[int, int] | None = None
+    wave_saturating_ctas: int | None = None
+    wave_cta_fixed_blocks: int = 4
+
+
+@dataclass(frozen=True)
 class SwapABPolicy:
     """Shapes, admission, and split policy of the SM100/SM103 SwapAB decode kernel
     (flash_fwd_decode_sm100.py). The selector, validation, and interface use SWAPAB."""
@@ -1443,6 +1458,19 @@ class SwapABPolicy:
     split_min_blocks: int = 16
     split_ctas_per_sm: int = 4
     grid_ctas_per_sm: int = 8
+    # The prepare kernel's wave model (FlashPrepareScheduler.wave_model_splits) then coarsens
+    # those counts when the sequences have about one length: SwapAB fills SMEM, so its CTAs run
+    # one per SM in waves of num_sms, and a partial last wave of equal-length splits costs as
+    # much as a full one (e.g. hd64 decode, 32 rows x KV heads at 64K: 16 splits are 3.4 waves
+    # and took 1.17x the time of 9). Each CTA costs split_cta_fixed_blocks KV blocks of fixed work plus its
+    # blocks, streamed at full per-SM speed up to split_saturating_ctas_scale * target_ctas
+    # concurrent CTAs; fitted on 60 GB300 forced-split sweeps (1-32 splits), where the model's
+    # pick measured within 0.4% of the best count on average. GB300 decode, 192 shapes: geomean
+    # 0.992x (128K-wide page table) and 1.000x (tight) of the one-wave rule's time, up to 15%
+    # faster on hd64 rows of one length; 32 rows x 8 KV heads at 64K (~1.2 ms) measured 1-2%
+    # slower, where the model takes 1 split over the rule's 2.
+    split_cta_fixed_blocks: int = 4
+    split_saturating_ctas_scale: float = 1.5
     # Below this KV capacity the static split count is kept: a short capacity bounds how far
     # lengths can fall below it, so per-sequence counts cannot gain more than the prepare launch
     # costs (~1.5-2.5 us on B300; 256-token pages with a tight page table measured 1.2-1.7x slower
@@ -1610,17 +1638,22 @@ class SwapABPolicy:
         pow2_splits = 1 << (max(1, self.static_target_ctas(inputs) // bh).bit_length() - 1)
         return min(pow2_splits, self.max_splits, max(1, seqlen_k // self.min_tokens_per_split))
 
-    def split_policy(self, head_dim: int) -> dict:
-        """Split-rule options of prepare_scheduler.num_splits_for_sequence for SwapAB decode.
+    def split_policy(self, head_dim: int) -> SplitRule:
+        """The prepare kernel's split rule for SwapAB decode.
 
-        The prepare kernel's one-wave rule, at split_ctas_per_sm waves of one CTA per SM, with
-        blocks per split raised to min(ceil(tiles / low_ctas), split_min_blocks): small batches
-        aim at the static policy's DRAM-saturating CTA count, and splits keep at least
-        split_min_blocks blocks until the batch fills the one-wave target.
+        The one-wave rule, at split_ctas_per_sm waves of one CTA per SM, with blocks per split
+        raised to min(ceil(tiles / low_ctas), split_min_blocks): small batches aim at the static
+        policy's DRAM-saturating CTA count, and splits keep at least split_min_blocks blocks
+        until the batch fills the one-wave target. The wave model then picks the coarsest-fitting
+        count no finer than that.
         """
-        return dict(
+        return SplitRule(
             ctas_per_sm=self.split_ctas_per_sm,
             min_blocks_floor=(self.target_ctas(head_dim), self.split_min_blocks),
+            wave_saturating_ctas=round(
+                self.split_saturating_ctas_scale * self.target_ctas(head_dim)
+            ),
+            wave_cta_fixed_blocks=self.split_cta_fixed_blocks,
         )
 
     def config(self, inputs: FwdHeuristicInputs, num_splits: int) -> FwdConfig:
