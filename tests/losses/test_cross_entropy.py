@@ -133,3 +133,41 @@ def test_cross_entropy_leading_neg_inf_blocks(
     out_pt.backward(grad_out)
     assert torch.isfinite(logits.grad).all()
     assert torch.allclose(logits.grad, logits_pt.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32] + ([torch.bfloat16] if is_sm8x else [])
+)
+@pytest.mark.parametrize("layout", ["col_slice", "step2", "broadcast"])
+def test_cross_entropy_loss_non_contiguous_labels(dtype, layout):
+    device = "cuda"
+    rtol, atol = (1e-5, 1e-6) if dtype == torch.float32 else (1e-3, 1e-4)
+    torch.random.manual_seed(0)
+    n_rows, vocab_size = 128, 256
+    x_pt = torch.randn(n_rows, vocab_size, device=device, dtype=dtype, requires_grad=True)
+    x = x_pt.detach().clone().requires_grad_()
+
+    if layout == "col_slice":
+        # 2D label table slice: 16-byte aligned data_ptr but stride(0) == 4
+        table = torch.randint(0, vocab_size, (n_rows, 4), dtype=torch.long, device=device)
+        table[:4, 0] = -100
+        y = table[:, 0]
+    elif layout == "step2":
+        buf = torch.randint(0, vocab_size, (n_rows * 2,), dtype=torch.long, device=device)
+        buf[0:8:2] = -100
+        y = buf[::2]
+    else:
+        y = torch.tensor([7], dtype=torch.long, device=device).expand(n_rows)
+    assert not y.is_contiguous()
+
+    model_pt = torch.nn.CrossEntropyLoss(reduction="none")
+    model = CrossEntropyLoss(reduction="none")
+
+    out_pt = model_pt(x_pt.float(), y)
+    out = model(x, y)
+    assert torch.allclose(out, out_pt, rtol=1e-5, atol=1e-6)
+
+    g = torch.randn_like(out)
+    out_pt.backward(g)
+    out.backward(g)
+    assert torch.allclose(x.grad, x_pt.grad, rtol=rtol, atol=atol)

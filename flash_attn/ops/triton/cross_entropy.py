@@ -165,6 +165,8 @@ class CrossEntropyLoss(torch.autograd.Function):
         inplace_backward=False,
         process_group=None,
     ):
+        if not labels.is_contiguous():
+            labels = labels.contiguous()
         # For some reason Triton generates wrong code when labels has dtype long and its address
         # is not aligned to 16 bytes. The ld.global.b64 seems to load the wrong label index.
         if labels.dtype == torch.long and labels.data_ptr() % 16 != 0:
