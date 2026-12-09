@@ -977,6 +977,7 @@ def _flash_attn_fwd(
     use_dynamic_varlen = (
         mla_kernel is None and config.use_dynamic_varlen and scheduler_metadata is None
     )
+    use_dynamic_persistent = mla_kernel is None and config.use_dynamic_persistent
 
     is_split_kv = num_splits > 1
     if is_split_kv:
@@ -1102,10 +1103,10 @@ def _flash_attn_fwd(
     if qv is not None:
         # the MLA kernels write all num_splits partials (no per-batch dynamic split counts)
         assert scheduler_metadata is None, "scheduler_metadata is not supported with qv"
-    if use_dynamic_varlen:
-        # The dynamic scheduler computes tile counts on device and resets its semaphore at exit:
-        # no prepare kernel is needed. Allocate a zeroed semaphore per call; callers can reuse
-        # their own via scheduler_metadata to avoid the fill launch.
+    if use_dynamic_varlen or use_dynamic_persistent:
+        # The dynamic schedulers compute tile counts on device: no prepare kernel is needed.
+        # Allocate a zeroed semaphore per call; varlen callers can reuse their own via
+        # scheduler_metadata to avoid the fill launch.
         scheduler_metadata = SchedulerMetadataTensorsTorch(
             tile_count_semaphore=torch.zeros(1, dtype=torch.int32, device=device)
         )
@@ -1246,6 +1247,10 @@ def _flash_attn_fwd(
         else page_size % 64 == 0 if mla_1cta_kb64
         else page_size == config.tile_n
     )
+
+    if arch // 10 == 9 and not use_dynamic_persistent:
+        # SM90 claims tiles from the semaphore only on its dynamic persistent path.
+        tile_count_semaphore = None
 
     # SM90 / SM100 bound the V TMA loads of varlen / seqused_k calls by rewriting a per-CTA copy
     # of the V descriptor on device (see FlashAttentionForwardSm100 / Sm90 / Sm100SwapAB). One 128-byte slot
@@ -1460,6 +1465,8 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                is_static_persistent=config.is_static_persistent,
+                has_tile_count_semaphore=tile_count_semaphore is not None,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -1669,6 +1676,7 @@ def _flash_attn_fwd(
                 ])
                 if arch // 10 == 9:
                     compile_args.append(tensormap_workspace_tensor)
+                    compile_args.append(tile_count_semaphore_tensor)
             compile_args.append(current_stream)
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(*compile_args, options="--enable-tvm-ffi")
 
@@ -1765,6 +1773,7 @@ def _flash_attn_fwd(
                 ])
                 if arch // 10 == 9:
                     call_args.append(tensormap_workspace)
+                    call_args.append(tile_count_semaphore)
             _flash_attn_fwd.compile_cache[compile_key](*call_args)
     if is_split_kv:
         # Combine writes a seqlen-contiguous LSE. The MLA LSE is (..., s, h) contiguous, so
