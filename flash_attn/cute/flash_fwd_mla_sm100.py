@@ -1426,6 +1426,7 @@ class FlashAttentionMLAForwardSm100:
         producer_state: pipeline.PipelineState,
     ):
         pipeline_cpasync.consumer_wait(consumer_state)
+        cute.arch.fence_view_async_shared()
         with cute.arch.elect_one():
             pipeline_mma.producer_commit(producer_state)
         consumer_state.advance()
