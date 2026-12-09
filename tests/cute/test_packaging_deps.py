@@ -21,6 +21,9 @@ PYPROJECT_PATH = REPO_ROOT / "flash_attn" / "cute" / "pyproject.toml"
 ASSERT_DSL_FLOOR_PATH = REPO_ROOT / "tools" / "ci" / "assert_dsl_floor.py"
 RUN_FA4_CI_PATH = REPO_ROOT / "tools" / "ci" / "run_fa4_ci.py"
 
+BAD_QUACK_VERSIONS = ("0.5.3", "0.6.0", "0.6.1", "0.6.2", "0.6.3")
+MIN_SAFE_QUACK_VERSION = Version("0.6.4")
+
 
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -31,55 +34,87 @@ def _load_module(name: str, path: Path):
     return module
 
 
-def _read_quack_requirement() -> Requirement:
+def _read_pyproject_requirements() -> dict[str, Requirement]:
     with open(PYPROJECT_PATH, "rb") as f:
         deps = tomllib.load(f)["project"]["dependencies"]
-    reqs = [Requirement(d) for d in deps]
-    matches = [r for r in reqs if r.name == "quack-kernels"]
-    assert len(matches) == 1
-    return matches[0]
+    reqs: dict[str, Requirement] = {}
+    for dep in deps:
+        req = Requirement(dep)
+        assert req.name not in reqs, f"Duplicate dependency {req.name} in {PYPROJECT_PATH}"
+        reqs[req.name] = req
+    return reqs
 
 
-@pytest.mark.parametrize("bad_version", ["0.5.3", "0.6.0", "0.6.1", "0.6.2", "0.6.3"])
+def _satisfying_version(specifier: SpecifierSet) -> str:
+    """Synthesize a PEP 440 version string that satisfies ``specifier``."""
+    lower_bounds: list[Version] = []
+    for spec in specifier:
+        if spec.operator in ("==", "===") and not spec.version.endswith(".*"):
+            candidate = Version(spec.version)
+            if specifier.contains(candidate, prereleases=True):
+                return str(candidate)
+        if spec.operator in (">=", ">", "~="):
+            lower_bounds.append(Version(spec.version))
+
+    base = max(lower_bounds) if lower_bounds else Version("0.0.0")
+    major, minor, micro = (base.release + (0, 0, 0))[:3]
+    candidates = [
+        base,
+        Version(f"{major}.{minor}.{micro}"),
+        *(Version(f"{major}.{minor}.{micro + delta}") for delta in range(1, 11)),
+        Version(f"{major}.{minor + 1}.0"),
+        Version(f"{major + 1}.0.0"),
+    ]
+    for candidate in candidates:
+        if specifier.contains(candidate, prereleases=True):
+            return str(candidate)
+    raise AssertionError(f"Could not synthesize a version satisfying {specifier!s}")
+
+
+@pytest.mark.parametrize("bad_version", BAD_QUACK_VERSIONS)
 def test_pyproject_rejects_hanging_quack_versions(bad_version: str):
-    req = _read_quack_requirement()
+    req = _read_pyproject_requirements()["quack-kernels"]
     assert not req.specifier.contains(Version(bad_version), prereleases=True)
 
 
-@pytest.mark.parametrize("good_version", ["0.6.4", "0.6.5"])
-def test_pyproject_accepts_fixed_quack_versions(good_version: str):
-    req = _read_quack_requirement()
-    assert req.specifier.contains(Version(good_version), prereleases=True)
+def test_pyproject_has_satisfiable_quack_floor():
+    req = _read_pyproject_requirements()["quack-kernels"]
+    assert len(req.specifier) > 0
+    valid = Version(_satisfying_version(req.specifier))
+    assert req.specifier.contains(valid, prereleases=True)
+    assert valid >= MIN_SAFE_QUACK_VERSION
 
 
-@pytest.mark.parametrize(
-    "quack_version,expected_rc",
-    [
-        ("0.6.3", 1),
-        ("0.6.4", 0),
-        ("0.6.5", 0),
-    ],
-)
-def test_assert_dsl_floor_enforces_quack_floor(monkeypatch, quack_version: str, expected_rc: int):
+def test_assert_dsl_floor_accepts_satisfying_versions(monkeypatch):
     mod = _load_module("_test_assert_dsl_floor", ASSERT_DSL_FLOOR_PATH)
+    reqs = _read_pyproject_requirements()
     fake_versions = {
-        "nvidia-cutlass-dsl": "4.6.2",
-        "quack-kernels": quack_version,
-        "apache-tvm-ffi": "0.1.16",
+        name: _satisfying_version(reqs[name].specifier) for name in mod.CHECKED if name in reqs
     }
     monkeypatch.setattr(mod, "version", lambda pkg: fake_versions[pkg])
-    assert mod.main(str(PYPROJECT_PATH)) == expected_rc
+    assert mod.main(str(PYPROJECT_PATH)) == 0
+
+
+@pytest.mark.parametrize("bad_version", BAD_QUACK_VERSIONS)
+def test_assert_dsl_floor_enforces_quack_floor(monkeypatch, bad_version: str):
+    mod = _load_module("_test_assert_dsl_floor", ASSERT_DSL_FLOOR_PATH)
+    reqs = _read_pyproject_requirements()
+    fake_versions = {
+        name: _satisfying_version(reqs[name].specifier) for name in mod.CHECKED if name in reqs
+    }
+    fake_versions["quack-kernels"] = bad_version
+    monkeypatch.setattr(mod, "version", lambda pkg: fake_versions[pkg])
+    assert mod.main(str(PYPROJECT_PATH)) == 1
 
 
 def test_run_fa4_ci_read_dep_spec():
     mod = _load_module("_test_run_fa4_ci", RUN_FA4_CI_PATH)
+    reqs = _read_pyproject_requirements()
 
     quack_spec = mod.read_dep_spec(PYPROJECT_PATH, "quack-kernels")
     cutlass_spec = mod.read_dep_spec(PYPROJECT_PATH, "nvidia-cutlass-dsl")
 
-    assert quack_spec == ">=0.6.4"
-    assert not SpecifierSet(quack_spec).contains(Version("0.6.3"), prereleases=True)
-    assert SpecifierSet(quack_spec).contains(Version("0.6.4"), prereleases=True)
-
-    assert cutlass_spec == ">=4.6.2"
-    assert SpecifierSet(cutlass_spec).contains(Version("4.6.2"), prereleases=True)
+    assert SpecifierSet(quack_spec) == reqs["quack-kernels"].specifier
+    assert SpecifierSet(cutlass_spec) == reqs["nvidia-cutlass-dsl"].specifier
+    for bad_version in BAD_QUACK_VERSIONS:
+        assert not SpecifierSet(quack_spec).contains(Version(bad_version), prereleases=True)
