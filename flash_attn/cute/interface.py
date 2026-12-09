@@ -65,6 +65,10 @@ from flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
 from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
 from flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
 from flash_attn.cute.flash_fwd_sm120 import FlashAttentionForwardSm120
+from flash_attn.cute.flash_fwd_hd512_sm120 import (
+    FlashAttentionDecodeHd512Sm120,
+    FlashAttentionForwardHd512Sm120,
+)
 from flash_attn.cute.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
 from flash_attn.cute.flash_bwd import FlashAttentionBackwardSm80
 from flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90
@@ -934,7 +938,7 @@ def _flash_attn_fwd(
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     if qv is not None:
-        assert arch // 10 in [10, 11], "only support Blackwell arch with qv"
+        assert arch // 10 in [10, 11] or (arch // 10 == 12 and head_dim == 128 and head_dim_v == 512), "only support Blackwell arch with qv"
     num_sms = get_num_sms_for_selection(device.index, arch)
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
@@ -973,7 +977,9 @@ def _flash_attn_fwd(
     mla_1cta = mla_kernel in ("1cta", "1cta_kb64")
     mla_1cta_kb64 = mla_kernel == "1cta_kb64"
     use_swapab = mla_kernel is None and config.use_swapab
-    prepare_split_metadata = mla_kernel is None and needs_split_metadata(config, inputs)
+    use_sm120_hd512 = arch // 10 == 12 and qv is None and head_dim == 512 and head_dim_v == 512
+    use_sm120_hd512_mla = arch // 10 == 12 and qv is not None and head_dim == 128 and head_dim_v == 512
+    prepare_split_metadata = mla_kernel is None and not use_sm120_hd512 and needs_split_metadata(config, inputs)
     use_dynamic_varlen = (
         mla_kernel is None and config.use_dynamic_varlen and scheduler_metadata is None
     )
@@ -989,7 +995,9 @@ def _flash_attn_fwd(
             else ((batch_size, num_head, seqlen_q) if cu_seqlens_q is None else (num_head, total_q))
         )
         lse_partial = torch.empty(num_splits, *lse_partial_shape, dtype=torch.float32, device=device)
-        lse_partial_kernel = lse_partial if qv is None else lse_partial.transpose(-1, -2)
+        lse_partial_kernel = (
+            lse_partial if (qv is None or use_sm120_hd512_mla) else lse_partial.transpose(-1, -2)
+        )
 
     if softcap is not None:
         assert score_mod is None, "softcap and score_mod cannot be used together"
@@ -1047,7 +1055,7 @@ def _flash_attn_fwd(
         assert q is None or qv.shape[:-1] == q.shape[:-1]
         assert qv.shape[-1] == head_dim_v
         assert head_dim_v == 512
-        assert q is None or head_dim == 64
+        assert q is None or head_dim == 64 or use_sm120_hd512_mla
         assert not local, "local not yet supported with qv"
         # validate_mla_fwd_config keeps descales, fp8 and split kv on the 1CTA kernel.
         assert softcap is None
@@ -1367,7 +1375,7 @@ def _flash_attn_fwd(
             # MLA: the transposed lse_partial view, whose seqlen mode is the contiguous one
             lse_tensor = (
                 to_cute_tensor(lse_partial, assumed_align=4)
-                if qv is None
+                if (qv is None or use_sm120_hd512_mla)
                 else to_cute_tensor(
                     lse_partial_kernel, assumed_align=4,
                     leading_dim=lse_partial_kernel.ndim - 2,
@@ -1566,32 +1574,107 @@ def _flash_attn_fwd(
                     **mxfp8_kwargs,
                 )
         elif arch // 10 == 12:
-            # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
-            fa_fwd = FlashAttentionForwardSm120(
-                dtype,
-                head_dim,
-                head_dim_v,
-                qhead_per_kvhead,
-                is_causal=causal,
-                is_local=local,
-                pack_gqa=config.pack_gqa,
-                tile_m=config.tile_m,
-                tile_n=config.tile_n,
-                num_stages=1,
-                num_threads=128,
-                Q_in_regs=False,
-                score_mod=score_mod,
-                mask_mod=mask_mod,
-                has_aux_tensors=aux_tensors is not None,
-                q_subtile_factor=q_subtile_factor,
-                kv_subtile_factor=kv_subtile_factor,
-            )
+            if use_sm120_hd512_mla:
+                fa_fwd = FlashAttentionDecodeHd512Sm120(
+                    dtype,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    pack_gqa=config.pack_gqa,
+                    is_split_kv=is_split_kv,
+                    has_qv=True,
+                    mask_mod=mask_mod,
+                )
+            elif use_sm120_hd512 and config.tile_m == 16:
+                fa_fwd = FlashAttentionDecodeHd512Sm120(
+                    dtype,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    pack_gqa=config.pack_gqa,
+                    is_split_kv=is_split_kv,
+                    has_qv=False,
+                    mask_mod=mask_mod,
+                )
+            elif use_sm120_hd512:
+                fa_fwd = FlashAttentionForwardHd512Sm120(
+                    dtype,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    pack_gqa=config.pack_gqa,
+                    is_split_kv=is_split_kv,
+                    mask_mod=mask_mod,
+                )
+            else:
+                # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
+                fa_fwd = FlashAttentionForwardSm120(
+                    dtype,
+                    head_dim,
+                    head_dim_v,
+                    qhead_per_kvhead,
+                    is_causal=causal,
+                    is_local=local,
+                    pack_gqa=config.pack_gqa,
+                    tile_m=config.tile_m,
+                    tile_n=config.tile_n,
+                    num_stages=1,
+                    num_threads=128,
+                    Q_in_regs=False,
+                    score_mod=score_mod,
+                    mask_mod=mask_mod,
+                    has_aux_tensors=aux_tensors is not None,
+                    q_subtile_factor=q_subtile_factor,
+                    kv_subtile_factor=kv_subtile_factor,
+                )
         else:
             raise ValueError(
                 f"Unsupported compute capability: {arch}. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
             )
         # TODO: check @can_implement
-        if qv is not None:
+        if use_sm120_hd512_mla or (use_sm120_hd512 and config.tile_m == 16):
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                qv_tensor if use_sm120_hd512_mla else None,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_sm120_hd512:
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif qv is not None:
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
                 fa_fwd,
                 q_tensor,
@@ -1686,7 +1769,40 @@ def _flash_attn_fwd(
                 for t in (q_call, k_call, v_call, qv_call)
             ]
         descale_tensors = DescaleTensors(*descales) if has_descale else None
-        if qv is not None:
+        if use_sm120_hd512_mla or (use_sm120_hd512 and config.tile_m == 16):
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if not is_split_kv else out_partial,
+                lse_partial_kernel if is_split_kv else lse,
+                softmax_scale,
+                qv if use_sm120_hd512_mla else None,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+            )
+        elif use_sm120_hd512:
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if not is_split_kv else out_partial,
+                lse_partial_kernel if is_split_kv else lse,
+                softmax_scale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+            )
+        elif qv is not None:
             _flash_attn_fwd.compile_cache[compile_key](
                 q_call,
                 qv_call,
