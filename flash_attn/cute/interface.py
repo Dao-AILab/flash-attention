@@ -8,7 +8,7 @@ import operator
 import warnings
 from dataclasses import replace
 from functools import lru_cache
-from typing import Callable, NamedTuple, Optional, Tuple
+from typing import Callable, Literal, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -27,6 +27,7 @@ from flash_attn.cute.config import (
     FwdHeuristicInputs,
     MlaFwdConfig,
     MlaFwdHeuristicInputs,
+    PvNormalizer,
     bwd_q_subtile_factor,
     bwd_selection_reads_num_sms,
     config_kv_subtile_factor,
@@ -461,12 +462,20 @@ class BlockScales(NamedTuple):
     v_bf16: the original BF16 V (same shape as V), required exactly for causal native PV.
        A V scale is shared by 32 keys, so KV blocks on a query tile's diagonal use BF16 P
        and v_bf16 instead of the quantized V to keep future keys out of earlier rows.
+    pv_normalizer: the sum that normalizes native PV's O (requires v).
+      - "rounded_p" (default): the sum of the rounded P consumed by PV.
+      - "fp32": the FP32 sum before rounding P. It skips the rounded-P row sum but can
+        differ from the sum of P consumed by PV.
+    Both bias P by 2^8 and update the running row max at every step. LSE always uses the
+    FP32 sum. Causal diagonal blocks use BF16 P and v_bf16; other native PV blocks use E4M3 P
+    and MXFP8 V.
     """
 
     q: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor | None = None
     v_bf16: torch.Tensor | None = None
+    pv_normalizer: Literal["rounded_p", "fp32"] = "rounded_p"
 
 
 def _check_shared_kv_scales(scales) -> None:
@@ -539,10 +548,16 @@ def _validate_block_scales(
 
     layout_inputs groups unsupported varlen, paged, and block-sparse inputs.
     pv_unsupported groups sinks, modifiers, and auxiliary data rejected by native PV.
-    Causal native PV requires scales.v_bf16.
+    Causal native PV requires scales.v_bf16; scales.pv_normalizer applies to native PV only.
     """
     pv = scales.v is not None
     v_bf16 = scales.v_bf16
+    if scales.pv_normalizer not in ("rounded_p", "fp32"):
+        raise ValueError(
+            f'BlockScales.pv_normalizer must be "rounded_p" or "fp32", got {scales.pv_normalizer!r}'
+        )
+    if scales.pv_normalizer != "rounded_p" and not pv:
+        raise ValueError("pv_normalizer requires native MXFP8 PV (scales.v)")
     if v_bf16 is not None and not pv:
         raise ValueError("v_bf16 requires native MXFP8 PV (scales.v)")
     mode = "Native MXFP8 PV" if pv else "QK MXFP8"
@@ -738,6 +753,7 @@ def _flash_attn_fwd(
         (block_scales.q, block_scales.k, block_scales.v) if qk_blockscaled else (None, None, None)
     )
     v_bf16 = block_scales.v_bf16 if qk_blockscaled else None
+    pv_normalizer = block_scales.pv_normalizer if qk_blockscaled else "rounded_p"
     if cu_seqlens_k is None:
         if page_table is None:
             assert k is None or k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)
@@ -943,6 +959,7 @@ def _flash_attn_fwd(
         requires_grad=requires_grad or any(t.requires_grad for t in aux_tensors or ()),
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
+        pv_normalizer=PvNormalizer(pv_normalizer),
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
@@ -1317,7 +1334,7 @@ def _flash_attn_fwd(
 
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
-                        get_broadcast_dims(v_bf16) if v_bf16 is not None else None)
+                        get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
 
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -1520,7 +1537,12 @@ def _flash_attn_fwd(
                 fwd_cls = FlashAttentionForwardSm100
                 # SwapAB never runs block scales (config.SWAPAB.rejection).
                 mxfp8_kwargs = (
-                    dict(qk_blockscaled=True, pv_blockscaled=pv_blockscaled) if qk_blockscaled else {}
+                    dict(
+                        qk_blockscaled=True, pv_blockscaled=pv_blockscaled,
+                        pv_normalizer=pv_normalizer,
+                    )
+                    if qk_blockscaled
+                    else {}
                 )
                 if use_swapab:
                     from flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
@@ -3904,6 +3926,8 @@ def flash_attn_func(
           from quantize_v_to_fp8_with_sf (MN=V channels, K=key positions, groups of 32 keys).
         - BlockScales(q, k, v, v_bf16): causal native MXFP8 PV; v_bf16 is the original BF16 V
           (see BlockScales).
+        - BlockScales(..., pv_normalizer="fp32"): native PV normalized by the FP32 sum of P
+          (see BlockScales).
         Native MXFP8 PV does not support local or modified attention.
         BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
         attention.
@@ -4182,14 +4206,21 @@ def _compile_fwd_combine(
     )
 
 
-def combine_kernel_geometry(head_dim: int, num_splits: int) -> Tuple[int, int, int]:
-    """Return the combine kernel's (tile_m, k_block_size, log_max_splits) codegen key."""
+def combine_kernel_geometry(
+    head_dim: int, num_splits: int, partial_width: int = 32
+) -> Tuple[int, int, int]:
+    """Return the combine kernel's (tile_m, k_block_size, log_max_splits) codegen key.
+
+    partial_width is the bit width of the out_partial dtype (32 for fp32, 16 for fp16 / bf16).
+    """
     # If hdim is 96 or 192, it's faster to round them to 128 or 256 respectively
     # so that kBlockM is smaller and we have more parallelism.
     k_block_size = 64 if head_dim <= 64 else 128
     # We want kBlockM to be as small as possible to maximize parallelism.
     # E.g., if hdim is 64, we want kBlockM to be 16 so that we can use 256 threads, each reading 4 elements (floats).
-    tile_m = 16 if k_block_size == 64 else 8
+    # Each thread loads 128 bits of O_partial per row, so the 256 threads cover twice as many rows
+    # of 16-bit partials: kBlockM is 32 (hdim <= 64) or 16.
+    tile_m = (16 if k_block_size == 64 else 8) * (32 // partial_width)
     # If kBlockM == 8 then the minimum number of splits is 32.
     # TODO: we can deal w this by using 128 threads instead
     log_max_splits = max(math.ceil(math.log2(num_splits)), 5 if tile_m == 8 else 4)
@@ -4251,11 +4282,12 @@ def _flash_attn_fwd_combine(
     num_head = out_partial.shape[-2]
     num_splits = out_partial.shape[0]
     assert num_splits <= 256
-    tile_m, k_block_size, log_max_splits = combine_kernel_geometry(head_dim, num_splits)
-
     # Create combine kernel configuration
     dtype = torch2cute_dtype_map[out.dtype]
     dtype_partial = torch2cute_dtype_map[out_partial.dtype]
+    tile_m, k_block_size, log_max_splits = combine_kernel_geometry(
+        head_dim, num_splits, dtype_partial.width
+    )
     compile_key = (
         _get_device_arch() if _arch is None else _arch,
         dtype,

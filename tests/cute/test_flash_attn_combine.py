@@ -374,3 +374,47 @@ def test_flash_attn_combine_virtual_batch_idx(num_splits, seqlen, d, dtype):
             out[b, :sl], lse[b, :sl],
             out_ref[b, :sl], lse_ref[b, :sl], dtype,
         )
+
+
+@pytest.mark.parametrize("partial_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d", [64, 96, 128, 256])
+@pytest.mark.parametrize("seqlen", [1, 3, 16, 113, 129, 1024])
+@pytest.mark.parametrize("num_splits", [1, 2, 5, 17, 55])
+@pytest.mark.parametrize("varlen", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_combine_half_partial(varlen, num_splits, seqlen, d, partial_dtype):
+    """fp16 / bf16 out_partial: each thread loads 8 elements per row, so the tile holds twice as
+    many rows as with fp32 partials."""
+    device = "cuda"
+    torch.random.manual_seed(1)
+    random.seed(1)
+    batch_size, nheads = 3, 8
+    if varlen:
+        seqlens_list = [random.randint(1, seqlen) for _ in range(batch_size)]
+        total_q = sum(seqlens_list)
+        cu_seqlens = torch.zeros(batch_size + 1, device=device, dtype=torch.int32)
+        cu_seqlens[1:] = torch.cumsum(torch.tensor(seqlens_list, device=device), dim=0)
+        out_partial = torch.randn(num_splits, total_q, nheads, d, device=device, dtype=partial_dtype)
+        lse_partial = torch.randn(
+            num_splits, nheads, total_q, device=device, dtype=torch.float32
+        ).transpose(-1, -2)
+        lse_partial[num_splits // 2 :, : total_q // 3] = -float("inf")
+        kwargs = dict(cu_seqlens=cu_seqlens)
+    else:
+        out_partial = torch.randn(
+            num_splits, batch_size, seqlen, nheads, d, device=device, dtype=partial_dtype
+        )
+        lse_partial = torch.randn(
+            num_splits, batch_size, nheads, seqlen, device=device, dtype=torch.float32
+        ).transpose(-1, -2)
+        lse_partial[num_splits // 2 :, : batch_size // 3] = -float("inf")
+        kwargs = {}
+
+    for out_dtype in (partial_dtype, torch.float32):
+        out, lse = flash_attn_combine(
+            out_partial, lse_partial, out_dtype=out_dtype, return_lse=True, **kwargs
+        )
+        if is_fake_mode():
+            continue
+        out_ref, lse_ref = attention_combine_ref(out_partial.float(), lse_partial)
+        check_combine_results(out, lse, out_ref, lse_ref, out_dtype)
