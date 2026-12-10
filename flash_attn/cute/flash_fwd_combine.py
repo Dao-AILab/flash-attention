@@ -90,6 +90,10 @@ class FlashAttentionForwardCombine:
             return False
         if (tile_m * max_splits) % num_threads != 0:
             return False
+        # The O_partial copy gives each thread 128 bits of one row, so num_threads must cover
+        # exactly tile_m rows of k_block_size elements (sO, sLSE and sMaxValidSplit hold tile_m rows).
+        if tile_m * k_block_size * dtype_partial.width != num_threads * 128:
+            return False
         return True
 
     def _setup_attributes(self):
@@ -103,6 +107,7 @@ class FlashAttentionForwardCombine:
         )
         gmem_threads_per_row = k_block_gmem // async_copy_elems
         assert self.num_threads % gmem_threads_per_row == 0
+        assert self.num_threads // gmem_threads_per_row == self.tile_m
 
         # Async copy atom for O partial load
         atom_async_copy_partial = cute.make_copy_atom(
@@ -123,7 +128,8 @@ class FlashAttentionForwardCombine:
         atom_universal_copy = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(),
             self.dtype,
-            num_bits_per_copy=async_copy_elems * self.dtype.width,
+            # O is only 16-byte aligned: 8 fp32 values per thread (16-bit partials) go as 2 stores
+            num_bits_per_copy=min(async_copy_elems * self.dtype.width, universal_copy_bits),
         )
         self.gmem_tiled_copy_O = cute.make_tiled_copy_tv(
             atom_universal_copy,

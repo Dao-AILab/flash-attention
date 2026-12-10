@@ -315,9 +315,10 @@ class BlockSparsityKernel:
                 if is_partial:
                     curr_mask_idx[num_mask_blocks] = n_block
                     num_mask_blocks += 1
-                elif is_full and const_expr(self.compute_full_blocks):
-                    curr_full_idx[num_full_blocks] = n_block
-                    num_full_blocks += 1
+                elif const_expr(self.compute_full_blocks):
+                    if is_full:
+                        curr_full_idx[num_full_blocks] = n_block
+                        num_full_blocks += 1
 
         # Only thread 0 writes back the counts
         if tidx == 0:

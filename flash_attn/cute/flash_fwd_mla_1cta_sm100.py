@@ -3563,3 +3563,7 @@ class FlashAttentionMLAForward1CtaSm100:
                     (tOrO_t2r_frg[j], tOrO_t2r_frg[j + 1]), (scale, scale)
                 )
             cute.copy(thr_tmem_store, tOrO_t2r_frg, tOtO_r2t_cur)
+        # The callers release this O stage to the MMA warp right after the rescale: wait
+        # for the stores (tcgen05.wait::st) first, so the next P @ V starts from the
+        # rescaled O. Same as correction_rescale in flash_fwd_mla_sm100.py.
+        cute.arch.fence_view_async_tmem_store()
