@@ -2435,10 +2435,11 @@ def _flash_attn_bwd(
     dpsum = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
     lse_log2 = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
 
-    # GQA (qhead_per_kvhead > 1) needs dK/dV accum+postprocess since multiple Q heads
-    # accumulate into the same dK/dV. SM90 varlen_k with qhead_per_kvhead==1 now uses
-    # ragged TMA tensors for direct store, so no longer needs accum+postprocess.
-    dKV_postprocess = qhead_per_kvhead // bwd_pack_factor > 1 and not bwd_head_loop
+    # GQA needs dK/dV accum+postprocess when several tiles accumulate into the same dK/dV.
+    # SM90 varlen_k with one tile per KV head uses ragged TMA tensors for direct store.
+    dKV_postprocess = (
+        qhead_per_kvhead // (bwd_pack_factor * config.heads_per_tile) > 1 and not bwd_head_loop
+    )
     if dKV_postprocess:
         # Same rounding as the kernel's tile_hdimv and the postprocess (64 with dKV_swapAB on
         # SM90): the GQA epilogue reduces tile_n * tile_hdimv fp32 values per block.
@@ -2717,6 +2718,7 @@ def _flash_attn_bwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
+                heads_per_tile=config.heads_per_tile,
                 spt=config.spt,
                 registers=config.registers,
             )

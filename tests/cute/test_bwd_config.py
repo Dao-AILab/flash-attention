@@ -9,6 +9,7 @@ from flash_attn.cute.config import (
     Sm100BwdRegisters,
     bwd_pack_gqa_heuristic,
     bwd_q_subtile_factor,
+    bwd_selection_reads_num_sms,
     config_kv_subtile_factor,
     select_bwd_config,
     select_bwd_fold,
@@ -402,7 +403,7 @@ def test_fold_LSE_dPsum_is_off_outside_its_scope(changes):
             "2CTA instructions are not supported",
         ),
         (
-            make_inputs(device_arch=90, num_heads_kv=4),
+            make_inputs(device_arch=90, num_heads_kv=4, num_sms=132),
             {"num_threads": 512, "registers": Sm90BwdRegisters(160, 160, 32)},
             "need 2 MMA warp groups",
         ),
@@ -799,6 +800,60 @@ def test_bwd_pack_gqa_heuristic_partial_pack_keeps_half_the_gain():
     assert bwd_pack_gqa_heuristic(
         inputs._replace(causal=False), tile_m=128, tile_n=128, cluster_size=1, kv_group=4
     )
+
+
+def _sm90_head_loop_inputs(head_dim, hq, hkv, seqlen, batch, **changes):
+    return make_inputs(
+        device_arch=90,
+        head_dim=head_dim,
+        head_dim_v=head_dim,
+        num_heads=hq,
+        num_heads_kv=hkv,
+        num_sms=132,
+        batch_size=batch,
+        max_seqlen_q=seqlen,
+        max_seqlen_k=seqlen,
+        total_q=batch * seqlen,
+        total_k=batch * seqlen,
+        **changes,
+    )
+
+
+# (head_dim, num_heads, num_heads_kv, seqlen, batch), changes, expected heads_per_tile
+# fmt: off
+SM90_HEAD_LOOP_CASES = [
+    ((128, 32, 8, 2048, 16), {}, 4),  # whole group
+    ((128, 32, 1, 2048, 16), {}, 32),  # MQA non-causal: whole group
+    ((128, 32, 8, 2048, 16), dict(causal=True), 4),  # causal group of 4: whole group
+    ((128, 32, 2, 2048, 16), dict(causal=True), 2),  # causal group of 16: pairs
+    ((64, 32, 2, 2048, 16), dict(causal=True), 4),  # hdim 64: four heads
+    ((128, 28, 4, 2048, 16), dict(causal=True), 1),  # causal group of 7: no subgroup
+    ((128, 32, 8, 8192, 1), dict(causal=True), 1),  # one sequence: long-tile tail
+    ((256, 32, 8, 2048, 16), {}, 1),  # hdim > 128
+    ((128, 32, 8, 2048, 16), dict(local=True), 1),
+    ((128, 32, 8, 2048, 16), dict(deterministic=True), 1),
+    ((128, 32, 8, 2048, 16), dict(requested_head_loop=False), 1),
+    ((256, 32, 8, 8192, 1), dict(causal=True, requested_head_loop=True), 4),
+    ((128, 32, 32, 2048, 16), {}, 1),  # MHA
+]
+# fmt: on
+
+
+@pytest.mark.parametrize("args,changes,expected", SM90_HEAD_LOOP_CASES)
+def test_sm90_head_loop_selection(args, changes, expected):
+    assert select_bwd_config(_sm90_head_loop_inputs(*args, **changes)).heads_per_tile == expected
+
+
+@pytest.mark.parametrize("args,changes,expected", SM90_HEAD_LOOP_CASES)
+def test_sm90_head_loop_reads_num_sms_only_to_choose(args, changes, expected):
+    """Without an SM count, SM90 selection fails exactly where bwd_selection_reads_num_sms says
+    the head loop heuristic runs."""
+    inputs = _sm90_head_loop_inputs(*args, **changes)._replace(num_sms=0)
+    if bwd_selection_reads_num_sms(inputs):
+        with pytest.raises(ValueError, match="needs num_sms"):
+            select_bwd_config(inputs)
+    else:
+        select_bwd_config(inputs)
 
 
 # Interface: these run on CPU with fake tensors and stop at the compile-cache lookup.
