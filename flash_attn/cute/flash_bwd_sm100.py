@@ -55,6 +55,31 @@ from flash_attn.cute.block_sparse_utils import (
 )
 
 
+def _packed_q_tma_row_dimensions(tensors):
+    """Find descriptor dimensions that map one-to-one to the packed token axis."""
+    dimensions = []
+    for tensor, rows_mode in zip(tensors, (0, 1, 1, 0)):
+        strides = tensor.stride
+        token_stride = strides[rows_mode][1]
+        if (
+            not isinstance(token_stride, cute.ScaledBasis)
+            or not token_stride.is_static()
+            or token_stride.value != 1
+            or len(token_stride.mode) != 1
+        ):
+            return None
+        # If another mode shares this coordinate, its extent also contributes to
+        # the tensor-map dimension, so replacing it with the token count is unsafe.
+        mode = token_stride.mode
+        if sum(
+            isinstance(stride, cute.ScaledBasis) and stride.mode == mode
+            for stride in cute.flatten_to_tuple(strides)
+        ) != 1:
+            return None
+        dimensions.append(mode[0])
+    return tuple(dimensions)
+
+
 # NOTE [hdim64 dedicated P/dS TMEM slots]
 # The 1-CTA hdim64 backward uses TMEM columns [0, 384), leaving room for two 64-column
 # slots. With split_P_dS, P and dS live there instead of aliasing S and dP:
@@ -2547,6 +2572,19 @@ class FlashAttentionBackwardSm100:
         atoms = kv_atoms + q_atoms
         kv_desc_count = len(kv_atoms)
         q_desc_count = len(q_atoms)
+        q_tma_row_dimensions = None
+        if const_expr(
+            self.ragged_q_tma
+            and self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED
+            and self.is_causal
+            and not self.is_local
+            and not self.use_block_sparsity
+            and self.pack_factor == 4
+            and self.tile_hdim == 128
+            and self.tile_hdimv == 128
+            and self.q_dtype == cutlass.BFloat16
+        ):
+            q_tma_row_dimensions = _packed_q_tma_row_dimensions((mQ, mdO, mQt, mdOt))
         kv_desc_ptrs = (None, None, None)
         q_desc_ptrs = (None, None, None, None)
         if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
@@ -2628,27 +2666,47 @@ class FlashAttentionBackwardSm100:
                     else seqlen.seqlen_q
                 )
                 q_rows_end = cutlass.max(q_rows_end, 1)
-                bounded_q = []
-                for t, rows_mode in zip(
-                    (mQ_gmem, mdO_gmem, mQt_gmem, mdOt_gmem)[:q_desc_count],
-                    (0, 1, 1, 0)[:q_desc_count],
+                if const_expr(
+                    q_tma_row_dimensions is not None
+                    and seqlen.has_cu_seqlens_q
+                    and not seqlen.has_seqused_q
                 ):
-                    shape = list(t.shape)
-                    shape[rows_mode] = (
-                        (self.pack_factor, q_rows_end) if const_expr(self.pack_gqa) else q_rows_end
-                    )
-                    bounded_q.append(
-                        cute.make_tensor(
-                            t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
+                    # The address, strides and other dimensions are invariant across sequences.
+                    with cute.arch.elect_one():
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        for ptr, dim in zip(tensormap_gmem[kv_desc_count:], q_tma_row_dimensions):
+                            cute.arch.inline_ptx(
+                                f"tensormap.replace.tile.global_dim.global.b1024.b32 "
+                                f"[{{$r0}}], {dim}, {{$r1}};",
+                                read_only_args=[ptr.toint(), Int32(q_rows_end)],
+                            )
+                    cute.arch.sync_warp()
+                    cpasync.fence_tma_desc_release()
+                else:
+                    bounded_q = []
+                    for t, rows_mode in zip(
+                        (mQ_gmem, mdO_gmem, mQt_gmem, mdOt_gmem)[:q_desc_count],
+                        (0, 1, 1, 0)[:q_desc_count],
+                    ):
+                        shape = list(t.shape)
+                        shape[rows_mode] = (
+                            (self.pack_factor, q_rows_end) if const_expr(self.pack_gqa) else q_rows_end
                         )
+                        bounded_q.append(
+                            cute.make_tensor(
+                                t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
+                            )
+                        )
+                    tensormap_manager.update_tensormap(
+                        tuple(bounded_q),
+                        q_atoms,
+                        tensormap_gmem[kv_desc_count:],
+                        self.load_warp_id,
+                        (None,) * q_desc_count,
                     )
-                tensormap_manager.update_tensormap(
-                    tuple(bounded_q),
-                    q_atoms,
-                    tensormap_gmem[kv_desc_count:],
-                    self.load_warp_id,
-                    (None,) * q_desc_count,
-                )
                 for p in tensormap_gmem[kv_desc_count:]:
                     tensormap_manager.fence_tensormap_update(p)
                     cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
