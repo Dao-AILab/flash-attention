@@ -3313,6 +3313,16 @@ def can_fold_LSE_dPsum(
     )
 
 
+def sm90_bwd_dQacc_use_TMA(tile_hdim: int, deterministic: bool, use_block_sparsity: bool) -> bool:
+    """Whether the SM90 backward stages dQ in smem for a bulk reduce-add by the dQ store warp.
+
+    As in C++ FA3 (dQacc_use_TMA), hdim 256 instead reduces dQ from registers with
+    red.global.add, which frees the 64 KB staging buffer for a larger KV tile. The
+    semaphore-ordered deterministic and the block-sparse dQ stores need the staging buffer.
+    """
+    return tile_hdim < 256 or deterministic or use_block_sparsity
+
+
 # fmt: off
 def select_sm90_bwd_tile(
     head_dim: int,
@@ -3320,6 +3330,7 @@ def select_sm90_bwd_tile(
     causal: bool,
     local: bool,
     sparse_block_size_q: int | None,
+    deterministic: bool = False,
 ) -> dict:
     """Return the SM90 backward tile and MMA fields of BwdConfig.
 
@@ -3347,10 +3358,8 @@ def select_sm90_bwd_tile(
             SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
             AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
         )
-    # hdim 256. The smem dQaccum staging buffer (64 KB) leaves no room for the C++ FA3
-    # tile (64x80, 2-stage Q); 64x48 is the largest tile_n that fits a 2-stage Q pipeline,
-    # and dKV_swapAB (hdim on WGMMA's M axis) is what allows tile_n=48. It also rounds
-    # tile_hdim to 64, which is what makes head_dim in (192, 256) compile.
+    # hdim 256. dKV_swapAB (hdim on WGMMA's M axis) rounds tile_hdim to 64, which is what
+    # makes head_dim in (192, 256) compile.
     if sparse_block_size_q is not None:
         # Block sparsity derives its KV block size from tile_n; keep it at 64.
         return dict(
@@ -3359,10 +3368,20 @@ def select_sm90_bwd_tile(
             SdP_swapAB=False, dKV_swapAB=False, dQ_swapAB=False,
             AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
         )
+    if deterministic:
+        # The smem dQaccum staging buffer (64 KB) leaves no room for the C++ FA3 tile;
+        # 64x48 is the largest tile_n that fits a 2-stage Q pipeline.
+        return dict(
+            tile_m=64, tile_n=48,
+            num_stages_Q=2, num_stages_dO=1, num_stages_PdS=1,
+            SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
+            AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
+        )
+    # C++ FA3: 64x80 (1, 1, false, true, true, 2, 1, 1, 1), dQ reduced from registers.
     return dict(
-        tile_m=64, tile_n=48,
+        tile_m=64, tile_n=80,
         num_stages_Q=2, num_stages_dO=1, num_stages_PdS=1,
-        SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
+        SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=True,
         AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
     )
 # fmt: on
@@ -3487,6 +3506,7 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                     inputs.causal,
                     inputs.local,
                     bwd_sparse_q_block_size(inputs),
+                    deterministic=inputs.deterministic,
                 ),
                 num_threads=3 * 128,
                 V_in_regs=inputs.requested_V_in_regs,
@@ -3597,7 +3617,9 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 SM90_SMEM_BYTES = 227 * 1024
 
 
-def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:
+def sm90_bwd_smem_bytes(
+    config: BwdConfig, inputs: BwdHeuristicInputs, tile_hdim: int, tile_hdimv: int
+) -> int:
     """Bytes of FlashAttentionBackwardSm90's SharedStorage (_get_shared_storage_cls), in order."""
     element_bytes = 2  # FP16 / BF16
     Q_stage, dO_stage = config.num_stages_Q, config.num_stages_dO
@@ -3610,6 +3632,9 @@ def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> i
         and config.SdP_swapAB
         and not config.dKV_swapAB
     )
+    dQacc_use_TMA = sm90_bwd_dQacc_use_TMA(
+        tile_hdim, inputs.deterministic, inputs.use_block_sparsity
+    )
     buffers = (  # (bytes, alignment)
         (8 * 2 * (Q_stage + dO_stage), 8),  # Q / dO mbarriers
         (4 * stat_rows * Q_stage, 128),  # sLSE
@@ -3620,7 +3645,7 @@ def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> i
         (config.tile_m * tile_hdimv * dO_stage * element_bytes, 1024),  # sdO
         (0 if mma_dkv_is_rs else PdS_bytes, 1024),  # sP
         (PdS_bytes, 1024),  # sdS
-        (4 * config.tile_m * tile_hdim, 1024),  # sdQaccum (fp32)
+        (4 * config.tile_m * tile_hdim if dQacc_use_TMA else 0, 1024),  # sdQaccum (fp32)
     )
     total = 0
     for size, align in buffers:
@@ -3671,7 +3696,7 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
                 f"SM90 {name} WGMMA (swapAB={swap}) cannot tile {m}x{n} over "
                 f"{atom_m}x{atom_n} warp groups of 64-row atoms"
             )
-    smem_bytes = sm90_bwd_smem_bytes(config, tile_hdim, tile_hdimv)
+    smem_bytes = sm90_bwd_smem_bytes(config, inputs, tile_hdim, tile_hdimv)
     if smem_bytes > SM90_SMEM_BYTES:
         raise ValueError(
             f"SM90 backward tiles {(config.tile_m, config.tile_n)} with Q/dO/PdS stages "
