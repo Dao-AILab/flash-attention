@@ -83,6 +83,27 @@ def test_cross_entropy_loss(
     assert torch.allclose(x.grad, x_pt.grad, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("label_stride", [0, 2])
+def test_cross_entropy_strided_labels(label_stride):
+    device = "cuda"
+    torch.manual_seed(0)
+    logits = torch.randn(4, 8, device=device, requires_grad=True)
+    logits_ref = logits.detach().clone().requires_grad_()
+    label_storage = torch.tensor([2, 1, -100, 7, 5, 6, 0, 3], device=device)
+    labels = label_storage[:1].expand(4) if label_stride == 0 else label_storage[::2]
+    assert labels.stride() == (label_stride,)
+    assert labels.data_ptr() % 16 == 0
+
+    loss = CrossEntropyLoss(reduction="none")(logits, labels)
+    loss_ref = F.cross_entropy(logits_ref, labels.contiguous(), reduction="none")
+    grad_out = torch.tensor([1.0, 0.5, 1.0, 0.25], device=device)
+    loss.backward(grad_out)
+    loss_ref.backward(grad_out)
+
+    torch.testing.assert_close(loss, loss_ref)
+    torch.testing.assert_close(logits.grad, logits_ref.grad)
+
+
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.float32] + ([torch.bfloat16] if is_sm8x else [])
 )
