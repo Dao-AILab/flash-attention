@@ -2281,7 +2281,7 @@ class FlashAttentionForwardSm100:
             pipeline_kv.producer_tail(kv_producer_state)
         # This is equivalent to pipeline_q.producer_tail for the TMA-Q producer warp.
         if issue_q_for_this_warp:
-            pipeline_q.producer_acquire_w_index_phase(self.q_stage - 1, q_producer_phase)
+            pipeline_q.sync_object_empty.wait(self.q_stage - 1, q_producer_phase)
 
     @cute.jit
     def mma(
