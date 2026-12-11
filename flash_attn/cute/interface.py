@@ -77,7 +77,7 @@ from flash_attn.cute.flash_bwd_postprocess import (
 )
 from flash_attn.cute.flash_fwd_combine import FlashAttentionForwardCombine
 from flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
-from flash_attn.cute.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch
+from flash_attn.cute.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch, SplitRule
 from flash_attn.cute.tile_scheduler import DynamicPersistentVarlenScheduler
 from flash_attn.cute.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
 from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
@@ -1134,7 +1134,7 @@ def _flash_attn_fwd(
             total_q=total_q if cu_seqlens_q is not None else None,
             use_clc_scheduler=config.use_clc_scheduler,
             decode_window_left=SWAPAB.short_window_left(inputs) if use_swapab and auto_splits else None,
-            **(SWAPAB.split_policy(head_dim) if use_swapab else {}),
+            split_rule=SWAPAB.split_policy(head_dim) if use_swapab else SplitRule(),
         )
 
     has_scheduler_metadata = scheduler_metadata is not None and not disable_scheduler_metadata
@@ -4436,8 +4436,7 @@ def _get_scheduler_metadata(
     zfill_padded_output: bool = True,
     total_q: Optional[int] = None,
     use_clc_scheduler: bool = False,
-    ctas_per_sm: int = 1,
-    min_blocks_floor: Optional[Tuple[int, int]] = None,
+    split_rule: SplitRule = SplitRule(),
     decode_window_left: Optional[int] = None,
 ) -> SchedulerMetadataTensorsTorch:
     device = None
@@ -4514,8 +4513,7 @@ def _get_scheduler_metadata(
             n_blocks_per_split is not None,
             decode_window_left is not None,
             zfill_padded_output,
-            ctas_per_sm,
-            min_blocks_floor,
+            split_rule,
         )
 
         if _needs_compile(_get_scheduler_metadata.compile_cache, cache_key):
@@ -4559,8 +4557,7 @@ def _get_scheduler_metadata(
                 packgqa=pack_gqa,
                 sort=sort,
                 zfill_padded_output=zfill_padded_output,
-                ctas_per_sm=ctas_per_sm,
-                min_blocks_floor=min_blocks_floor,
+                split_rule=split_rule,
             )
             _get_scheduler_metadata.compile_cache[cache_key] = cute.compile(
                 scheduler,
