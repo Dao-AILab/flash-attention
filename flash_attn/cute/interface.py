@@ -526,6 +526,17 @@ def _validate_tensorwise_scales(
     return TensorwiseScales(*(maybe_contiguous(t, align_bytes=4) for t in scales))
 
 
+def _validate_softmax_scale(softmax_scale: float, *, has_score_mod: bool = False) -> None:
+    if not math.isfinite(softmax_scale):
+        raise ValueError(f"softmax_scale must be finite, got {softmax_scale}")
+    if not has_score_mod and softmax_scale <= 0:
+        # Masked scores are -inf and multiplied by softmax_scale * log2(e);
+        # a zero or negative scale turns masked scores into NaN or +inf.
+        raise ValueError(
+            f"softmax_scale must be > 0 when score_mod/softcap is not set, got {softmax_scale}"
+        )
+
+
 def _validate_block_scales(
     scales: BlockScales,
     q: torch.Tensor | None,
@@ -561,9 +572,9 @@ def _validate_block_scales(
     if v_bf16 is not None and not pv:
         raise ValueError("v_bf16 requires native MXFP8 PV (scales.v)")
     mode = "Native MXFP8 PV" if pv else "QK MXFP8"
-    if softmax_scale is not None and not softmax_scale > 0:
-        # Masked scores are -inf; a zero or negative scale turns them into NaN or +inf.
-        raise ValueError(f"{mode} requires softmax_scale > 0, got {softmax_scale}")
+    if softmax_scale is not None and not (math.isfinite(softmax_scale) and softmax_scale > 0):
+        # Masked scores are -inf; a zero, negative, or non-finite scale turns them into NaN or +inf.
+        raise ValueError(f"{mode} requires finite softmax_scale > 0, got {softmax_scale}")
     if scales.q is None or scales.k is None:
         raise ValueError(f"{mode} requires both scales.q and scales.k")
     if qv is not None or q is None or k is None:
@@ -834,6 +845,9 @@ def _flash_attn_fwd(
         )
     if softcap == 0.0:
         softcap = None
+    _validate_softmax_scale(
+        softmax_scale, has_score_mod=(score_mod is not None or softcap is not None)
+    )
     qhead_per_kvhead = num_head // num_head_kv
     if qk_blockscaled:
         if arch // 10 != 10:
@@ -2369,6 +2383,9 @@ def _flash_attn_bwd(
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
+    _validate_softmax_scale(
+        softmax_scale, has_score_mod=(score_mod is not None or softcap != 0.0)
+    )
     qhead_per_kvhead = num_head // num_head_kv
     # NOTE [bwd pack_gqa] (pack_gqa.py): BwdConfig.pack_factor query heads of a KV head share
     # the Q tile rows and, with BwdConfig.head_loop (hdim 256), one tile per KV head loops over
@@ -2981,6 +2998,7 @@ def _flash_attn_bwd_sparse_mla(
             1.0 / math.sqrt(head_dim) if qv is None or q is None
             else 1.0 / math.sqrt(head_dim + head_dim_v)
         )
+    _validate_softmax_scale(softmax_scale, has_score_mod=False)
 
     q, k, v, qv, out, dout, lse, p, row_max, o_lo = [
         maybe_contiguous(t)

@@ -5116,3 +5116,30 @@ def test_flash_attn_ragged_tensormap_workspace_padding(packed_kv, seqlen_q, num_
             torch.testing.assert_close(out[i, :ql], ref, atol=0.02, rtol=0.02)
         # Change the sequence ends between calls: descriptors must be rebuilt per call.
         seqused_k = torch.roll(seqused_k, 1)
+
+
+@pytest.mark.parametrize("softmax_scale", [0.0, -0.088, float("nan"), float("inf"), float("-inf")])
+def test_flash_attn_rejects_invalid_softmax_scale(softmax_scale):
+    q, k, v = (torch.randn(1, 100, 4, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    with pytest.raises(ValueError, match="softmax_scale"):
+        flash_attn_func(q, k, v, softmax_scale=softmax_scale, causal=True)
+
+    q_v = q.reshape(-1, 4, 64)
+    k_v = k.reshape(-1, 4, 64)
+    v_v = v.reshape(-1, 4, 64)
+    cu = torch.tensor([0, 100], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="softmax_scale"):
+        flash_attn_varlen_func(
+            q_v, k_v, v_v, cu_seqlens_q=cu, cu_seqlens_k=cu, softmax_scale=softmax_scale, causal=True
+        )
+
+
+def test_flash_attn_softcap_allows_zero_softmax_scale():
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(1, 100, 4, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    out, lse = flash_attn_func(q, k, v, softmax_scale=0.0, softcap=30.0, causal=True, return_lse=True)
+    assert out.isfinite().all()
+    assert lse.isfinite().all()
+
+    with pytest.raises(ValueError, match="softmax_scale must be finite"):
+        flash_attn_func(q, k, v, softmax_scale=float("nan"), softcap=30.0, causal=True)
