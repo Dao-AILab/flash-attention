@@ -68,6 +68,9 @@ class FwdConfig:
     interface allocates. validate_fwd_config rejects this flag with caller scheduler metadata.
     A caller-provided tile_count_semaphore selects the same scheduler through
     has_tile_count_semaphore without the flag. See routes_dynamic_varlen.
+    use_dynamic_persistent runs the SM90 forward on persistent CTAs that claim tiles from a
+    semaphore the interface allocates (SingleTileLPTScheduler's DYNAMIC mode). SM90 static
+    persistence uses is_static_persistent.
     lpt_global orders a 1CTA unsplit dense CLC launch longest-first over the whole problem
     instead of per L2 section; see NOTE [global LPT].
     split_p_k64, sm_stats_mbarrier, and sm_stats_early are the sm_107 native MXFP8 PV schedule
@@ -96,6 +99,7 @@ class FwdConfig:
     sm_stats_cross_stage: bool
     use_swapab: bool = False
     use_dynamic_varlen: bool = False
+    use_dynamic_persistent: bool = False
     lpt_global: bool = False
     split_p_k64: bool = False
     sm_stats_mbarrier: bool = False
@@ -1015,17 +1019,39 @@ def prefers_block_sparse_clc(inputs: FwdHeuristicInputs, *, num_splits: int) -> 
     )
 
 
+def can_use_sm90_persistent(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> bool:
+    """Whether the SM90 forward can run persistent CTAs.
+
+    Persistent CTAs store O in the two V stages, so that the next tile's Q and K load during the
+    epilogue: sO must fit there.
+    """
+    return (
+        inputs.device_capacity == 9
+        and not inputs.is_varlen_q
+        and not inputs.use_block_sparsity
+        and tile_m <= 2 * tile_n
+    )
+
+
 def can_use_static_persistent(
     inputs: FwdHeuristicInputs,
     *,
     tile_m: int,
+    tile_n: int,
     q_stage: int,
     num_splits: int,
     use_2cta_instrs: bool,
     use_clc_scheduler: bool,
 ) -> bool:
     """Whether static persistence supports this tile mapping."""
-    if num_splits > 1 or use_clc_scheduler or inputs.has_varlen_q_semaphore:
+    if inputs.device_capacity == 9:
+        return can_use_sm90_persistent(inputs, tile_m=tile_m, tile_n=tile_n)
+    if (
+        inputs.device_capacity not in (10, 11)
+        or num_splits > 1
+        or use_clc_scheduler
+        or inputs.has_varlen_q_semaphore
+    ):
         return False
     # Block-sparse work per tile is data dependent; see prefers_block_sparse_clc.
     dense_noncausal = (
@@ -1043,6 +1069,28 @@ def can_use_static_persistent(
         )
     )
     return dense_noncausal or single_m_block
+
+
+def select_sm90_persistence(
+    inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int, total_mblocks: int
+) -> tuple[bool, bool]:
+    """Return (is_static_persistent, use_dynamic_persistent) for the SM90 forward.
+
+    Persistence overlaps each tile's epilogue with the next tile's loads, which needs more than
+    one wave of tiles. Non-causal tiles with long KV already amortize the per-tile cost, and
+    there the persistent mainloop measured up to 2% slower at hdim 128. Causal and local tiles
+    differ in cost, so they claim tiles from the tile semaphore: static assignment measured up
+    to 1.5x slower there.
+    """
+    if not (
+        can_use_sm90_persistent(inputs, tile_m=tile_m, tile_n=tile_n)
+        and total_mblocks > inputs.num_sms
+    ):
+        return False, False
+    if not (inputs.causal or inputs.local):
+        return inputs.max_seqlen_k <= 8192, False
+    # The interface allocates the semaphore only without caller-built metadata.
+    return False, not (inputs.disable_scheduler_metadata or inputs.has_caller_scheduler_metadata)
 
 
 # CUDA's launch limit on grid Y and Z (grid X allows 2**31 - 1).
@@ -1929,12 +1977,18 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         and can_use_static_persistent(
             inputs,
             tile_m=tile_m,
+            tile_n=tile_n,
             q_stage=q_stage,
             num_splits=num_splits,
             use_2cta_instrs=use_2cta_instrs,
             use_clc_scheduler=use_clc_scheduler,
         )
     )
+    use_dynamic_persistent = False
+    if device_capacity == 9:
+        is_static_persistent, use_dynamic_persistent = select_sm90_persistence(
+            inputs, tile_m=tile_m, tile_n=tile_n, total_mblocks=total_mblocks
+        )
     use_tma_o = is_sm100_family and can_use_tma_o(inputs, tile_m=tile_m, num_splits=num_splits)
     lpt_global = select_lpt_global(
         inputs,
@@ -2000,6 +2054,7 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         kv_stage=kv_stage,
         lpt_global=lpt_global,
         sm_stats_cross_stage=select_sm_stats_cross_stage(inputs, use_s_ping_pong=use_s_ping_pong),
+        use_dynamic_persistent=use_dynamic_persistent,
         **select_sm107_pv_schedule(inputs),
     )
     validate_fwd_config(config, inputs)
@@ -2015,10 +2070,15 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
     sets them. The result is validated.
     """
     config = replace(base, **changes)
-    # use_dynamic_varlen runs with the tile semaphore the interface allocates.
+    # use_dynamic_varlen and use_dynamic_persistent run with the tile semaphore the interface
+    # allocates.
     resolved = inputs._replace(
         pack_gqa=config.pack_gqa,
-        has_tile_count_semaphore=inputs.has_tile_count_semaphore or config.use_dynamic_varlen,
+        has_tile_count_semaphore=(
+            inputs.has_tile_count_semaphore
+            or config.use_dynamic_varlen
+            or config.use_dynamic_persistent
+        ),
     )
     if config.use_swapab:
         # registers=None: the SwapAB kernel owns its fixed per-role budgets (64/120/208 at
@@ -2100,6 +2160,7 @@ def with_clc_scheduler(config: FwdConfig, inputs: FwdHeuristicInputs, enable: bo
     is_static_persistent = not enable and can_use_static_persistent(
         inputs._replace(pack_gqa=config.pack_gqa),
         tile_m=config.tile_m,
+        tile_n=config.tile_n,
         q_stage=config.q_stage,
         num_splits=config.num_splits,
         use_2cta_instrs=config.use_2cta_instrs,
@@ -2123,7 +2184,6 @@ _FWD_SM100_ONLY_NEUTRAL_FIELDS = dict(
     num_splits=1,
     use_2cta_instrs=False,
     use_clc_scheduler=False,
-    is_static_persistent=False,
     use_tma_o=False,
     use_s_ping_pong=False,
     ex2_emu_freq=0,
@@ -2190,6 +2250,20 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 "scheduler metadata enabled and no caller-built scheduler_metadata"
             )
         inputs = inputs._replace(has_tile_count_semaphore=True)
+    if config.use_dynamic_persistent:
+        if config.is_static_persistent or not can_use_sm90_persistent(
+            inputs, tile_m=config.tile_m, tile_n=config.tile_n
+        ):
+            raise ValueError(
+                "use_dynamic_persistent needs SM90 dense Q without block sparsity, sO that fits "
+                "in the V stages, and no static persistence"
+            )
+        if inputs.disable_scheduler_metadata or inputs.has_caller_scheduler_metadata:
+            raise ValueError(
+                "use_dynamic_persistent runs with the tile semaphore the interface allocates: it "
+                "needs scheduler metadata enabled and no caller-built scheduler_metadata"
+            )
+        inputs = inputs._replace(has_tile_count_semaphore=True)
     if config.tile_m <= 0 or config.tile_n <= 0:
         raise ValueError(f"Tile dimensions must be positive, got {(config.tile_m, config.tile_n)}")
     if config.tile_m % 16 != 0 or config.tile_n % 16 != 0:
@@ -2215,6 +2289,17 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         getattr(config, name) != value for name, value in _FWD_SM90_ONLY_NEUTRAL_FIELDS.items()
     ):
         raise ValueError(f"SM{capacity} forward does not expose SM90 MMA flags")
+    if config.is_static_persistent and not can_use_static_persistent(
+        inputs,
+        tile_m=config.tile_m,
+        tile_n=config.tile_n,
+        q_stage=config.q_stage,
+        num_splits=config.num_splits,
+        use_2cta_instrs=config.use_2cta_instrs,
+        use_clc_scheduler=config.use_clc_scheduler,
+    ):
+        raise ValueError("Static persistent scheduling is not supported for this forward problem")
+
     if capacity not in (10, 11):
         if inputs.device_arch in _SM80_FWD_99KIB_ARCHS:
             smem_bytes = sm80_fwd_smem_bytes(inputs, tile_m=config.tile_m, tile_n=config.tile_n)
@@ -2293,16 +2378,6 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         num_splits=config.num_splits,
     ):
         raise ValueError("lpt_global needs 1CTA unsplit dense causal or local CLC")
-    if config.is_static_persistent and not can_use_static_persistent(
-        inputs,
-        tile_m=config.tile_m,
-        q_stage=config.q_stage,
-        num_splits=config.num_splits,
-        use_2cta_instrs=config.use_2cta_instrs,
-        use_clc_scheduler=config.use_clc_scheduler,
-    ):
-        raise ValueError("Static persistent scheduling is not supported for this forward problem")
-
     if config.use_tma_o and not can_use_tma_o(
         inputs, tile_m=config.tile_m, num_splits=config.num_splits
     ):

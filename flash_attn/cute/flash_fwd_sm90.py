@@ -41,8 +41,11 @@ from quack.cute_dsl_utils import ParamsBase
 from flash_attn.cute.tile_scheduler import (
     TileSchedulerArguments,
     SingleTileScheduler,
+    StaticPersistentTileScheduler,
     SingleTileLPTScheduler,
     SingleTileVarlenScheduler,
+    SchedulerState,
+    SchedulingMode,
 )
 from cutlass.cute import FastDivmodDivisorV2
 
@@ -59,12 +62,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mma_pv_is_rs: bool = True,
         paged_kv_non_tma: bool = False,
         registers: Sm90Registers,
+        is_static_persistent: bool = False,
+        has_tile_count_semaphore: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
         self.mma_pv_is_rs = mma_pv_is_rs
+        self.is_static_persistent = is_static_persistent
+        self.has_tile_count_semaphore = has_tile_count_semaphore
+        self.dynamic_persistent = has_tile_count_semaphore
+        self.is_persistent = self.dynamic_persistent or self.is_static_persistent
+        self.scheduling_mode = (
+            SchedulingMode.DYNAMIC if self.dynamic_persistent else SchedulingMode.STATIC
+        )
+        self.sched_stages = 1
         self.buffer_align_bytes = 1024
         self.use_tma_KV = not paged_kv_non_tma
         assert self.use_tma_KV or not (self.check_hdim_oob or self.check_hdim_v_oob), (
@@ -136,12 +149,20 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mbar_ptr_Q_struct = cute.struct.MemRange[cutlass.Int64, 1 * 2]
         mbar_ptr_K_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
         mbar_ptr_V_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
+        mbar_ptr_O_struct = cute.struct.MemRange[cutlass.Int64, 1 if self.is_persistent else 0]
+        sched_mbar_size = self.sched_stages * 2 if self.dynamic_persistent else 0
+        sched_response_size = self.sched_stages * 4 if self.dynamic_persistent else 0
+        sched_mbar_ptr_struct = cute.struct.MemRange[cutlass.Int64, sched_mbar_size]
+        sched_response_struct = cute.struct.MemRange[Int32, sched_response_size]
 
         @cute.struct
         class SharedStorageQKV:
             mbar_ptr_Q: mbar_ptr_Q_struct
             mbar_ptr_K: mbar_ptr_K_struct
             mbar_ptr_V: mbar_ptr_V_struct
+            mbar_ptr_O: mbar_ptr_O_struct
+            sched_mbar_ptr: sched_mbar_ptr_struct
+            sched_response: sched_response_struct
             sV: sV_struct
             sQ: sQ_struct
             sK: sK_struct
@@ -152,6 +173,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mbar_ptr_Q: mbar_ptr_Q_struct
             mbar_ptr_K: mbar_ptr_K_struct
             mbar_ptr_V: mbar_ptr_V_struct
+            mbar_ptr_O: mbar_ptr_O_struct
+            sched_mbar_ptr: sched_mbar_ptr_struct
+            sched_response: sched_response_struct
             sQ: sQV_struct
             sK: sK_struct
             sP: sP_struct
@@ -182,6 +206,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tensormap_workspace: Optional[
             cute.Tensor
         ] = None,  # (num_ctas, 16) Int64, one V descriptor per CTA
+        tile_count_semaphore: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -199,6 +224,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         )
 
         self.varlen_q = mCuSeqlensQ is not None or mSeqUsedQ is not None
+        assert (tile_count_semaphore is not None) == self.has_tile_count_semaphore
 
         mQ, mK, mV, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mO)]
         QO_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
@@ -337,15 +363,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 self.sO_layout,
                 (self.tile_m, self.tile_hdimv),  # No mcast
             )
+        # Empty tiles of a persistent kernel store O directly, not through sO.
+        mO_gmem = mO if const_expr(self.is_persistent) else None
+        if const_expr(self.is_persistent):
+            assert not self.varlen_q and not self.use_block_sparsity and not self.Q_in_regs
+            # sO aliases sV so that Q and the first K of the next tile can load during the
+            # epilogue; only the first V load waits for the O store.
+            assert cute.cosize(self.sO_layout) <= cute.cosize(self.sV_layout)
         if const_expr(mCuSeqlensQ is not None or mSeqUsedQ is not None):
             # TODO: dispatch to DynamicPersistentVarlenScheduler when appropriate
             TileScheduler = SingleTileVarlenScheduler
+        elif const_expr(self.is_static_persistent):
+            TileScheduler = StaticPersistentTileScheduler
+        elif const_expr(self.dynamic_persistent or (self.is_causal and not self.is_local)):
+            TileScheduler = SingleTileLPTScheduler
         else:
-            TileScheduler = (
-                SingleTileScheduler
-                if const_expr(not self.is_causal or self.is_local)
-                else SingleTileLPTScheduler
-            )
+            TileScheduler = SingleTileScheduler
         tile_sched_args = TileSchedulerArguments(
             cute.ceil_div(cute.size(mQ.shape[0]), self.tile_m),
             cute.size(mQ.shape[2]),
@@ -366,12 +399,17 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mSeqUsedQ=mSeqUsedQ,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
             element_size=self.dtype.width // 8,
-            is_persistent=False,
+            is_persistent=self.is_persistent,
             lpt=self.is_causal or self.is_local,
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
             cu_total_splits_m_blocks_ptr=mCuTotalSplitsMBlocks,
+            tile_count_semaphore=(
+                tile_count_semaphore.iterator if tile_count_semaphore is not None else None
+            ),
         )
-        tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
+        tile_sched_params = TileScheduler.to_underlying_arguments(
+            tile_sched_args, scheduling_mode=self.scheduling_mode
+        )
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(
             softmax_scale, self.score_mod
@@ -385,6 +423,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mV_gmem,
             tensormap_workspace if const_expr(self.ragged_tma_V) else None,
             tma_tensor_O if const_expr(self.use_tma_O) else mO,
+            mO_gmem,
             mLSE,
             mCuSeqlensQ,
             mCuSeqlensK,
@@ -432,6 +471,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mV_gmem: Optional[cute.Tensor],  # gmem V behind tma_atom_V (ragged V only)
         tensormap_workspace: Optional[cute.Tensor],  # (num_ctas, 16) Int64 (ragged V only)
         mO: cute.Tensor,
+        mO_gmem: Optional[cute.Tensor],  # gmem O for empty tiles (persistent only)
         mLSE: Optional[cute.Tensor],
         mCuSeqlensQ: Optional[cute.Tensor],
         mCuSeqlensK: Optional[cute.Tensor],
@@ -538,6 +578,38 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 syncwarp_before_release=False,
             )
 
+        mbar_ptr_O = None
+        if const_expr(self.is_persistent):
+            mbar_ptr_O = storage.mbar_ptr_O.data_ptr()
+            if warp_idx == 0:
+                cute.arch.mbarrier_init(
+                    mbar_ptr_O, 1 if const_expr(self.use_tma_O) else self.num_epilogue_threads
+                )
+
+        sched_ctx = None
+        if const_expr(self.dynamic_persistent):
+            # The load warps that run the scheduler loop also consume the broadcast work tile:
+            # warp 0 with TMA, all 4 warps when Q or KV uses cp.async.
+            num_sched_load_warps = 1 if const_expr(self.use_tma_KV and self.use_tma_Q) else 4
+            sched_ctx = SchedulerState.create_dynamic_persistent(
+                work_info=storage.sched_response.get_tensor((4,)),
+                pipeline=pipeline.PipelineAsync.create(
+                    barrier_storage=storage.sched_mbar_ptr.data_ptr(),
+                    num_stages=self.sched_stages,
+                    producer_group=tma_warp,
+                    consumer_group=ThreadCooperativeGroup(
+                        self.num_mma_threads + cute.arch.WARP_SIZE * num_sched_load_warps
+                    ),
+                    defer_sync=True,
+                ),
+                consumer_state=pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, self.sched_stages
+                ),
+                producer_state=pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.sched_stages
+                ),
+            )
+
         # Cluster arrive after barrier init
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
@@ -557,8 +629,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sP = None
         if const_expr(sP_layout is not None):
             sP = storage.sP.get_tensor(sP_layout.outer, swizzle=sP_layout.inner)
-        # reuse sQ's data iterator
-        sO = storage.sQ.get_tensor(sO_layout.outer, swizzle=sO_layout.inner, dtype=self.dtype)
+        sO_storage = storage.sV if const_expr(self.is_persistent) else storage.sQ
+        sO = sO_storage.get_tensor(sO_layout.outer, swizzle=sO_layout.inner, dtype=self.dtype)
 
         block_info = BlockInfo(
             self.tile_m,
@@ -601,7 +673,10 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             window_size_right=window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
         )
-        TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
+        if const_expr(self.dynamic_persistent):
+            TileSchedulerCls = partial(TileScheduler.create, tile_sched_params, ctx=sched_ctx)
+        else:
+            TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
 
         # Cluster wait before starting
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
@@ -629,6 +704,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 block_info,
                 SeqlenInfoCls,
                 TileSchedulerCls,
+                mbar_ptr_O,
             )
 
         else:  # Consumer
@@ -642,6 +718,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 tiled_mma_qk,
                 tiled_mma_pv,
                 mO,
+                mO_gmem,
                 mLSE,
                 sQ,
                 sK,
@@ -663,6 +740,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 TileSchedulerCls,
                 blocksparse_tensors,
                 aux_data,
+                mbar_ptr_O,
             )
 
     @cute.jit
@@ -688,6 +766,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         TileSchedulerCls: Callable,
+        mbar_ptr_O: Optional[cute.Pointer] = None,
     ):
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
         tidx, _, _ = cute.arch.thread_idx()
@@ -700,6 +779,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
         if is_load_warp:
             q_producer_phase = Int32(1)
+            o_free_phase = Int32(1)
             kv_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_stages
             )
@@ -873,6 +953,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         q_producer_phase ^= 1
 
                     if is_kv_load_warp:
+                        if const_expr(self.is_persistent):
+                            # sO aliases sV: wait for the previous non-empty tile's O store to
+                            # read sO.
+                            cute.arch.mbarrier_wait(mbar_ptr_O, phase=o_free_phase)
+                            o_free_phase ^= 1
                         if const_expr(not self.intra_wg_overlap or not self.use_tma_KV):
                             pipeline_v.producer_acquire(kv_producer_state)
                             load_V(
@@ -973,9 +1058,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                             self.q_subtile_factor,
                         )
 
-                tile_scheduler.prefetch_next_work()
-                tile_scheduler.advance_to_next_work()
-                work_tile = tile_scheduler.get_current_work()
+                if warp_idx_in_wg == 0:
+                    tile_scheduler.prefetch_next_work()
+                work_tile = tile_scheduler.advance_to_next_work()
                 # End of persistent scheduler loop
 
             # Producer tail is only useful for cluster to avoid early exit of blocks.
@@ -983,6 +1068,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             # need it for Q (no cluster) and K.
             if is_kv_load_warp:
                 pipeline_v.producer_tail(kv_producer_state)
+            if warp_idx_in_wg == 0:
+                tile_scheduler.producer_tail()
 
     @cute.jit
     def load_KV(
@@ -1010,6 +1097,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
         mO: cute.Tensor,
+        mO_gmem: Optional[cute.Tensor],
         mLSE: Optional[cute.Tensor],
         sQ: cute.Tensor,
         sK: cute.Tensor,
@@ -1031,6 +1119,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         TileSchedulerCls: Callable,
         blocksparse_tensors: Optional[BlockSparseTensors],
         aux_data: AuxData = AuxData(),
+        mbar_ptr_O: Optional[cute.Pointer] = None,
     ):
         warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
         warp_group_thread_layout = cute.make_layout(
@@ -1283,6 +1372,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         q_head_idx = row % self.qhead_per_kvhead + head_idx * self.qhead_per_kvhead
                         sink_val[r] = Float32(learnable_sink[q_head_idx])
 
+            # Fetch the next tile before the epilogue so the scheduler slot frees up early
+            work_tile = tile_scheduler.advance_to_next_work()
+
             # normalize acc_O by row_sum and calculate the lse
             row_scale = softmax.finalize(sink_val=sink_val)
             softmax.rescale_O(acc_O, row_scale)
@@ -1290,24 +1382,39 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             # ///////////////////////////////////////////////////////////////////////////////
             # Epilogue
             # ///////////////////////////////////////////////////////////////////////////////
-            self.epilogue(
-                acc_O,
-                softmax.row_sum,
-                mO,
-                mLSE,
-                sO,
-                seqlen,
-                gmem_tiled_copy_O,
-                tma_atom_O,
-                tiled_mma_pv,
-                tidx,
-                m_block,
-                head_idx,
-                batch_idx,
-            )
-
-            tile_scheduler.advance_to_next_work()
-            work_tile = tile_scheduler.get_current_work()
+            if const_expr(self.is_persistent) and not q_loaded:
+                # The producer does not wait for empty tiles and may already be loading a later
+                # tile's V into sO.
+                self.store_zero(
+                    softmax.row_sum,
+                    mO_gmem,
+                    mLSE,
+                    sO,
+                    seqlen,
+                    gmem_tiled_copy_O,
+                    tiled_mma_pv,
+                    tidx,
+                    m_block,
+                    head_idx,
+                    batch_idx,
+                )
+            else:
+                self.epilogue(
+                    acc_O,
+                    softmax.row_sum,
+                    mO,
+                    mLSE,
+                    sO,
+                    seqlen,
+                    gmem_tiled_copy_O,
+                    tma_atom_O,
+                    tiled_mma_pv,
+                    tidx,
+                    m_block,
+                    head_idx,
+                    batch_idx,
+                    mbar_ptr_O=mbar_ptr_O,
+                )
 
     @cute.jit
     def first_half_block_overlap(

@@ -290,6 +290,31 @@ def test_padded_varlen_routes_dynamic_scheduler(changes, expected):
     assert {name: getattr(config, name) for name in expected} == expected
 
 
+_SM90_HD128 = dict(device_arch=90, **_HD128)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        # More than one wave of tiles: static for non-causal, the tile semaphore for causal/local.
+        (_SM90_HD128, (True, False)),
+        ({**_SM90_HD128, "causal": True}, (False, True)),
+        ({**_SM90_HD128, "local": True, "window_size_left": 256, "window_size_right": 0},
+         (False, True)),
+        ({**_SM90_HD128, "causal": True, "max_seqlen_k": 16384}, (False, True)),
+        # One wave, long non-causal KV, varlen Q, caller metadata: one CTA per tile.
+        ({**_SM90_HD128, "num_heads": 4, "num_heads_kv": 4, "max_seqlen_q": 2048}, (False, False)),
+        ({**_SM90_HD128, "max_seqlen_k": 16384}, (False, False)),
+        ({**_SM90_HD128, "causal": True, "has_seqused_q": True}, (False, False)),
+        ({**_SM90_HD128, "causal": True, "has_caller_scheduler_metadata": True}, (False, False)),
+    ],
+)
+def test_sm90_persistence_selection(changes, expected):
+    config = select_fwd_config(make_inputs(**changes))
+
+    assert (config.is_static_persistent, config.use_dynamic_persistent) == expected
+
+
 def test_routed_config_is_the_semaphore_selection():
     """A routed config runs with the tile semaphore the interface allocates: it equals the
     selection for a caller-built semaphore except for the exp2 emulation, which it keeps from
@@ -389,6 +414,17 @@ def test_split_selection(changes, expected_splits, expected_tile_n):
          dict(use_clc_scheduler=True, is_static_persistent=False), None),
         ({**_HD256, "causal": True, "has_cu_seqlens_q": True},
          dict(use_clc_scheduler=True, is_static_persistent=False), "CLC"),
+        # SM90 persistence: dense Q only, and the tile semaphore excludes static persistence and
+        # caller-built metadata.
+        (_SM90_HD128, dict(is_static_persistent=False, use_dynamic_persistent=True), None),
+        (_SM90_HD128, dict(use_dynamic_persistent=True), "use_dynamic_persistent needs SM90"),
+        ({**_SM90_HD128, "causal": True, "has_caller_scheduler_metadata": True},
+         dict(use_dynamic_persistent=True), "tile semaphore the interface allocates"),
+        ({**_HD128}, dict(is_static_persistent=False, use_dynamic_persistent=True),
+         "use_dynamic_persistent needs SM90"),
+        ({**_SM90_HD128, "has_seqused_q": True}, dict(is_static_persistent=True),
+         "Static persistent scheduling"),
+        ({"device_arch": 80}, dict(is_static_persistent=True), "Static persistent scheduling"),
         ({"max_seqlen_q": 1, "has_mask_mod": True, **_HD128},
          dict(use_s_ping_pong=True), "S ping-pong"),
         # SplitKV.
