@@ -642,7 +642,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         window_size_right: Int32 | int | None = None,
         learnable_sink: Optional[cute.Tensor] = None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        aux_data: AuxData = AuxData(),
+        aux_data: Optional[AuxData] = None,
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
         mCuTotalSplitsMBlocks: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
@@ -657,6 +657,8 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         folded into the softmax denominator as an extra column, i.e.
         row_sum += exp(sink[head] - row_max). None reproduces the previous behavior exactly.
         """
+        if const_expr(aux_data is None):
+            aux_data = AuxData()
         self._check_type(
             *(t.element_type if t is not None else None for t in (mQ, mK, mV, mO, mLSE, mCuSeqlensQ, mCuSeqlensK, mSeqUsedQ, mSeqUsedK))
         )
