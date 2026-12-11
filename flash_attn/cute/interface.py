@@ -1122,7 +1122,8 @@ def _flash_attn_fwd(
             tile_n=config.tile_n,
             headdim_v=head_dim_v,
             pack_gqa=config.pack_gqa,
-            # SwapAB's single query needs no causal L2 head swizzle.
+            # SwapAB splits all of a row's keys (it masks causal query tokens itself) and needs
+            # no L2 head swizzle.
             causal=causal and not use_swapab,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
@@ -1179,6 +1180,9 @@ def _flash_attn_fwd(
     if use_swapab:
         # SwapAB's tile scheduler and the combine take only the split counts.
         num_m_blocks = virtual_batch_idx = num_nheads_in_l2 = tile_count_semaphore = None
+    # With per-sequence split counts, a SwapAB sequence that gets one split writes the final out
+    # and lse itself, and the combine skips it (as FA3's epilogue and combine do).
+    swapab_direct_final = use_swapab and is_split_kv and num_splits_dynamic is not None
 
     # use binary batch search in SingleTileVarlenScheduler to avoid
     # O(N^2) lookup; observed to be faster only for batch_size > BIN_BATCH_SEARCH_THRESH; this is tunable
@@ -1312,6 +1316,7 @@ def _flash_attn_fwd(
         q_subtile_factor,
         kv_subtile_factor,
         num_splits_dynamic is not None,
+        swapab_direct_final,
         mla_fwd_rescale_threshold,
         o_lo is not None,
         virtual_batch_idx is not None,
@@ -1653,6 +1658,12 @@ def _flash_attn_fwd(
                     max_seqlen_q,
                     tensormap_workspace_tensor,
                 ])
+                if use_swapab:
+                    # The final out / lse for sequences with one split (swapab_direct_final).
+                    compile_args.extend([
+                        to_cute_tensor(out, assumed_align=o_align) if swapab_direct_final else None,
+                        to_cute_tensor(lse, assumed_align=4) if swapab_direct_final else None,
+                    ])
                 # The SwapAB kernel takes no block-scale operands; without MXFP8 they are None.
                 if not use_swapab:
                     sf_tensors = [to_cute_tensor(t.view(torch.uint8)) if t is not None else None
@@ -1755,7 +1766,12 @@ def _flash_attn_fwd(
                     max_seqlen_q,
                     tensormap_workspace,
                 ])
-                if not use_swapab:
+                if use_swapab:
+                    call_args.extend([
+                        out.detach() if swapab_direct_final else None,
+                        lse if swapab_direct_final else None,
+                    ])
+                else:
                     call_args.extend(t.view(torch.uint8) if t is not None else None for t in sf_operands)
                     call_args.append(v_bf16)
             elif arch // 10 in [8, 9, 12]:
@@ -1786,6 +1802,7 @@ def _flash_attn_fwd(
             seqused_q,
             num_splits_dynamic_ptr=num_splits_dynamic,
             virtual_batch_idx=virtual_batch_idx if has_scheduler_metadata else None,
+            skip_single_split=swapab_direct_final,
             _arch=arch,
         )
         if lse is not None and qv is not None:
@@ -4150,7 +4167,7 @@ def flash_attn_varlen_func(
 def _compile_fwd_combine(
     _arch, dtype, dtype_partial, head_dim, num_head, tile_m, k_block_size, log_max_splits,
     has_cu_seqlens, has_seqused, has_lse, has_virtual_batch_idx,
-    has_num_splits_dynamic, has_semaphore_to_reset,
+    has_num_splits_dynamic, has_semaphore_to_reset, skip_single_split=False,
 ):
     """Compile fwd combine kernel using cute fake tensors (no real GPU tensors needed)."""
     sym = cute.sym_int
@@ -4164,6 +4181,7 @@ def _compile_fwd_combine(
         tile_m=tile_m,
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
+        skip_single_split=skip_single_split,
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
@@ -4238,6 +4256,7 @@ def _flash_attn_fwd_combine(
     virtual_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
     *,
+    skip_single_split: bool = False,
     _arch: Optional[int] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
@@ -4256,6 +4275,8 @@ def _flash_attn_fwd_combine(
         seqused: Used sequence lengths for each batch
         num_splits_dynamic_ptr: Dynamic number of splits per batch
         semaphore_to_reset: Semaphore for synchronization
+        skip_single_split: with num_splits_dynamic_ptr, leave rows with at most one split alone:
+            the forward kernel already wrote their final out and lse
         k_block_size: Block size for head dimension
 
     Returns:
@@ -4303,6 +4324,7 @@ def _flash_attn_fwd_combine(
         virtual_batch_idx is not None,
         num_splits_dynamic_ptr is not None,
         semaphore_to_reset is not None,
+        skip_single_split and num_splits_dynamic_ptr is not None,
     )
     if _needs_compile(_flash_attn_fwd_combine.compile_cache, compile_key):
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
