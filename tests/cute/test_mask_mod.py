@@ -295,6 +295,11 @@ def _run_mask_test(
     needs_backward=False,
     use_autograd=False,
 ):
+    # The SM90 forward kernel keeps Q and two stages each of K and V in shared memory.
+    if COMPUTE_CAPABILITY == 9 and not use_autograd:
+        smem_bytes = (tile_m + 4 * tile_n) * headdim * (torch.finfo(dtype).bits // 8) + 1024
+        if smem_bytes > 227 * 1024:
+            pytest.skip("The selected SM90 forward tile exceeds shared memory capacity")
     torch.manual_seed(42)
 
     if mask_name == "sliding_window":
@@ -782,7 +787,10 @@ def test_single_doc_bwd_minimal():
     "mask_name",
     ["block_diagonal", "mini_causal"],
 )
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112)])
+@pytest.mark.parametrize(
+    "tile_m,tile_n",
+    [(128, 128), (128, 112)] + ([(128, 64)] if COMPUTE_CAPABILITY == 9 else []),
+)
 def test_static_masks(
     seqlen_q, seqlen_k, nheads, kv_mode, headdim, dtype, use_block_sparsity, mask_name, tile_m, tile_n
 ):
@@ -830,7 +838,11 @@ def test_static_masks(
         ("document", None),
     ],
 )
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128)])
+@pytest.mark.parametrize(
+    "tile_m,tile_n",
+    [(128, 128), (128, 112), (64, 128)]
+    + ([(128, 64)] if COMPUTE_CAPABILITY == 9 else []),
+)
 @pytest.mark.parametrize("use_autograd", [True, False])
 def test_parameterized_masks(
     seqlen_q, seqlen_k, nheads, kv_mode, headdim, dtype, use_block_sparsity, mask_name, window_size, tile_m, tile_n, use_autograd,
