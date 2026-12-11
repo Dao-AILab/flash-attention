@@ -1037,6 +1037,9 @@ def _flash_attn_fwd(
         block_sparse_broadcast_pattern = block_sparse_config.broadcast_pattern
         q_subtile_factor = block_sparse_config.q_subtile_factor
         kv_subtile_factor = block_sparse_config.kv_subtile_factor
+    if qv is None and config.approximate_softmax:
+        from flash_attn.cute.exp_approximation import should_use_exp_approximation
+        aux_tensors = [*(aux_tensors or ()), should_use_exp_approximation(q, k, v, softmax_scale)]
     if aux_tensors is not None:
         aux_tensor_metadata = get_aux_tensor_metadata(aux_tensors)
     else:
@@ -1865,6 +1868,7 @@ def _compile_bwd_preprocess(
     has_cu_total_m_blocks,
     hdim_multiple_of,
     has_o_lo=False,
+    bf16_dq=False,
 ):
     """Compile bwd preprocess kernel using cute fake tensors (no real GPU tensors needed)."""
     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = make_fake_bwd_tensors(
@@ -1885,7 +1889,7 @@ def _compile_bwd_preprocess(
                 Float32, (*batch_dims, cute.sym_int(), cute.sym_int()), divisibility=4
             )
         mdQaccum = fake_tensor(Float32, (*batch_dims, cute.sym_int(), cute.sym_int()), divisibility=4)
-    mdQaccum = mdQaccum if has_dq_accum else None
+    mdQaccum = mdQ if bf16_dq else mdQaccum if has_dq_accum else None
     mRowMax = fake_tensor(Float32, mScaleP.shape, divisibility=1) if has_scaleP else None
     mScaleP = fake_tensor(Float32, mScaleP.shape, divisibility=1) if has_scaleP else None
     softmax_scale = Float32(1.0)
@@ -1965,6 +1969,7 @@ def _bwd_preprocess(
         cu_total_m_blocks is not None,
         hdim_multiple_of,
         o_lo is not None,
+        dq_accum is not None and dq_accum.dtype == torch.bfloat16,
     )
     if compile_key not in _bwd_preprocess.compile_cache:
         _bwd_preprocess.compile_cache[compile_key] = _compile_bwd_preprocess(*compile_key)
@@ -2263,6 +2268,8 @@ def _flash_attn_bwd(
         config = select_bwd_config(inputs)
     else:
         validate_bwd_config(config, inputs)
+    if config.bf16_dq and (seqused_q is not None or seqused_k is not None):
+        raise ValueError("bf16_dq does not support seqused_q or seqused_k")
     tile_m, tile_n = config.tile_m, config.tile_n
     cluster_size = config.cluster_size
     q_subtile_factor = bwd_q_subtile_factor(config, inputs)
@@ -2428,7 +2435,7 @@ def _flash_attn_bwd(
             // tile_m * tile_m
         )
         scratch_shape = (scratch_heads, total_q_rows_rounded_padded)
-    dq_accum = torch.empty(
+    dq_accum = dq if config.bf16_dq else torch.empty(
         *scratch_shape[:-1], scratch_shape[-1] * head_dim_rounded,
         dtype=torch.float32, device=device,
     )
@@ -2745,6 +2752,7 @@ def _flash_attn_bwd(
                 Q_stage=config.num_stages_Q,
                 dO_stage=config.num_stages_dO,
                 fold_LSE_dPsum=config.fold_LSE_dPsum,
+                bf16_dq=config.bf16_dq,
             )
 
         # Block sparse tensors for backward use Q-direction indexing (transposed from forward).
@@ -2836,23 +2844,24 @@ def _flash_attn_bwd(
         num_threads_post_dQ = 128
         num_threads_post_dKV = 128
 
-    _bwd_postprocess_convert(
-        dq_accum, dq, softmax_scale,
-        cu_seqlens_q, seqused_q,
-        arch, dtype, head_dim, tile_m, num_threads_post_dQ,
-        config.AtomLayoutMdQ, config.dQ_swapAB,
-        use_2cta_instrs=config.use_2cta_instrs, cluster_size=1,
-        accum_order=dQaccum_order,
-        cu_total_m_blocks=cu_total_m_blocks_q,
-        sink_tensors=(
-            LearnableSinkBwdTensors(dpsum, lse, learnable_sink, dsink)
-            if learnable_sink is not None
-            else None
-        ),
-        fake_mode=fake_mode,
-        hdim_multiple_of=hdim_multiple_of,
-        pack_factor=bwd_pack_factor,
-    )
+    if not config.bf16_dq:
+        _bwd_postprocess_convert(
+            dq_accum, dq, softmax_scale,
+            cu_seqlens_q, seqused_q,
+            arch, dtype, head_dim, tile_m, num_threads_post_dQ,
+            config.AtomLayoutMdQ, config.dQ_swapAB,
+            use_2cta_instrs=config.use_2cta_instrs, cluster_size=1,
+            accum_order=dQaccum_order,
+            cu_total_m_blocks=cu_total_m_blocks_q,
+            sink_tensors=(
+                LearnableSinkBwdTensors(dpsum, lse, learnable_sink, dsink)
+                if learnable_sink is not None
+                else None
+            ),
+            fake_mode=fake_mode,
+            hdim_multiple_of=hdim_multiple_of,
+            pack_factor=bwd_pack_factor,
+        )
 
     if dKV_postprocess:
         # Postprocess: convert dk_accum from float32 to dk in bf16/fp16
@@ -3534,6 +3543,7 @@ class FlashAttnFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | BlockScales | None = None,
+        bwd_config: BwdConfig | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -3570,6 +3580,7 @@ class FlashAttnFunc(torch.autograd.Function):
         )
         ctx.save_for_backward(q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, *(aux_tensors or ()))
         ctx.gather_bwd_recompute_p = gather_bwd_recompute_p
+        ctx.bwd_config = bwd_config
         ctx.shared_kv = shared_kv
         ctx.softmax_scale = softmax_scale
         ctx.causal = causal
@@ -3616,9 +3627,9 @@ class FlashAttnFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 16)
+                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 17)
             else:
-                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 16)
+                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 17)
         else:
             bwd_result = _flash_attn_bwd(
                 q,
@@ -3641,13 +3652,14 @@ class FlashAttnFunc(torch.autograd.Function):
                 block_sparse_tensors=ctx.block_sparse_tensors_bwd,
                 dlse=dlse,
                 learnable_sink=learnable_sink,
+                config=ctx.bwd_config,
             )
             if learnable_sink is None:
                 dq, dk, dv = bwd_result
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 16)
+            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 17)
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -3913,6 +3925,7 @@ def flash_attn_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | BlockScales | None = None,
+    bwd_config: BwdConfig | None = None,
 ):
     """Compute attention.
 
@@ -3975,6 +3988,7 @@ def flash_attn_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        bwd_config,
     )
 
 

@@ -59,6 +59,9 @@ class FwdConfig:
     per-split KV range also depends on the M tile extent, q_stage * tile_m.
     ex2_emu_freq and ex2_emu_start_frg are the SM100/SM110 softmax exp2 emulation
     (freq 0 keeps hardware exp2 throughout); other architectures carry 0 and 0.
+    approximate_softmax (default False) opts into packed BF16 exponentials. A device-side
+    norm check selects the packed path or falls back to the configured exp2 path, with no
+    minimum sequence length.
     overlap_sO_sQ and kv_stage are the SM100 forward SMEM layout (see
     sm100_fwd_smem_bytes); other architectures carry False and 0.
     use_swapab selects the SM100/SM103 SwapAB decode kernel (flash_fwd_decode_sm100.py), where
@@ -100,6 +103,7 @@ class FwdConfig:
     split_p_k64: bool = False
     sm_stats_mbarrier: bool = False
     sm_stats_early: bool = False
+    approximate_softmax: bool = False
 
     @property
     def supports_sparse_kv_subtiles(self) -> bool:
@@ -2135,6 +2139,7 @@ _FWD_SM100_ONLY_NEUTRAL_FIELDS = dict(
     split_p_k64=False,
     sm_stats_mbarrier=False,
     sm_stats_early=False,
+    approximate_softmax=False,
 )
 
 
@@ -2154,6 +2159,13 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError(
             f"Config targets SM{config.device_capacity}, but the problem targets SM{inputs.device_capacity}"
         )
+    if config.approximate_softmax:
+        if inputs.dtype != "torch.bfloat16" or inputs.mxfp8_path is not None:
+            raise ValueError("approximate_softmax requires unscaled BF16 attention")
+        if config.tile_n % 32 != 0 or inputs.has_score_mod or inputs.has_mask_mod:
+            raise ValueError(
+                "approximate_softmax requires tile_n divisible by 32 and no score/mask modifiers"
+            )
     if inputs.pv_normalizer is PvNormalizer.FP32 and not sm100_native_pv(inputs):
         raise ValueError("The FP32 PV normalizer requires native MXFP8 PV")
     if config.use_swapab:
@@ -2785,6 +2797,9 @@ class BwdConfig:
     passes of one tile per KV head that keeps K / V resident and dK / dV in TMEM.
     fold_LSE_dPsum folds the LSE / dPsum subtractions into the S / dP MMAs (NOTE [hdim64 LSE /
     dPsum fold into the S / dP MMA] in flash_bwd_sm100.py).
+    bf16_dq (default False, set via bwd_config=) writes dQ directly in BF16, rounding each
+    KV tile's contribution before accumulation instead of using the FP32 dQ buffer. It uses
+    the dense, unpacked head-dim-128 two-CTA backward kernel.
     """
 
     device_capacity: int
@@ -2809,6 +2824,7 @@ class BwdConfig:
     head_loop: bool
     fold_LSE_dPsum: bool
     registers: BwdRegisters
+    bf16_dq: bool = False
 
     @property
     def pack_gqa(self) -> bool:
@@ -3450,6 +3466,7 @@ _SM100_ONLY_NEUTRAL_FIELDS = dict(
     pack_factor=1,
     head_loop=False,
     fold_LSE_dPsum=False,
+    bf16_dq=False,
 )
 # The SM100 kernel launches 16 warps: dQ reduce, 2x compute, MMA, load, relay, and empty.
 SM100_BWD_THREADS_PER_CTA = 512
@@ -3703,6 +3720,26 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
     ]
     if capacity not in (10, 11) and sm100_only:
         raise ValueError(f"SM{capacity} backward does not support the SM100 options {sm100_only}")
+    if config.bf16_dq and not (
+        inputs.dtype == "torch.bfloat16"
+        and inputs.head_dim == inputs.head_dim_v == 128
+        and config.use_2cta_instrs
+        and config.tile_m == config.tile_n == 128
+        and config.pack_factor == 1
+        and not config.head_loop
+        and not inputs.has_cu_seqlens
+        and not inputs.deterministic
+        and not inputs.use_block_sparsity
+        and not inputs.has_score_mod
+        and not inputs.has_score_mod_bwd
+        and not inputs.has_mask_mod
+        and not inputs.has_softcap
+        and not inputs.has_learnable_sink
+    ):
+        raise ValueError(
+            "bf16_dq needs dense, unpacked, non-deterministic BF16 head-dim-128 "
+            "128x128 two-CTA backward without score/mask modifications or a learnable sink"
+        )
     if capacity != 12 and config.spt != bwd_spt(inputs):
         raise ValueError(
             f"SM{capacity} backward needs spt={bwd_spt(inputs)} (deterministic dQ lock order)"
