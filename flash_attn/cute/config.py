@@ -2784,7 +2784,10 @@ class BwdConfig:
     dK / dV go through the fp32 accumulate + postprocess, or, with head_loop (hdim 256), the
     passes of one tile per KV head that keeps K / V resident and dK / dV in TMEM.
     fold_LSE_dPsum folds the LSE / dPsum subtractions into the S / dP MMAs (NOTE [hdim64 LSE /
-    dPsum fold into the S / dP MMA] in flash_bwd_sm100.py).
+    dPsum fold into the S / dP MMA] in flash_bwd_sm100.py). heads_per_tile (SM90 only, 1 = off)
+    query heads of a KV head run in turn in one tile (the SM90 head loop), which keeps dK / dV in
+    registers across them; when it covers the whole group, dK / dV skip the fp32 accumulate +
+    postprocess.
     """
 
     device_capacity: int
@@ -2808,6 +2811,7 @@ class BwdConfig:
     pack_factor: int
     head_loop: bool
     fold_LSE_dPsum: bool
+    heads_per_tile: int
     registers: BwdRegisters
 
     @property
@@ -2831,10 +2835,11 @@ class BwdHeuristicInputs(NamedTuple):
 
     Holds only the facts the policy reads. dtype is str(torch.dtype) of the inputs.
     sparse_block_size_q / sparse_block_size_kv are the caller's block_size, None when unset. num_sms, batch_size, the sequence bounds, and the
-    token totals feed only the SM100 query-head fold chooser (select_bwd_fold and
-    bwd_pack_gqa_heuristic); max_seqlen_q / max_seqlen_k are the mean sequence length for
-    varlen calls without a host bound (the total, as an upper bound, refuses every causal
-    fold), and num_sms is 0 where the chooser does not run (bwd_selection_reads_num_sms).
+    token totals feed only the query-head fold choosers (SM100 select_bwd_fold and
+    bwd_pack_gqa_heuristic, SM90 select_sm90_bwd_heads_per_tile); max_seqlen_q / max_seqlen_k
+    are the mean sequence length for varlen calls without a host bound (the total, as an upper
+    bound, refuses every causal fold), and num_sms is 0 where the chooser does not run
+    (bwd_selection_reads_num_sms).
     """
 
     device_arch: int
@@ -2870,8 +2875,8 @@ class BwdHeuristicInputs(NamedTuple):
     # FLASH_ATTENTION_BWD_PACK_GQA: 0 leaves the query heads unpacked, 1 packs where the fold
     # is supported, 2 / 4 pack that many query heads per tile; None leaves it to the heuristic.
     requested_pack_gqa: int | None = None
-    # FLASH_ATTENTION_BWD_HEAD_LOOP=0/1: forces the hdim 256 head loop off / on; None leaves it
-    # to the heuristic.
+    # FLASH_ATTENTION_BWD_HEAD_LOOP=0/1: forces the SM100 hdim 256 or SM90 GQA head loop off / on;
+    # None leaves it to the heuristic.
     requested_head_loop: bool | None = None
     disable_2cta: bool = False
 
@@ -3022,6 +3027,12 @@ def can_use_bwd_head_loop(inputs: BwdHeuristicInputs, pack_factor: int) -> bool:
     return inputs.is_hdim256 and inputs.qhead_per_kvhead // pack_factor > 1
 
 
+def _wave_loss(num_ctas: int, num_sms: int) -> float:
+    """Fraction of SM time a grid of num_ctas leaves idle in its partial last wave."""
+    waves = num_ctas / num_sms
+    return (math.ceil(waves) - waves) / math.ceil(waves)
+
+
 def bwd_pack_gqa_heuristic(
     inputs: BwdHeuristicInputs,
     *,
@@ -3071,10 +3082,6 @@ def bwd_pack_gqa_heuristic(
     if packed_max_iters > 1.25 * total_iters / slots:
         return False
 
-    def wave_loss(num_ctas):
-        waves = num_ctas / num_sms
-        return (math.ceil(waves) - waves) / math.ceil(waves)
-
     ctas_unpacked = batch_size * inputs.num_heads * n_blocks_kv * cluster_size
     ctas_packed = batch_size * inputs.num_heads_kv * n_blocks_kv * cluster_size
     gain = 0.25 * 2048 / max(seqlen_q, 1)
@@ -3085,7 +3092,7 @@ def bwd_pack_gqa_heuristic(
         # worse at the tail: smaller gain, and only pack with a margin
         gain *= 0.6
         gain -= 0.02
-    return gain > wave_loss(ctas_packed) - wave_loss(ctas_unpacked)
+    return gain > _wave_loss(ctas_packed, num_sms) - _wave_loss(ctas_unpacked, num_sms)
 
 
 # Fold rules of select_bwd_fold, measured on B200 (the cells are in PR #3059).
@@ -3269,16 +3276,84 @@ def select_bwd_fold(
     return ok[-1] if det_causal and ok else BWD_FOLD_OFF
 
 
+# SM90 backward GQA head loop (BwdConfig.heads_per_tile), measured on H100 with CUDA graphs.
+# Running a KV head's query heads in one tile removes their fp32 dK / dV accumulate traffic
+# and, for the whole group, the dK / dV postprocess. That saving shrinks with seqlen_q: the
+# whole group gains 12-25% at 1k, 4-12% at 2k and 0-1.5% at 8k; two-head subgroups about half.
+_SM90_BWD_HEAD_LOOP_GAIN_1K = 0.12
+# Causal tiles are uneven, and a tile on the longest KV block runs all its heads there, so
+# the loop loses with the longest tile against an SM's average work: -9% at 1.9x (Llama-3.1-8B,
+# batch 1, 8k), -4% at 3.9x, -1% at 7.8x.
+_SM90_BWD_HEAD_LOOP_IMBALANCE = 0.2
+
+
+def sm90_bwd_head_loop_candidate(inputs: BwdHeuristicInputs) -> int:
+    """Query heads the SM90 backward head loop would cover, before its heuristic: the whole GQA
+    group, or for causal groups longer than 4 the largest divisor up to 4 at hdim 64, 2 above.
+    1 outside its scope: MHA, hdim > 128, block sparsity, local masking or deterministic mode."""
+    qh = inputs.qhead_per_kvhead
+    if (
+        qh == 1
+        or inputs.head_dim > 128
+        or inputs.use_block_sparsity
+        or inputs.local
+        or inputs.deterministic
+    ):
+        return 1
+    if inputs.causal and qh > 4:
+        # Causal tiles of a KV head drift apart across its heads, multiplying the live Q / dO /
+        # dQaccum footprint by the loop length: past 4 heads, whole groups lose 10-35% to
+        # subgroups that still fit L2.
+        cap = 4 if inputs.head_dim <= 64 else 2
+        return max(d for d in range(1, cap + 1) if qh % d == 0)
+    return qh
+
+
+def select_sm90_bwd_heads_per_tile(inputs: BwdHeuristicInputs, *, tile_m: int, tile_n: int) -> int:
+    """Query heads one SM90 backward tile runs: the whole GQA group, a subgroup, or 1 (off).
+
+    FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces 1 / the whole group (block sparsity stays off).
+    Otherwise the sm90_bwd_head_loop_candidate loops only where its saving beats the wave
+    quantization (non-causal) or the long-tile tail (causal) it adds.
+    """
+    qh = inputs.qhead_per_kvhead
+    if qh == 1 or inputs.use_block_sparsity or inputs.requested_head_loop is False:
+        return 1
+    if inputs.requested_head_loop is True:
+        return qh
+    heads = sm90_bwd_head_loop_candidate(inputs)
+    if heads == 1:
+        return 1
+    if inputs.num_sms <= 0:
+        raise ValueError("The SM90 backward head loop heuristic needs num_sms")
+    batch = max(inputs.batch_size, 1)
+    mean_q = inputs.total_q / batch if inputs.has_cu_seqlens else inputs.max_seqlen_q
+    mean_k = inputs.total_k / batch if inputs.has_cu_seqlens else inputs.max_seqlen_k
+    gain = _SM90_BWD_HEAD_LOOP_GAIN_1K * 1024 / max(mean_q, 1) * (1.0 if heads == qh else 0.5)
+    n_blocks = math.ceil(mean_k / tile_n)
+    tiles = batch * inputs.num_heads * n_blocks
+    if inputs.causal:
+        mean_work = tiles * math.ceil(mean_q / tile_m) * 0.5 / inputs.num_sms
+        longest = heads * math.ceil(inputs.max_seqlen_q / tile_m)
+        loss = _SM90_BWD_HEAD_LOOP_IMBALANCE * longest / max(mean_work, 1)
+    else:
+        loss = _wave_loss(tiles // heads, inputs.num_sms) - _wave_loss(tiles, inputs.num_sms)
+    return heads if gain > loss else 1
+
+
 def bwd_selection_reads_num_sms(inputs: BwdHeuristicInputs) -> bool:
-    """Whether select_bwd_config reads inputs.num_sms: only select_bwd_fold does, for SM100 calls
+    """Whether select_bwd_config reads inputs.num_sms. On SM100 select_bwd_fold does, for calls
     that can fold (no FLASH_ATTENTION_BWD_TILE_N) and leave a candidate to the heuristic, one
     bwd_fold_candidates lists that the env knobs do not force (bwd_fold_forced). A call without
     one (an odd qhead_per_kvhead off hdim 256, a forced pack) selects its config unpacked or
-    as forced.
+    as forced. On SM90 select_sm90_bwd_heads_per_tile does, for calls with a
+    sm90_bwd_head_loop_candidate that FLASH_ATTENTION_BWD_HEAD_LOOP does not force.
 
     The interface looks the SM count up only then, so cross-compiling other calls needs no
     FLASH_ATTENTION_NUM_SMS.
     """
+    if inputs.device_capacity == 9:
+        return inputs.requested_head_loop is None and sm90_bwd_head_loop_candidate(inputs) > 1
     if inputs.requested_tile_n is not None or not can_use_bwd_fold(inputs):
         return False
     return any(
@@ -3443,6 +3518,7 @@ _SM90_ONLY_NEUTRAL_FIELDS = dict(
     AtomLayoutMdQ=1,
     dQ_single_wg=False,
     V_in_regs=False,
+    heads_per_tile=1,
 )
 _SM100_ONLY_NEUTRAL_FIELDS = dict(
     use_2cta_instrs=False,
@@ -3500,6 +3576,11 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                     bwd_sparse_q_block_size(inputs),
                     inputs.sparse_block_size_kv,
                 )
+            fields.update(
+                heads_per_tile=select_sm90_bwd_heads_per_tile(
+                    inputs, tile_m=fields["tile_m"], tile_n=fields["tile_n"]
+                )
+            )
             # Two MMA warp groups; with dQ_single_wg the one without dQ needs fewer registers.
             registers = (
                 Sm90BwdRegisters(mma=256, mma_no_dq=224, producer=24)
@@ -3640,6 +3721,13 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
         raise ValueError("SM90 dQ_single_wg and GQA backward need 2 MMA warp groups")
     if inputs.qhead_per_kvhead > 1 and inputs.head_dim != inputs.head_dim_v:
         raise ValueError("SM90 GQA backward requires head_dim == head_dim_v")
+    if inputs.qhead_per_kvhead % config.heads_per_tile != 0:
+        raise ValueError(
+            f"SM90 backward heads_per_tile={config.heads_per_tile} must divide "
+            f"qhead_per_kvhead={inputs.qhead_per_kvhead}"
+        )
+    if config.heads_per_tile > 1 and inputs.use_block_sparsity:
+        raise ValueError("SM90 backward heads_per_tile > 1 does not support block sparsity")
     Q_stage = config.num_stages_Q
     if config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
         raise ValueError(
