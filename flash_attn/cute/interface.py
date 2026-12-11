@@ -150,6 +150,15 @@ def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int,
             f"(head_dim, head_dim_v)=({head_dim}, {head_dim_v}) is not supported on SM100/SM110. "
             f"head_dim and head_dim_v must be between 8 and 128 and divisible by {alignment}, or (192, 128) for DeepSeek, or (256, 256) for hd256."
         )
+    elif compute_capability == 12:
+        # The SM120 kernels copy Q/K/V/O rows in 16-byte vectors.
+        assert (
+            8 <= head_dim <= 256 and 8 <= head_dim_v <= 512
+            and head_dim % alignment == 0 and head_dim_v % alignment == 0
+        ), (
+            f"(head_dim, head_dim_v)=({head_dim}, {head_dim_v}) is not supported on SM120. "
+            f"head_dim must be between 8 and 256, head_dim_v between 8 and 512, and both divisible by {alignment}."
+        )
 
 
 def _validate_tensor(t, name, expected_shape, expected_dtype, expected_device):
@@ -825,7 +834,7 @@ def _flash_attn_fwd(
         raise NotImplementedError("SM12x paged KV does not support custom score_mod with aux_tensors")
     assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
     alignment = 16 // v.element_size()
-    if arch // 10 not in [8, 12]:
+    if arch // 10 != 8:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
     if softmax_scale is None:
         softmax_scale = (
@@ -2365,8 +2374,7 @@ def _flash_attn_bwd(
         ), "inputs must be on CUDA device"
     assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
     alignment = 16 // q.element_size()
-    if arch // 10 != 12:
-        _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
+    _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     qhead_per_kvhead = num_head // num_head_kv
