@@ -869,7 +869,7 @@ def aiter_install_requires():
     """
     if int(os.environ.get("AITER_USE_SYSTEM_TRITON", "0")):
         return ["einops"]
-    return ["einops", "triton>=3.6.0" if sys.platform != "win32" else "triton-windows>=3.6.0"]
+    return ["einops", "triton>=3.9.0" if sys.platform != "win32" else "triton-windows>=3.9.0"]
 
 
 # Build install_requires based on platform

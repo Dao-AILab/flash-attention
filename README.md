@@ -206,18 +206,6 @@ cd flash-attention
 FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" pip install --no-build-isolation .
 ```
 
-To run the tests (note: full suite takes hours):
-```sh
-FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" pytest tests/test_flash_attn_triton_amd.py
-```
-
-The Triton backend uses a default kernel configuration optimized for determinism and reasonable performance across workloads. For peak throughput, enable `FLASH_ATTENTION_TRITON_AMD_AUTOTUNE="TRUE"` to search for optimal settings, which incurs a one-time warmup cost.
-
-Alternatively, if _not_ autotuning, `FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON` may be used to set a single triton config overriding the hardcoded defaults for `attn_fwd`. E.g.
-```sh
-FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON='{"BLOCK_M":128,"BLOCK_N":64,"waves_per_eu":1,"PRE_LOAD_V":false,"num_stages":1,"num_warps":8}'
-```
-
 Not supported (raises `NotImplementedError` instead of a wrong result):
 - `softcap` and an explicit dropout generator.
 - In varlen calls: `seqused_k`, `leftpad_k`, `num_splits` above 1, and `block_table` (paged KV-cache goes through `flash_attn_with_kvcache`).
@@ -245,6 +233,26 @@ Build and run:
 ```sh
 docker build -t flash-attn-triton .
 docker run -it --network=host --user root --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --ipc=host --shm-size 16G --device=/dev/kfd --device=/dev/dri flash-attn-triton
+```
+
+##### Autotune
+
+Autotune is off by default. Set `FLASH_ATTENTION_TRITON_AMD_AUTOTUNE=1` to search for faster kernel configs, at a one-time warmup cost.
+
+Without autotune, `FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON` overrides the forward kernel config:
+```sh
+FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON='{"BLOCK_M":128,"BLOCK_N":64,"waves_per_eu":1,"PRE_LOAD_V":false,"num_stages":1,"num_warps":8}'
+```
+
+##### Testing
+
+On MI355X, in `rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0`:
+```sh
+cd flash-attention
+git submodule update --init third_party/aiter
+bash third_party/aiter/.github/scripts/install_triton.sh
+FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" pip install --no-build-isolation .
+FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" pytest tests/test_flash_attn_triton_amd.py  # takes hours
 ```
 
 ## How to use FlashAttention
