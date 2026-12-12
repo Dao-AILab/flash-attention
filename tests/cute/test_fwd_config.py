@@ -15,6 +15,7 @@ from flash_attn.cute.config import (
     SM100_SMEM_BYTES,
     FwdConfig,
     FwdHeuristicInputs,
+    MlaFwdConfig,
     PvNormalizer,
     Sm90Registers,
     Sm100Registers,
@@ -1249,3 +1250,23 @@ def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
     few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
     causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
     assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        select_fwd_config(make_inputs()),
+        select_fwd_config(make_inputs(**_PADDED_VARLEN)),  # use_dynamic_varlen is set
+        select_fwd_config(make_inputs(device_arch=90)),
+        MlaFwdConfig(kernel="2cta", tile_m=128, tile_n=128, q_stage=1, num_splits=4,
+                     pack_gqa=False, use_clc_scheduler=False, s_ahead=False),
+    ],
+    ids=["base", "dynamic_varlen", "sm90", "mla"],
+)
+def test_fwd_compile_key_config_is_the_cached_codegen_config(config):
+    """Equal to the uncached expression it replaces; repeated calls return one object."""
+    expected = interface.fwd_codegen_config(config)
+    if isinstance(config, FwdConfig):
+        expected = replace(expected, use_dynamic_varlen=False)
+    assert interface._fwd_compile_key_config(config) == expected
+    assert interface._fwd_compile_key_config(config) is interface._fwd_compile_key_config(config)

@@ -272,6 +272,13 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
     return replace(codegen, tile_m=0, q_stage=0) if isinstance(config, MlaFwdConfig) else codegen
 
 
+@lru_cache(maxsize=1024)
+def _fwd_compile_key_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdConfig:
+    """The config in the forward compile key, cached: no dataclasses.replace per call."""
+    codegen = fwd_codegen_config(config)
+    return replace(codegen, use_dynamic_varlen=False) if isinstance(config, FwdConfig) else codegen
+
+
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
     """Resolve causal/local/window settings into canonical form.
 
@@ -1275,9 +1282,7 @@ def _flash_attn_fwd(
         # below: a routed call and one passing its own semaphore share a kernel when their
         # configs otherwise match (the route keeps the unrouted exp2 emulation, so SM100 hd256
         # can differ).
-        replace(fwd_codegen_config(config), use_dynamic_varlen=False)
-        if isinstance(config, FwdConfig)
-        else fwd_codegen_config(config),
+        _fwd_compile_key_config(config),
         dtype,
         head_dim,
         head_dim_v,
@@ -1674,7 +1679,7 @@ def _flash_attn_fwd(
 
     if not fake_mode:
         q_call, k_call, v_call, qv_call = [
-            t.detach() if t is not None else None
+            t.detach() if t is not None and t.requires_grad else t
             for t in (q, k, v, qv)
         ]
         if qk_blockscaled:
@@ -1692,7 +1697,7 @@ def _flash_attn_fwd(
                 qv_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial_kernel if is_split_kv else lse,
                 softmax_scale,
                 p,
@@ -1714,7 +1719,7 @@ def _flash_attn_fwd(
                 q_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial if is_split_kv else lse,
                 softmax_scale,
                 cu_seqlens_q,
