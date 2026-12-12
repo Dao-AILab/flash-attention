@@ -2809,6 +2809,7 @@ class BwdConfig:
     head_loop: bool
     fold_LSE_dPsum: bool
     registers: BwdRegisters
+    fp16_acc: bool = False
 
     @property
     def pack_gqa(self) -> bool:
@@ -2874,6 +2875,8 @@ class BwdHeuristicInputs(NamedTuple):
     # to the heuristic.
     requested_head_loop: bool | None = None
     disable_2cta: bool = False
+    # FLASH_ATTENTION_BWD_FP16_ACC=1 opts in to fp16-accumulate MMAs on the SM120 backward.
+    requested_fp16_acc: bool = False
 
     @property
     def device_capacity(self) -> int:
@@ -3451,6 +3454,7 @@ _SM100_ONLY_NEUTRAL_FIELDS = dict(
     head_loop=False,
     fold_LSE_dPsum=False,
 )
+_SM120_ONLY_NEUTRAL_FIELDS = dict(fp16_acc=False)
 # The SM100 kernel launches 16 warps: dQ reduce, 2x compute, MMA, load, relay, and empty.
 SM100_BWD_THREADS_PER_CTA = 512
 SM100_BWD_TILE_M = 128
@@ -3471,13 +3475,18 @@ def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
         "AtomLayoutMdQ": 4,
         "num_threads": 128,
         "spt": False,
+        "fp16_acc": inputs.requested_fp16_acc,
     }
 
 
 @lru_cache(maxsize=1024)
 def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     """Select one fully resolved backward config from host-visible metadata."""
-    fields = {**_SM90_ONLY_NEUTRAL_FIELDS, **_SM100_ONLY_NEUTRAL_FIELDS}
+    fields = {
+        **_SM90_ONLY_NEUTRAL_FIELDS,
+        **_SM100_ONLY_NEUTRAL_FIELDS,
+        **_SM120_ONLY_NEUTRAL_FIELDS,
+    }
     match inputs.device_capacity:
         case 9:
             fields.update(
@@ -3703,6 +3712,11 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
     ]
     if capacity not in (10, 11) and sm100_only:
         raise ValueError(f"SM{capacity} backward does not support the SM100 options {sm100_only}")
+    sm120_only = [
+        name for name, value in _SM120_ONLY_NEUTRAL_FIELDS.items() if getattr(config, name) != value
+    ]
+    if capacity != 12 and sm120_only:
+        raise ValueError(f"SM{capacity} backward does not support the SM120 options {sm120_only}")
     if capacity != 12 and config.spt != bwd_spt(inputs):
         raise ValueError(
             f"SM{capacity} backward needs spt={bwd_spt(inputs)} (deterministic dQ lock order)"
@@ -3713,7 +3727,7 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
         mismatched = {
             name: value
             for name, value in sm120_bwd_fields(inputs).items()
-            if getattr(config, name) != value
+            if name != "fp16_acc" and getattr(config, name) != value
         }
         if mismatched:
             raise ValueError(f"SM120 backward supports one configuration; expected {mismatched}")

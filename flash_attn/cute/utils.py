@@ -151,6 +151,13 @@ def _get_bwd_tile_n_override() -> Optional[int]:
     return tile_n
 
 
+@cache
+def _get_bwd_fp16_acc_override() -> bool:
+    """FLASH_ATTENTION_BWD_FP16_ACC=1 opts in to fp16-accumulate MMAs on the SM120 backward
+    (dP, dV, dK and dQ accumulate in fp16; S = Q @ K^T stays in fp32). Unset or 0 keeps fp32."""
+    return _env_choice("FLASH_ATTENTION_BWD_FP16_ACC", (0, 1)) == 1
+
+
 def _compute_base_hash(func: Callable) -> str:
     """Compute a hash from callable code and captured compile-time values."""
     try:
