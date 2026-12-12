@@ -93,8 +93,15 @@ jobs:
           # With python 3.13 and torch 2.5.1, unless we update typing-extensions, we get error
           # AttributeError: attribute '__default__' of 'typing.ParamSpec' objects is not writable
           pip install typing-extensions==4.12.2
-          # Pick the highest available PyTorch wheel CUDA version that doesn't exceed system CUDA
-          export TORCH_CUDA_VERSION=$(python -c "from os import environ as env; \
+          # Pick the highest available PyTorch wheel CUDA version that doesn't exceed system CUDA.
+          # PyTorch 2.6 is built with the old C++ ABI up to cu124 and with the C++11 ABI for cu126,
+          # so the cxx11abiFALSE wheel has to be built against cu124 or older.
+          export CXX11_ABI=${{ inputs.cxx11_abi }}
+          if [[ "$CXX11_ABI" != "TRUE" && "$CXX11_ABI" != "FALSE" ]]; then
+            echo "cxx11_abi must be TRUE or FALSE, got '$CXX11_ABI'"
+            exit 1
+          fi
+          TORCH_CUDA_VERSION=$(python -c "from os import environ as env; \
             available = { \
               '2.6': [118, 124, 126], \
               '2.7': [118, 126, 128], \
@@ -107,8 +114,10 @@ jobs:
               '2.14': [126, 130, 132], \
             }[env['MATRIX_TORCH_VERSION']]; \
             sys_cuda = int(env['MATRIX_CUDA_VERSION']); \
-            print(max(v for v in available if v <= sys_cuda))" \
+            old_abi_only = env['MATRIX_TORCH_VERSION'] == '2.6' and env['CXX11_ABI'] == 'FALSE'; \
+            print(max(v for v in available if v <= (min(sys_cuda, 124) if old_abi_only else sys_cuda)))" \
           )
+          export TORCH_CUDA_VERSION
           # detect if we're on ARM
           if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
               PLAT=linux_aarch64
@@ -133,6 +142,10 @@ jobs:
           python -c "import torch; print('PyTorch:', torch.__version__)"
           python -c "import torch; print('CUDA:', torch.version.cuda)"
           python -c "from torch.utils import cpp_extension; print (cpp_extension.CUDA_HOME)"
+          # A cxx11abiFALSE wheel inherits the ABI of the installed PyTorch (setup.py only forces
+          # the C++11 ABI for TRUE), so fail here rather than publish a mislabelled wheel.
+          python -c "import os, sys, torch; abi = torch._C._GLIBCXX_USE_CXX11_ABI; print('PyTorch C++11 ABI:', abi); \
+            sys.exit('cxx11abiFALSE wheel requested but this PyTorch build uses the C++11 ABI' if abi and os.environ['CXX11_ABI'] == 'FALSE' else 0)"
 
       - name: Restore build cache
         uses: actions/cache/restore@v4
