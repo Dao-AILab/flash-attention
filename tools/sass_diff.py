@@ -12,6 +12,7 @@ Usage:
     python scripts/sass_diff.py file_a.sass file_b.sass --context 5
     python scripts/sass_diff.py file_a.sass file_b.sass --all       # include metadata
     python scripts/sass_diff.py file_a.sass file_b.sass --summary-only
+    python scripts/sass_diff.py file_a.sass file_b.sass --ignore-branch-targets
 """
 
 import argparse
@@ -29,6 +30,11 @@ METADATA_PREFIXES = (".byte", ".word", ".short", ".dword", ".string", ".align")
 
 # Register pattern: match UR before R, UP before P
 REG_RE = re.compile(r"\b(UP|UR|P|R)(\d+)\b")
+
+# Instructions whose operand is a code target. nvdisasm prints those as absolute
+# addresses whenever it has no label for the target.
+CF_TARGET_OPS = frozenset({"BRA", "JMP", "CALL", "BSSY", "BSYNC"})
+HEX_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
 
 
 @dataclass
@@ -63,6 +69,26 @@ def _normalize_instr(text: str) -> str:
         return mapping[name]
 
     return REG_RE.sub(repl, text)
+
+
+def _is_control_flow(text: str) -> bool:
+    opcode = _get_opcode(text)
+    return opcode is not None and opcode.split(".")[0] in CF_TARGET_OPS
+
+
+def mask_branch_targets(lines: list[Line]) -> None:
+    """Replace the target of every control-flow instruction with "<target>".
+
+    nvdisasm prints a branch target as an absolute code address whenever it has no
+    label for it, so a kernel that grows by one instruction retargets every later
+    branch: the whole tail then shows up as changed even though only the inserted
+    instruction is new. Masking the target compares the control flow without the
+    address it happens to sit at. It cannot see a branch that really moves, so it is
+    opt-in (--ignore-branch-targets) next to the exact default.
+    """
+    for line in lines:
+        if line.is_code and line.addr and _is_control_flow(line.normalized):
+            line.normalized = HEX_RE.sub("<target>", line.normalized, count=1)
 
 
 def parse_sass(path: str) -> list[Line]:
@@ -228,10 +254,15 @@ def main():
     p.add_argument("--all", action="store_true", help="Include metadata in diff")
     p.add_argument("--show-normalized", action="store_true",
                    help="Show normalized form instead of raw instructions")
+    p.add_argument("--ignore-branch-targets", action="store_true",
+                   help="Compare control flow without where it jumps (use when code size changed)")
     args = p.parse_args()
 
     a_all = parse_sass(args.file_a)
     b_all = parse_sass(args.file_b)
+    if args.ignore_branch_targets:
+        mask_branch_targets(a_all)
+        mask_branch_targets(b_all)
 
     if args.all:
         a_lines, b_lines = a_all, b_all
