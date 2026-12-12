@@ -11,8 +11,11 @@ from flash_attn.cute.interface import _resolve_causal_local_window
         (False, -1, 0, (True, False, None, None)),
         (True, -1, 0, (True, False, None, None)),
         (False, None, 0, (True, False, None, None)),
-        (False, -2, 3, (False, True, None, 3)),
-        (False, 3, -2, (False, True, 3, None)),
+        # Other negative bounds are offsets, not "unbounded".
+        (False, -2, 3, (False, True, -2, 3)),
+        (False, 3, -2, (False, True, 3, -2)),
+        (False, 7, -8, (False, True, 7, -8)),
+        (False, -2, -3, (False, True, -2, -3)),
         (False, 3, 0, (False, True, 3, 0)),
         (False, None, None, (False, False, None, None)),
     ],
