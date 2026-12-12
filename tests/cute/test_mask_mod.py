@@ -1085,6 +1085,10 @@ def test_sm80_sparse_backward_rejected(attention):
     out, _ = attention(q, k, v, block_sparse_tensors=sparse)
     with pytest.raises(NotImplementedError, match="block sparsity supports forward only"):
         out.sum().backward()
+    if attention is flash_attn_func:
+        out_bwd_only, _ = attention(q, k, v, block_sparse_tensors_bwd=sparse)
+        with pytest.raises(NotImplementedError, match="block sparsity supports forward only"):
+            out_bwd_only.sum().backward()
     if not is_fake_mode():
         torch.testing.assert_close(inference, v)
 
@@ -1117,6 +1121,172 @@ def test_sm80_sparse_varlen_batch_offsets():
         expected = v_rows.float().mean(0).expand_as(out[q_rows])
         torch.testing.assert_close(out[q_rows].float(), expected, rtol=6e-4, atol=1e-6)
         torch.testing.assert_close(lse[0, q_rows], torch.full_like(lse[0, q_rows], math.log(len(v_rows))))
+
+
+@cute.jit
+def upper_block_mask_128(batch, head, q_idx, kv_idx, seqlen_info, aux_data):
+    return kv_idx // 128 >= q_idx // 128
+
+
+@cute.jit
+def upper_block_mask_256(batch, head, q_idx, kv_idx, seqlen_info, aux_data):
+    return kv_idx // 256 >= q_idx // 256
+
+
+def _make_asymmetric_block_sparse_problem(varlen: bool):
+    """Build an asymmetric 2x2 upper-triangular block-sparse problem (kv_blk >= q_blk).
+
+    Forward lists keep KV blocks [0, 1] for Q block 0 and [1] for Q block 1.
+    Transposed backward lists keep Q blocks [0] for KV block 0 and [0, 1] for KV block 1.
+    Because the layout is asymmetric, reusing forward lists in backward or falling back to
+    dense backward both leak a non-zero gradient into KV block 0 when only Q block 1 has
+    non-zero dO.
+    """
+    block = 256 if COMPUTE_CAPABILITY in (10, 11) else 128
+    seqlen = 2 * block
+    shape = (seqlen,) if varlen else (1, seqlen)
+    labels = partial(torch.tensor, device="cuda", dtype=torch.int32)
+
+    q = torch.zeros((*shape, 4, 128), dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros((*shape, 1, 128), dtype=torch.bfloat16, device="cuda")
+    v = torch.full_like(k, 2.0)
+    v.view(seqlen, 1, 128)[block:] = -4.0
+    v.requires_grad_()
+
+    fwd_counts, fwd_indices = labels([2, 1]), labels([[0, 1], [1, 0]])
+    if varlen:
+        fwd_counts, fwd_indices = fwd_counts.view(1, 2), fwd_indices.view(1, 4)
+        cu = labels([0, seqlen])
+        fwd_sparse = BlockSparseTensorsTorch(
+            mask_block_cnt=torch.zeros_like(fwd_counts),
+            mask_block_idx=torch.zeros_like(fwd_indices),
+            full_block_cnt=fwd_counts,
+            full_block_idx=fwd_indices,
+            block_size=(block, block),
+            cu_total_m_blocks=labels([0, 2]),
+            cu_block_idx_offsets=labels([0, 4]),
+        )
+        bwd_sparse = None
+        varlen_kwargs = dict(
+            cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=seqlen, max_seqlen_k=seqlen,
+        )
+    else:
+        fwd_counts, fwd_indices = fwd_counts.view(1, 1, 2), fwd_indices.view(1, 1, 2, 2)
+        bwd_counts = labels([1, 2]).view(1, 1, 2)
+        bwd_indices = labels([[0, 0], [0, 1]]).view(1, 1, 2, 2)
+        fwd_sparse = BlockSparseTensorsTorch(
+            mask_block_cnt=torch.zeros_like(fwd_counts),
+            mask_block_idx=torch.zeros_like(fwd_indices),
+            full_block_cnt=fwd_counts,
+            full_block_idx=fwd_indices,
+            block_size=(block, block),
+        )
+        bwd_sparse = BlockSparseTensorsTorch(
+            mask_block_cnt=torch.zeros_like(bwd_counts),
+            mask_block_idx=torch.zeros_like(bwd_indices),
+            full_block_cnt=bwd_counts,
+            full_block_idx=bwd_indices,
+            block_size=(block, block),
+        )
+        varlen_kwargs = {}
+
+    complete_mask = upper_block_mask_256 if block == 256 else upper_block_mask_128
+    return block, q, k, v, fwd_sparse, bwd_sparse, complete_mask, varlen_kwargs
+
+
+@pytest.mark.parametrize(
+    "varlen,mode,causal,expected_msg",
+    [
+        (False, "fwd_only", False, "forward-only block_sparse_tensors"),
+        (False, "fwd_only", True, "forward-only block_sparse_tensors"),
+        (False, "bwd_only", False, "backward-only block_sparse_tensors_bwd"),
+        (True, "fwd_only", False, "Varlen block-sparse backward requires a mask_mod"),
+        (True, "fwd_only", True, "Varlen block-sparse backward requires a mask_mod"),
+    ],
+    ids=[
+        "fixed-fwd-only",
+        "fixed-fwd-only-causal",
+        "fixed-bwd-only",
+        "varlen-fwd-only",
+        "varlen-fwd-only-causal",
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_block_sparse_backward_requires_mask_or_paired_metadata(varlen, mode, causal, expected_msg):
+    if COMPUTE_CAPABILITY not in (9, 10, 11):
+        pytest.skip("SM90/SM100/SM110 block-sparse backward contract")
+
+    block, q, k, v, fwd_sparse, bwd_sparse, _, varlen_kwargs = _make_asymmetric_block_sparse_problem(varlen)
+    attention = flash_attn_varlen_func if varlen else flash_attn_func
+    kwargs = dict(varlen_kwargs, causal=causal)
+    if mode == "fwd_only":
+        kwargs["block_sparse_tensors"] = fwd_sparse
+    else:
+        kwargs["block_sparse_tensors_bwd"] = bwd_sparse
+
+    if mode == "fwd_only" and not causal:
+        # Forward-only inference under torch.no_grad() remains valid without backward metadata.
+        with torch.no_grad():
+            infer_out, _ = attention(q, k, v, **kwargs)
+        if not is_fake_mode():
+            infer_rows = infer_out.view(2 * block, 4, 128)
+            torch.testing.assert_close(infer_rows[:block], torch.full_like(infer_rows[:block], -1.0), rtol=0, atol=1e-3)
+            torch.testing.assert_close(infer_rows[block:], torch.full_like(infer_rows[block:], -4.0), rtol=0, atol=1e-3)
+
+    out, _ = attention(q, k, v, **kwargs)
+    with pytest.raises(ValueError, match=expected_msg):
+        out.sum().backward()
+
+
+@pytest.mark.parametrize(
+    "varlen,mode",
+    [
+        (False, "paired_asymmetric"),
+        (False, "fwd_with_mask"),
+        (False, "bwd_with_mask"),
+        (True, "fwd_with_mask"),
+    ],
+    ids=[
+        "fixed-paired-asymmetric",
+        "fixed-fwd-with-mask",
+        "fixed-bwd-with-mask",
+        "varlen-fwd-with-mask",
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_block_sparse_backward_valid_contract_matches_exact_grad(varlen, mode):
+    if COMPUTE_CAPABILITY not in (9, 10, 11):
+        pytest.skip("SM90/SM100/SM110 block-sparse backward contract")
+
+    block, q, k, v, fwd_sparse, bwd_sparse, complete_mask, varlen_kwargs = _make_asymmetric_block_sparse_problem(varlen)
+    attention = flash_attn_varlen_func if varlen else flash_attn_func
+    kwargs = dict(varlen_kwargs)
+    if mode == "paired_asymmetric":
+        kwargs["block_sparse_tensors"] = fwd_sparse
+        kwargs["block_sparse_tensors_bwd"] = bwd_sparse
+    elif mode == "fwd_with_mask":
+        kwargs["block_sparse_tensors"] = fwd_sparse
+        kwargs["mask_mod"] = complete_mask
+    elif mode == "bwd_with_mask":
+        kwargs["block_sparse_tensors_bwd"] = bwd_sparse
+        kwargs["mask_mod"] = complete_mask
+
+    out, _ = attention(q, k, v, **kwargs)
+    dout = torch.zeros_like(out)
+    dout.view(2 * block, 4, 128)[block:] = 1.0
+    (dv,) = torch.autograd.grad(out, v, dout)
+
+    if is_fake_mode():
+        return
+
+    out_rows = out.view(2 * block, 4, 128)
+    torch.testing.assert_close(out_rows[:block], torch.full_like(out_rows[:block], -1.0), rtol=0, atol=1e-3)
+    torch.testing.assert_close(out_rows[block:], torch.full_like(out_rows[block:], -4.0), rtol=0, atol=1e-3)
+
+    dv_rows = dv.float().view(2 * block, 1, 128)
+    # Only Q block 1 has dO=1, and Q block 1 attends exclusively to KV block 1 (4 Q heads per KV head).
+    torch.testing.assert_close(dv_rows[:block], torch.zeros_like(dv_rows[:block]), rtol=0, atol=5e-3)
+    torch.testing.assert_close(dv_rows[block:], torch.full_like(dv_rows[block:], 4.0), rtol=0, atol=5e-3)
 
 
 def test_sm100_block_sparse_sink_all_masked():

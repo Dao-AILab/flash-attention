@@ -3502,9 +3502,35 @@ def _sparse_mla_dk(
 _sparse_mla_dk.compile_cache = get_jit_cache("dk_gemm")
 
 
-def _check_sparse_backward(use_block_sparsity):
-    if use_block_sparsity and _get_device_arch() // 10 in (8, 12):
+def _check_sparse_backward(
+    has_fwd_metadata: bool,
+    mask_mod: Optional[Callable],
+    *,
+    has_bwd_metadata: bool = False,
+    is_varlen: bool = False,
+):
+    if not (has_fwd_metadata or has_bwd_metadata):
+        return
+    if _get_device_arch() // 10 in (8, 12):
         raise NotImplementedError("SM8x/SM12x block sparsity supports forward only")
+    if mask_mod is not None or has_fwd_metadata == has_bwd_metadata:
+        return
+    if is_varlen:
+        raise ValueError(
+            "Varlen block-sparse backward requires a mask_mod that describes the "
+            "complete sparse attention mask applied in forward"
+        )
+    if has_fwd_metadata:
+        raise ValueError(
+            "Block-sparse backward with forward-only block_sparse_tensors requires "
+            "matching block_sparse_tensors_bwd or a mask_mod that describes the "
+            "complete sparse attention mask"
+        )
+    raise ValueError(
+        "Block-sparse backward with backward-only block_sparse_tensors_bwd requires "
+        "matching block_sparse_tensors or a mask_mod that describes the "
+        "complete sparse attention mask"
+    )
 
 
 class FlashAttnFunc(torch.autograd.Function):
@@ -3591,7 +3617,11 @@ class FlashAttnFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, dlse):
-        _check_sparse_backward(ctx.use_block_sparsity)
+        _check_sparse_backward(
+            ctx.use_block_sparsity,
+            ctx.mask_mod,
+            has_bwd_metadata=ctx.block_sparse_tensors_bwd is not None,
+        )
         q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, *aux = ctx.saved_tensors
         aux_tensors = aux if aux else None
         if not ctx.return_lse:
@@ -3613,6 +3643,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 learnable_sink=learnable_sink,
                 softmax_scale=ctx.softmax_scale,
                 causal=ctx.causal,
+                deterministic=ctx.deterministic,
                 recompute_p=ctx.gather_bwd_recompute_p,
                 token_chunk=ctx.gather_bwd_token_chunk,
                 o_lo=o_lo,
@@ -3777,7 +3808,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, dlse):
-        _check_sparse_backward(ctx.use_block_sparsity)
+        _check_sparse_backward(ctx.use_block_sparsity, ctx.mask_mod, is_varlen=True)
         if ctx.paged_kv:
             raise NotImplementedError("Paged KV backward is not supported")
         q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, *aux = ctx.saved_tensors
@@ -3808,6 +3839,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 max_seqlen_q=ctx.max_seqlen_q,
                 max_seqlen_k=ctx.max_seqlen_k,
                 min_seqlen_k=ctx.min_seqlen_k,
+                deterministic=ctx.deterministic,
                 recompute_p=ctx.gather_bwd_recompute_p,
                 token_chunk=ctx.gather_bwd_token_chunk,
                 o_lo=o_lo,
@@ -3923,6 +3955,15 @@ def flash_attn_func(
         an offset, e.g. (3, -2) selects [i - 3, i - 2] for sq = sk; a window may be empty.
         causal=True replaces the right side with 0 (it does not intersect with it).
         A mask_mod replaces both causal and window_size, in the forward and in the backward.
+
+    block_sparse_tensors / block_sparse_tensors_bwd: in training (autograd backward),
+        supplying only one direction's block lists without a mask_mod raises ValueError
+        (including full-visibility lists or lists matching built-in causal/window masks,
+        because block lists may prune additional blocks). Supply either matched forward
+        and backward block lists or a mask_mod describing the complete sparse attention
+        mask; equivalence between block lists and mask_mod (or between paired lists) is
+        the caller's responsibility. Forward-only calls under torch.no_grad() are
+        unaffected.
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
@@ -4040,6 +4081,11 @@ def flash_attn_varlen_func(
         block_sparse_tensors: for flattened SM8x/SM12x metadata, automatic tile selection
             supports 64- or 128-row Q blocks. For other supported sizes, pass a config
             with tile_m equal to the declared Q block size.
+            For backward with block_sparse_tensors, supply a mask_mod that describes the
+            complete sparse attention mask applied in forward (varlen backward does not
+            take backward block lists, and causal/window_size alone do not suffice because
+            block_sparse_tensors may prune additional blocks); equivalence is the caller's
+            responsibility. Forward-only calls under torch.no_grad() are unaffected.
         page_table: (batch, max_num_pages_per_seq)
     
     Return:
