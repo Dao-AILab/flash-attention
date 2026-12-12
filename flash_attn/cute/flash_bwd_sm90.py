@@ -45,6 +45,20 @@ from flash_attn.cute.block_sparse_utils import (
 )
 
 
+class SingleTileKVGroupedScheduler(SingleTileScheduler):
+    """Enumerate the query heads of each fixed-length KV tile together."""
+
+    @staticmethod
+    def create(params, *, kv_tile_order, loc=None, ip=None):
+        head_idx, kv_slot, batch_idx = cute.arch.block_idx()
+        n_block = Int32(kv_tile_order[kv_slot])
+        return SingleTileScheduler(params, (n_block, head_idx, batch_idx), loc=loc, ip=ip)
+
+    @staticmethod
+    def get_grid_shape(params, *, loc=None, ip=None):
+        return params.num_head, params.num_block, params.num_batch
+
+
 class FlashAttentionBackwardSm90:
     arch = 90
 
@@ -378,6 +392,7 @@ class FlashAttentionBackwardSm90:
         tensormap_workspace: Optional[
             cute.Tensor
         ] = None,  # (num_ctas, 2, 16) Int64: K, V descriptors per CTA
+        bwd_kv_tile_order: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -532,6 +547,8 @@ class FlashAttentionBackwardSm90:
             TileScheduler = SingleTileVarlenScheduler
         elif const_expr(self.deterministic):
             TileScheduler = SingleTileLPTBwdScheduler
+        elif const_expr(bwd_kv_tile_order is not None):
+            TileScheduler = SingleTileKVGroupedScheduler
         else:
             TileScheduler = SingleTileScheduler
         tile_sched_args = TileSchedulerArguments(
@@ -637,6 +654,7 @@ class FlashAttentionBackwardSm90:
             mdV_semaphore,
             window_size_left,
             window_size_right,
+            bwd_kv_tile_order,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -695,6 +713,7 @@ class FlashAttentionBackwardSm90:
         mdV_semaphore: Optional[cute.Tensor] = None,
         window_size_left: Optional[Int32] = None,
         window_size_right: Optional[Int32] = None,
+        bwd_kv_tile_order: Optional[cute.Tensor] = None,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -781,7 +800,12 @@ class FlashAttentionBackwardSm90:
             window_size_right=window_size_right,
             swap_AB=self.SdP_swapAB,
         )
-        TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
+        if const_expr(bwd_kv_tile_order is not None):
+            TileSchedulerCls = partial(
+                TileScheduler.create, tile_sched_params, kv_tile_order=bwd_kv_tile_order,
+            )
+        else:
+            TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
 
         if warp_idx < 4:
             cute.arch.setmaxregister_decrease(self.num_producer_regs)
