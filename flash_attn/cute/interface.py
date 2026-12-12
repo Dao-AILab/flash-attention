@@ -3511,25 +3511,24 @@ def _check_sparse_backward(
         return
     if _get_device_arch() // 10 in (8, 12):
         raise NotImplementedError("SM8x/SM12x block sparsity supports forward only")
-    if is_varlen:
-        if mask_mod is None:
-            raise ValueError(
-                "Varlen block-sparse backward requires a mask_mod that describes the "
-                "complete sparse attention mask applied in forward"
-            )
+    if mask_mod is not None or has_fwd_metadata == has_bwd_metadata:
         return
-    if has_fwd_metadata != has_bwd_metadata and mask_mod is None:
-        if has_fwd_metadata:
-            raise ValueError(
-                "Block-sparse backward with forward-only block_sparse_tensors requires "
-                "matching block_sparse_tensors_bwd or a mask_mod that describes the "
-                "complete sparse attention mask"
-            )
+    if is_varlen:
         raise ValueError(
-            "Block-sparse backward with backward-only block_sparse_tensors_bwd requires "
-            "matching block_sparse_tensors or a mask_mod that describes the "
+            "Varlen block-sparse backward requires a mask_mod that describes the "
+            "complete sparse attention mask applied in forward"
+        )
+    if has_fwd_metadata:
+        raise ValueError(
+            "Block-sparse backward with forward-only block_sparse_tensors requires "
+            "matching block_sparse_tensors_bwd or a mask_mod that describes the "
             "complete sparse attention mask"
         )
+    raise ValueError(
+        "Block-sparse backward with backward-only block_sparse_tensors_bwd requires "
+        "matching block_sparse_tensors or a mask_mod that describes the "
+        "complete sparse attention mask"
+    )
 
 
 class FlashAttnFunc(torch.autograd.Function):
