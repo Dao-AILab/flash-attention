@@ -18,6 +18,10 @@ from flash_attn.cute.interface import _resolve_causal_local_window
         (False, -2, -3, (False, True, -2, -3)),
         (False, 3, 0, (False, True, 3, 0)),
         (False, None, None, (False, False, None, None)),
+        # causal=True replaces the right side with 0; it does not intersect with it.
+        (True, 3, -2, (False, True, 3, 0)),
+        (True, 7, -8, (False, True, 7, 0)),
+        (True, -2, 3, (False, True, -2, 0)),
     ],
 )
 def test_window_normalization(causal, left, right, expected):

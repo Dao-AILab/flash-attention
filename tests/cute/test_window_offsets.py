@@ -9,6 +9,7 @@ import torch
 
 from flash_attn.cute.interface import flash_attn_func
 from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
+from mask_mod_definitions import cute_block_diagonal_mask, cute_causal_mask
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 USE_FAKE_TENSOR = os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1"
@@ -86,3 +87,34 @@ def test_window_offsets_backward(window):
         assert err < 3e-2 * max(1.0, r.abs().max().item()), f"{name}: {err}"
     if window == (7, -8):
         assert all(t.abs().max().item() == 0 for t in grads)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        dict(window_size=(None, -2)),
+        dict(window_size=(5, 5)),
+        dict(causal=True),
+        dict(causal=True, window_size=(7, -8)),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("mask_mod", [cute_causal_mask, cute_block_diagonal_mask])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_mask_mod_overrides_causal_and_window(mask_mod, extra):
+    """A mask_mod replaces causal and window_size in the forward and in the backward."""
+    if torch.cuda.get_device_capability()[0] == 12:
+        pytest.skip("no mask_mod backward on SM120")
+    q, k, v, dout = _inputs(192, 192, b=1)
+
+    def run(**kwargs):
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+        out, _ = flash_attn_func(*leaves, mask_mod=mask_mod, **kwargs)
+        return (out.detach(), *torch.autograd.grad(out, leaves, dout))
+
+    base, got = run(), run(**extra)
+    if is_fake_mode():
+        return
+    for name, a, r in zip(("O", "dQ", "dK", "dV"), got, base):
+        err = (a.float() - r.float()).abs().max().item()
+        assert err <= 1e-2 * max(1.0, r.float().abs().max().item()), f"{name}: {err}"

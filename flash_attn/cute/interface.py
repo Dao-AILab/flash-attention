@@ -2203,7 +2203,7 @@ def _flash_attn_bwd(
 
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
-        causal, window_size_left, window_size_right
+        causal, window_size_left, window_size_right, mask_mod
     )
 
     if arch // 10 == 12:
@@ -3921,6 +3921,8 @@ def flash_attn_func(
     window_size: (left, right); query i attends to keys [i + sk - sq - left, i + sk - sq + right].
         None or -1 on a side means unbounded, so (-1, 0) is causal. Any other negative value is
         an offset, e.g. (3, -2) selects [i - 3, i - 2] for sq = sk; a window may be empty.
+        causal=True replaces the right side with 0 (it does not intersect with it).
+        A mask_mod replaces both causal and window_size, in the forward and in the backward.
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
