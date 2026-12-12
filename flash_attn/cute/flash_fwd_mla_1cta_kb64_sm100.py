@@ -150,7 +150,6 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         # through a heads-first view with the real head extent; either way the padded rows are
         # zero and their O / LSE stores are skipped (packed padded rows alias the next token).
         if not is_topk_gather and qhead_per_kvhead < 64:
-            assert nheads_kv == 1, "kb64 mainloop: padded Q heads need MQA"
             self.qhead_per_kvhead = 64
             self.pad_qheads = True
         self.pack_gqa = True
@@ -168,12 +167,12 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         assert not (is_topk_gather and paged_kv_tma is not None)
         self.use_cpasync_kv = use_cpasync_kv
         self.paged_kv_tma = paged_kv_tma
-        assert hdimv == 512 and (hdim == 64 or not has_qk), (
-            "kb64 mainloop: 64 rope + 512 latent dims"
+        assert hdimv == 512 and (hdim in (64, 128) or not has_qk), (
+            "kb64 mainloop: 64 or 128 rope + 512 latent dims"
         )
         # without a rope part the interface passes the latent width as hdim; the rope
         # geometry below (tilers, TMEM, the gather's K row width) is then unused
-        self.hdim = 64
+        self.hdim = hdim if has_qk else 64
         # O is stored thread-wise from registers: no sO alias of a latent stage
         self.use_tma_O = False
         # epilogue O / o_lo stores: 256-bit `st.global.v8`. The interface declares O / o_lo /
@@ -248,6 +247,9 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
 
         # ==== pipelines ====
         self.num_stages_KV = 3
+        # hdim=128 adds 8 KB to sK; split the 16 KB dual-GEMM exchange sX into 2 phases of
+        # 8 KB so all 3 V stages fit inside the 227 KB SMEM cap (232,448 B exact).
+        self.sx_phases = 2 if (has_qk and hdim > 64) else 1
         self.num_stages_K = 1
         # a latent stage lands in parts (128-B column blocks), each with its own mbarrier; with
         # rope the pipeline's full barrier covers the rope rows, without it the last part
@@ -492,20 +494,37 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         mQ_tma = mQv_tma = None
         if const_expr(self.pad_qheads and not self.use_cpasync_kv):
             mQ_tma, mQv_tma = [
-                qheads_first_tma_view(mX, self.qhead_per_kvhead_valid, head_idx=2)
+                qheads_first_tma_view(
+                    mX, self.qhead_per_kvhead_valid, head_idx=2, nheads_kv=self.nheads_kv
+                )
                 if mX is not None
                 else None
                 for mX in (mQ, mQv)
             ]
-        # pack the 64 heads into the token mode: ((64, s_q), d, 1, b)
+        # pack the 64 heads into the token mode: ((64, s_q), d, nheads_kv, b)
+        kv_stride_factor = (
+            self.qhead_per_kvhead_valid if const_expr(self.pad_qheads) else self.qhead_per_kvhead
+        )
         mQ, mQv, mO, mOlo = [
-            pack_gqa_layout(mX, self.qhead_per_kvhead, self.nheads_kv, head_idx=2)
+            pack_gqa_layout(
+                mX,
+                self.qhead_per_kvhead,
+                self.nheads_kv,
+                head_idx=2,
+                kv_head_stride_factor=kv_stride_factor,
+            )
             if mX is not None
             else None
             for mX in (mQ, mQv, mO, mOlo)
         ]
         if const_expr(mLSE is not None):
-            mLSE = pack_gqa_layout(mLSE, self.qhead_per_kvhead, self.nheads_kv, head_idx=1)
+            mLSE = pack_gqa_layout(
+                mLSE,
+                self.qhead_per_kvhead,
+                self.nheads_kv,
+                head_idx=1,
+                kv_head_stride_factor=kv_stride_factor,
+            )
         if const_expr(not self.pad_qheads or self.use_cpasync_kv):
             mQ_tma, mQv_tma = mQ, mQv
 
@@ -598,8 +617,9 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 tma_load_op, mQv_tma, sVp_layout, mma_tiler_part, tiled_mma_64, cta_layout_vmnk.shape
             )
             if const_expr(self.pad_qheads):
-                # fold the heads-first coordinates back into ((64, s_q), ..., 1, ...)
-                tma_tensor_Qv = regroup_padded_qheads(tma_tensor_Qv, self.qhead_per_kvhead, head_idx=2)
+                tma_tensor_Qv = regroup_padded_qheads(
+                    tma_tensor_Qv, self.qhead_per_kvhead, head_idx=2, nheads_kv=self.nheads_kv
+                )
             if const_expr(self.has_qk):
                 sK_half = cute.select(self.sK_layout_staged, mode=[0, 1, 2])
                 assert cute.size_in_bytes(self.dtype_K, sK_half) * 2 == self.tx_rope
@@ -610,7 +630,9 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                     tma_load_op, mQ_tma, sK_half, self.mma_tiler_rope, tiled_mma_64, cta_layout_vmnk.shape
                 )
                 if const_expr(self.pad_qheads):
-                    tma_tensor_Q = regroup_padded_qheads(tma_tensor_Q, self.qhead_per_kvhead, head_idx=2)
+                    tma_tensor_Q = regroup_padded_qheads(
+                        tma_tensor_Q, self.qhead_per_kvhead, head_idx=2, nheads_kv=self.nheads_kv
+                    )
 
         self.sStats_layout = cute.make_layout((self.cta_tile_m, self.threads_per_row))
         # row-max exchange double-buffered by block parity
@@ -620,7 +642,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         # lane-half exchange of the dual GEMM: 32 fp32 per softmax thread, thread-contiguous per
         # value (a warp's 32 scalar stores / loads of one value hit 32 consecutive words)
         self.sX_layout = cute.make_layout(
-            (self.num_softmax_threads, self.tile_n // 2), stride=(1, self.num_softmax_threads)
+            (self.num_softmax_threads, (self.tile_n // 2) // self.sx_phases),
+            stride=(1, self.num_softmax_threads),
         )
 
         # ==== O rmem -> gmem: thread t stores row t % 64, dims 128 (t // 64) .. + 128 of a split ====
@@ -2015,12 +2038,26 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         keep_lo = half == 0
         # warps w and w ^ 2 hold the two lane halves of the same rows: pairwise barriers
         pair_bar = Int32(self.pair_barrier_id0 + warp_idx % 2)
-        for j in cutlass.range_constexpr(cute.size(tSrS_A)):
-            sX[partner, j] = tSrS_B[j] if keep_lo else tSrS_A[j]
-        pair_barrier_sync(pair_bar, 2 * cute.arch.WARP_SIZE)
-        for j in cutlass.range_constexpr(cute.size(tSrS_A)):
-            mine = tSrS_A[j] if keep_lo else tSrS_B[j]
-            tSrS_t2r[j] = mine + sX[tidx, j]
+        if const_expr(self.sx_phases == 1):
+            for j in cutlass.range_constexpr(cute.size(tSrS_A)):
+                sX[partner, j] = tSrS_B[j] if keep_lo else tSrS_A[j]
+            pair_barrier_sync(pair_bar, 2 * cute.arch.WARP_SIZE)
+            for j in cutlass.range_constexpr(cute.size(tSrS_A)):
+                mine = tSrS_A[j] if keep_lo else tSrS_B[j]
+                tSrS_t2r[j] = mine + sX[tidx, j]
+        else:
+            chunk = cute.size(tSrS_A) // self.sx_phases
+            for phase in cutlass.range_constexpr(self.sx_phases):
+                if const_expr(phase > 0):
+                    pair_barrier_sync(pair_bar, 2 * cute.arch.WARP_SIZE)
+                for j in cutlass.range_constexpr(chunk):
+                    idx = phase * chunk + j
+                    sX[partner, j] = tSrS_B[idx] if keep_lo else tSrS_A[idx]
+                pair_barrier_sync(pair_bar, 2 * cute.arch.WARP_SIZE)
+                for j in cutlass.range_constexpr(chunk):
+                    idx = phase * chunk + j
+                    mine = tSrS_A[idx] if keep_lo else tSrS_B[idx]
+                    tSrS_t2r[idx] = mine + sX[tidx, j]
 
         if const_expr(self.is_topk_gather):
             # key j of this thread's 32 is valid iff bit j; -1 sentinels / keys past the causal
