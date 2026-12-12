@@ -617,6 +617,68 @@ def test_flash_attn_backward_value_dim(d, dv, nheads_kv, varlen, dtype):
         check_tensor_vs_ref(name, actual, reference, baseline)
 
 
+@pytest.mark.skipif(not IS_SM120, reason="SM120 backward for head dims above 160")
+@pytest.mark.parametrize(
+    "d,dv",
+    # 8 warps (V in SMEM / V_in_regs, 2 Q stages at d=64) and the 4-warp fallback (224, 200).
+    [(192, 192), (128, 256), (256, 128), (256, 192), (64, 256), (256, 256), (224, 224), (200, 136)],
+)
+@pytest.mark.parametrize("mask", ["none", "causal", "local"])
+@pytest.mark.parametrize("nheads_kv", [2, 6], ids=["gqa", "mha"])
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_bwd_sm120_wide_head_dims(d, dv, mask, nheads_kv, varlen):
+    """SM120 head dims whose 64 x 64 backward tiles exceed 99 KB of SMEM, over several Q and
+    KV tiles with ragged ends."""
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+    batch, seqlen_q, seqlen_k = 2, 113, 203
+    causal = mask == "causal"
+    window_size = (48, 16) if mask == "local" else (None, None)
+    q = torch.randn(batch, seqlen_q, 6, d, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.randn(batch, seqlen_k, nheads_kv, d, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(batch, seqlen_k, nheads_kv, dv, device="cuda", dtype=dtype, requires_grad=True)
+    lens_q, lens_k = [80, seqlen_q], [150, seqlen_k]
+    q_mask = k_mask = None
+    if varlen:
+        q_mask = torch.arange(seqlen_q, device="cuda")[None, :] < torch.tensor(lens_q, device="cuda")[:, None]
+        k_mask = torch.arange(seqlen_k, device="cuda")[None, :] < torch.tensor(lens_k, device="cuda")[:, None]
+        cu = lambda lens: torch.tensor([0, lens[0], sum(lens)], device="cuda", dtype=torch.int32)
+        out, _ = flash_attn_varlen_func(
+            torch.cat((q[0, : lens_q[0]], q[1])),
+            torch.cat((k[0, : lens_k[0]], k[1])),
+            torch.cat((v[0, : lens_k[0]], v[1])),
+            cu_seqlens_q=cu(lens_q),
+            cu_seqlens_k=cu(lens_k),
+            max_seqlen_q=seqlen_q,
+            max_seqlen_k=seqlen_k,
+            causal=causal,
+            window_size=window_size,
+        )
+    else:
+        out, _ = flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+    dout = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), dout)
+    if is_fake_mode():
+        return
+
+    def unpad(x, lens):
+        return torch.cat((x[0, : lens[0]], x[1])) if varlen else x
+
+    q_ref, k_ref, v_ref = [x.detach().float().requires_grad_() for x in (q, k, v)]
+    kwargs = dict(causal=causal, window_size=window_size)
+    out_ref, _ = attention_ref(q_ref, k_ref, v_ref, q_mask, k_mask, **kwargs)
+    out_pt, _ = attention_ref(q, k, v, q_mask, k_mask, upcast=False, reorder_ops=True, **kwargs)
+    out_ref, out_pt = unpad(out_ref, lens_q), unpad(out_pt, lens_q)
+    grads_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), dout.float())
+    grads_pt = torch.autograd.grad(out_pt, (q, k, v), dout)
+    for name, actual, reference, baseline in zip(
+        ("out", "dQ", "dK", "dV"), (out, *grads), (out_ref, *grads_ref), (out_pt, *grads_pt)
+    ):
+        assert actual.isfinite().all(), name
+        check_tensor_vs_ref(name, actual, reference, baseline)
+
+
 @pytest.mark.skipif(
     torch.cuda.get_device_capability()[0] not in [10, 11] or USE_FAKE_TENSOR,
     reason="SM100/SM110 runtime paged-KV tail-loading test",
@@ -1053,7 +1115,7 @@ def test_flash_attn_output(
             and (
                 (dv == d and d <= 128)
                 or (d == 192 and dv == 128)
-                or (IS_SM100 and d == 256 and dv == 256)
+                or ((IS_SM100 or IS_SM120) and d == 256 and dv == 256)
             )
             # and False
             and not ((causal or local) and seqlen_k < seqlen_q)
@@ -1995,7 +2057,7 @@ def test_flash_attn_varlen_output(
             and (
                 (dv == d and d <= 128)
                 or (d == 192 and dv == 128)
-                or (IS_SM100 and d == 256 and dv == 256)
+                or ((IS_SM100 or IS_SM120) and d == 256 and dv == 256)
             )
             and not has_learnable_sink
             # and False
@@ -2978,8 +3040,8 @@ def test_flash_attn_bwd_preallocated_outputs(seqlen_q, seqlen_k, d, causal, dtyp
 def test_flash_attn_lse_grad(seqlen_q, seqlen_k, d, nheads_kv, causal, dtype):
     """Test that gradient flows through the returned LSE tensor (hdim 256 MHA / GQA: the
     SM100 general backward)."""
-    if d == 256 and not (IS_SM100 or IS_SM110):
-        pytest.skip("hdim 256 backward is SM100/SM110 only")
+    if d == 256 and not (IS_SM100 or IS_SM110 or IS_SM120):
+        pytest.skip("hdim 256 backward is SM100/SM110/SM120 only")
     device = "cuda"
     torch.random.manual_seed(42)
     batch_size = 2

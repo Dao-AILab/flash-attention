@@ -360,8 +360,7 @@ class FlashAttentionBackwardSm80:
         @cute.struct
         class SharedStorageSharedQV:
             sK: sK_struct
-            sV: sV_struct
-            sQ: sQV_struct
+            sQ: sQV_struct  # also holds V until V is loaded to registers
             sdO: sdO_struct
             sLSE: sLSE_struct
             sdPsum: sdPsum_struct
@@ -966,6 +965,8 @@ class FlashAttentionBackwardSm80:
             smem_copy_params.tdPsV,
             smem_copy_params.smem_thr_copy_QdO, smem_copy_params.smem_thr_copy_KV,
             hook_fn=load_Q_next if cutlass.const_expr(self.num_stages_Q > 1) else None,
+            # With V_in_regs, V's smem now holds Q: use the copy of V loaded in the prologue.
+            B_in_regs=self.V_in_regs,
             swap_AB=self.SdP_swapAB,
         )
         tLSErdPsum = cute.make_fragment_like(smem_copy_params.tSsdPsumMma[None, 0])
