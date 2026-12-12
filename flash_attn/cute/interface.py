@@ -1679,7 +1679,7 @@ def _flash_attn_fwd(
 
     if not fake_mode:
         q_call, k_call, v_call, qv_call = [
-            t.detach() if t is not None else None
+            t.detach() if t is not None and t.requires_grad else t
             for t in (q, k, v, qv)
         ]
         if qk_blockscaled:
@@ -1697,7 +1697,7 @@ def _flash_attn_fwd(
                 qv_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial_kernel if is_split_kv else lse,
                 softmax_scale,
                 p,
@@ -1719,7 +1719,7 @@ def _flash_attn_fwd(
                 q_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial if is_split_kv else lse,
                 softmax_scale,
                 cu_seqlens_q,
