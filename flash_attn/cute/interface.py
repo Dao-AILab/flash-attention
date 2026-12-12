@@ -268,15 +268,10 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
 
     The MLA kernels take neither tile_m nor q_stage; they size only the 1CTA split choice.
     """
-    codegen = replace(config, num_splits=min(config.num_splits, 2))
-    return replace(codegen, tile_m=0, q_stage=0) if isinstance(config, MlaFwdConfig) else codegen
-
-
-@lru_cache(maxsize=1024)
-def _fwd_compile_key_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdConfig:
-    """The config in the forward compile key, cached: no dataclasses.replace per call."""
-    codegen = fwd_codegen_config(config)
-    return replace(codegen, use_dynamic_varlen=False) if isinstance(config, FwdConfig) else codegen
+    num_splits = min(config.num_splits, 2)
+    if isinstance(config, MlaFwdConfig):
+        return replace(config, num_splits=num_splits, tile_m=0, q_stage=0)
+    return replace(config, num_splits=num_splits, use_dynamic_varlen=False)
 
 
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
@@ -1282,7 +1277,7 @@ def _flash_attn_fwd(
         # below: a routed call and one passing its own semaphore share a kernel when their
         # configs otherwise match (the route keeps the unrouted exp2 emulation, so SM100 hd256
         # can differ).
-        _fwd_compile_key_config(config),
+        fwd_codegen_config(config),
         dtype,
         head_dim,
         head_dim_v,

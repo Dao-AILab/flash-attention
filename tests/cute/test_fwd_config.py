@@ -1253,20 +1253,20 @@ def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
 
 
 @pytest.mark.parametrize(
-    "config",
+    "config,changes",
     [
-        select_fwd_config(make_inputs()),
-        select_fwd_config(make_inputs(**_PADDED_VARLEN)),  # use_dynamic_varlen is set
-        select_fwd_config(make_inputs(device_arch=90)),
-        MlaFwdConfig(kernel="2cta", tile_m=128, tile_n=128, q_stage=1, num_splits=4,
-                     pack_gqa=False, use_clc_scheduler=False, s_ahead=False),
+        (select_fwd_config(make_inputs()), {}),
+        (select_fwd_config(make_inputs(**_PADDED_VARLEN)), {"use_dynamic_varlen": False}),
+        (select_fwd_config(make_inputs(device_arch=90)), {}),
+        (
+            MlaFwdConfig(kernel="2cta", tile_m=128, tile_n=128, q_stage=1, num_splits=4,
+                         pack_gqa=False, use_clc_scheduler=False, s_ahead=False),
+            {"tile_m": 0, "q_stage": 0, "num_splits": 2},
+        ),
     ],
     ids=["base", "dynamic_varlen", "sm90", "mla"],
 )
-def test_fwd_compile_key_config_is_the_cached_codegen_config(config):
-    """Equal to the uncached expression it replaces; repeated calls return one object."""
-    expected = interface.fwd_codegen_config(config)
-    if isinstance(config, FwdConfig):
-        expected = replace(expected, use_dynamic_varlen=False)
-    assert interface._fwd_compile_key_config(config) == expected
-    assert interface._fwd_compile_key_config(config) is interface._fwd_compile_key_config(config)
+def test_fwd_codegen_config_is_cached(config, changes):
+    key_config = interface.fwd_codegen_config(config)
+    assert key_config == replace(config, **changes)
+    assert interface.fwd_codegen_config(config) is key_config
