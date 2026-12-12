@@ -319,3 +319,54 @@ def test_compilation_count():
         assert compilation_count == 2
     finally:
         JITFunction.cache_hook = old_cache_func
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_rotary_emb_varlen_non_contiguous_cu_seqlens(inplace):
+    device = "cuda"
+    dtype = torch.float16
+    nheads = 4
+    headdim = 64
+    max_seqlen = 8
+    torch.manual_seed(42)
+
+    # Non-contiguous 1-D cu_seqlens view sliced from a 3-column metadata table (stride 3).
+    # Without .contiguous(), rotary_kernel reads adjacent metadata columns as start/end indices
+    # (e.g., pid_batch=1 reads start=24, end=32) and overwrites k_cache[24:32] when inplace=True.
+    cu_table = torch.tensor(
+        [[0, 24, 32], [8, 32, 40], [16, 40, 48], [24, 48, 56]],
+        dtype=torch.int32,
+        device=device,
+    )
+    cu_seqlens = cu_table[:, 0]
+    assert not cu_seqlens.is_contiguous()
+    cu_seqlens_contig = cu_seqlens.contiguous()
+
+    k_cache = torch.randn(48, nheads, headdim, dtype=dtype, device=device)
+    k_tail_orig = k_cache[24:].clone()
+    k_ref = k_cache[:24].clone()
+    cos, sin = generate_cos_sin(max_seqlen, headdim, device, dtype)
+
+    if not inplace:
+        x = k_cache[:24].clone().requires_grad_()
+        x_ref = k_ref.clone().requires_grad_()
+    else:
+        x = k_cache[:24]
+        x_ref = k_ref
+
+    out = apply_rotary_emb(
+        x, cos, sin, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, inplace=inplace
+    )
+    out_ref = apply_rotary_emb(
+        x_ref, cos, sin, cu_seqlens=cu_seqlens_contig, max_seqlen=max_seqlen, inplace=False
+    )
+
+    assert torch.equal(k_cache[24:], k_tail_orig)
+    assert torch.equal(out, out_ref)
+
+    if not inplace:
+        g = torch.randn_like(out)
+        out.backward(g)
+        out_ref.backward(g)
+        assert torch.equal(x.grad, x_ref.grad)
+
