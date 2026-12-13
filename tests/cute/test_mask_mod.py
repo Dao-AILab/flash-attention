@@ -1123,6 +1123,63 @@ def test_sm80_sparse_varlen_batch_offsets():
         torch.testing.assert_close(lse[0, q_rows], torch.full_like(lse[0, q_rows], math.log(len(v_rows))))
 
 
+@pytest.mark.parametrize(
+    "use_mask_mod,num_splits",
+    [(False, 1), (True, 1), (True, 2)],
+    ids=["lists-only", "mask-mod", "mask-mod-splitkv"],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_block_sparse_mask_only_lists_fwd(use_mask_mod, num_splits):
+    """Forward with mask block lists only (full_block_cnt / full_block_idx are None)."""
+    if COMPUTE_CAPABILITY not in (10, 11):
+        pytest.skip("SM100/SM110 block-sparse forward")
+    torch.manual_seed(44)
+    # Two Q tiles per CTA for these inputs, so a row block is 2 * 128 rows.
+    block_m, block_n = 256, 128
+    qlen, klen, nheads, dim = 3 * block_m - 56, 4 * block_n - 40, 2, 64
+    q = torch.randn((1, qlen, nheads, dim), dtype=torch.bfloat16, device="cuda")
+    k, v = torch.randn((2, 1, klen, nheads, dim), dtype=q.dtype, device=q.device)
+    indices = partial(torch.tensor, dtype=torch.int32, device=q.device)
+    # KV blocks per (head, row block). Head 0 has no block for row block 1; head 1 for row block 0.
+    rows = [[[0, 2], [], [1, 3]], [[], [0, 1, 2, 3], [3]]]
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=indices([[[len(blocks) for blocks in head] for head in rows]]),
+        mask_block_idx=indices(
+            [[[blocks + [0] * (4 - len(blocks)) for blocks in head] for head in rows]]
+        ),
+        block_size=(block_m, block_n),
+    )
+    out, lse = flash_attn_func(
+        q, k, v, block_sparse_tensors=sparse, mask_mod=even_key_mask if use_mask_mod else None,
+        num_splits=num_splits, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    visible = torch.zeros((nheads, qlen, klen), dtype=torch.bool, device=q.device)
+    for head, head_rows in enumerate(rows):
+        for m_block, blocks in enumerate(head_rows):
+            for n_block in blocks:
+                visible[
+                    head,
+                    m_block * block_m : (m_block + 1) * block_m,
+                    n_block * block_n : (n_block + 1) * block_n,
+                ] = True
+    if use_mask_mod:
+        visible &= torch.arange(klen, device=q.device) % 2 == 0
+    scores = torch.einsum("qhd,khd->hqk", q[0].float(), k[0].float()) / math.sqrt(dim)
+    scores = scores.masked_fill(~visible, -torch.inf)
+    out_ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1).nan_to_num(), v[0].float())
+    lse_ref = scores.logsumexp(-1)
+    empty = ~visible.any(-1)
+    assert empty.any(1).all() and not empty.all(1).any()
+    # Rows without any block: output 0 and LSE -inf, exactly.
+    assert (out[0].transpose(0, 1)[empty] == 0).all()
+    assert (lse[0][empty] == -torch.inf).all()
+    # Measured on SM100: output within 3.3e-3 (BF16), LSE within 2e-5.
+    torch.testing.assert_close(out[0].float(), out_ref, rtol=0, atol=1e-2)
+    torch.testing.assert_close(lse[0], lse_ref, rtol=0, atol=1e-4)
+
+
 @cute.jit
 def upper_block_mask_128(batch, head, q_idx, kv_idx, seqlen_info, aux_data):
     return kv_idx // 128 >= q_idx // 128
