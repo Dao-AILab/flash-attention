@@ -4234,16 +4234,16 @@ def _compile_fwd_combine(
         # Varlen: (num_splits, total_q, nheads, headdim)
         num_splits, total_q, nheads = sym(), sym(), sym()
         mO_partial = fake_tensor(dtype_partial, (num_splits, total_q, nheads, head_dim), divisibility=div)
-        mLSE_partial = fake_tensor(Float32, (num_splits, total_q, nheads), divisibility=1, leading_dim=1)
+        mLSE_partial = fake_tensor(Float32, (num_splits, total_q, nheads), divisibility=1, leading_dim=None)
         mO = fake_tensor(dtype, (total_q, nheads, head_dim), divisibility=div)
-        mLSE = fake_tensor(Float32, (total_q, nheads), divisibility=1, leading_dim=0) if has_lse else None
+        mLSE = fake_tensor(Float32, (total_q, nheads), divisibility=1, leading_dim=None) if has_lse else None
     else:
         # Batched: (num_splits, batch, seqlen, nheads, headdim)
         num_splits, batch, seqlen, nheads = sym(), sym(), sym(), sym()
         mO_partial = fake_tensor(dtype_partial, (num_splits, batch, seqlen, nheads, head_dim), divisibility=div)
-        mLSE_partial = fake_tensor(Float32, (num_splits, batch, seqlen, nheads), divisibility=1, leading_dim=2)
+        mLSE_partial = fake_tensor(Float32, (num_splits, batch, seqlen, nheads), divisibility=1, leading_dim=None)
         mO = fake_tensor(dtype, (batch, seqlen, nheads, head_dim), divisibility=div)
-        mLSE = fake_tensor(Float32, (batch, seqlen, nheads), divisibility=1, leading_dim=1) if has_lse else None
+        mLSE = fake_tensor(Float32, (batch, seqlen, nheads), divisibility=1, leading_dim=None) if has_lse else None
         batch = mO_partial.shape[1]
 
     batch_for_1d = batch if not has_cu_seqlens else sym()
@@ -4319,11 +4319,38 @@ def _flash_attn_fwd_combine(
         None
     """
     fake_mode = is_fake_mode()
+    expected_dim = 4 if cu_seqlens is not None else 5
+    assert out_partial.dim() == expected_dim, (
+        f"out_partial must have {expected_dim} dimensions"
+    )
     assert out_partial.dtype in [torch.float16, torch.bfloat16, torch.float32], (
         "out_partial must be fp16, bf16, or fp32"
     )
+    assert lse_partial.shape == out_partial.shape[:-1], (
+        f"lse_partial shape {tuple(lse_partial.shape)} must match "
+        f"out_partial.shape[:-1] {tuple(out_partial.shape[:-1])}"
+    )
+    assert lse_partial.dtype == torch.float32, "lse_partial must be fp32"
+    assert out.shape == out_partial.shape[1:], (
+        f"out shape {tuple(out.shape)} must match "
+        f"out_partial.shape[1:] {tuple(out_partial.shape[1:])}"
+    )
+    assert out.dtype in [torch.float16, torch.bfloat16, torch.float32], (
+        "out must be fp16, bf16, or fp32"
+    )
+    if lse is not None:
+        assert lse.shape == out_partial.shape[1:-1], (
+            f"lse shape {tuple(lse.shape)} must match "
+            f"out_partial.shape[1:-1] {tuple(out_partial.shape[1:-1])}"
+        )
+        assert lse.dtype == torch.float32, "lse must be fp32"
+        assert 0 not in lse.stride(), "lse must not have broadcast dimensions"
     if not fake_mode:
-        assert out_partial.is_cuda and lse_partial.is_cuda, "tensors must be on CUDA device"
+        assert out_partial.is_cuda and lse_partial.is_cuda and out.is_cuda, (
+            "tensors must be on CUDA device"
+        )
+        if lse is not None:
+            assert lse.is_cuda, "lse must be on CUDA device"
     for tensor, name in (
         (cu_seqlens, "cu_seqlens"),
         (seqused, "seqused"),
@@ -4334,14 +4361,40 @@ def _flash_attn_fwd_combine(
         if tensor is not None:
             if not fake_mode:
                 assert tensor.is_cuda, f"{name} must be on CUDA device"
+            assert tensor.dim() == 1, f"{name} must be 1D"
+            assert tensor.dtype == torch.int32, f"{name} must be int32"
             assert tensor.is_contiguous(), f"{name} must be contiguous"
     head_dim = out_partial.shape[-1]
     num_head = out_partial.shape[-2]
     num_splits = out_partial.shape[0]
-    assert num_splits <= 256
+    assert 1 <= num_splits <= 256, "num_splits must be in [1, 256]"
+    if cu_seqlens is not None:
+        assert cu_seqlens.shape[0] >= 1, "cu_seqlens must be non-empty"
+        batch_size = cu_seqlens.shape[0] - 1
+    else:
+        batch_size = out_partial.shape[1]
+    for tensor, name in (
+        (seqused, "seqused"),
+        (num_splits_dynamic_ptr, "num_splits_dynamic_ptr"),
+        (virtual_batch_idx, "virtual_batch_idx"),
+    ):
+        if tensor is not None:
+            assert tensor.shape[0] == batch_size, (
+                f"{name} length {tensor.shape[0]} must match batch size {batch_size}"
+            )
+    if semaphore_to_reset is not None:
+        assert semaphore_to_reset.shape == (1,), "semaphore_to_reset must have shape (1,)"
+    if out.numel() == 0:
+        if semaphore_to_reset is not None and not fake_mode:
+            semaphore_to_reset[0] = 0
+        return
+    out_partial = maybe_contiguous(out_partial)
     # Create combine kernel configuration
     dtype = torch2cute_dtype_map[out.dtype]
     dtype_partial = torch2cute_dtype_map[out_partial.dtype]
+    validate_output_layout(
+        out, "out", align_bytes=max(16, (128 // dtype_partial.width) * out.element_size())
+    )
     tile_m, k_block_size, log_max_splits = combine_kernel_geometry(
         head_dim, num_splits, dtype_partial.width
     )
