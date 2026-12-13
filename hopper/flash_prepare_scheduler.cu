@@ -54,11 +54,12 @@ __global__ void prepare_varlen_num_blocks_kernel(
         int* const num_nheads_in_l2_ptr,
         bool enable_pdl,
         bool is_causal,
+        bool is_local,
         bool packgqa,
         int max_kvblocks_in_l2) {
 
     static constexpr int kNumBatchPerWarp = cutlass::NumThreadsPerWarp - 1;
-    static constexpr int kSmemSize = 1;
+    static constexpr int kSmemSize = 3;
     static constexpr int BLOCK_DIM_X = NumWarps * 32;
     static constexpr int ITEMS_PER_THREAD = 1;
     static_assert(BLOCK_DIM_X * ITEMS_PER_THREAD == NumWarps * 32);
@@ -156,6 +157,23 @@ __global__ void prepare_varlen_num_blocks_kernel(
         int blocks_per_sm = static_cast<int>(ceilf(float(total_blocks) * 1.1f * float(num_head) / float(num_sm)));
         // blocks_per_sm = std::max(1, blocks_per_sm);  // 1 is the minimum number of blocks per SM
         num_splits_dynamic = std::max(std::min((num_n_blocks + blocks_per_sm - 1) / blocks_per_sm, num_splits_static), 1);
+        // Rounding splits up can spill a few tiles into an extra wave: then split in proportion to n_blocks to fill the waves
+        int num_tiles = num_m_blocks * num_splits_dynamic;
+        int num_split_tiles = num_splits_dynamic > 1 ? num_tiles : 0;
+        #pragma unroll
+        for (int i = cutlass::NumThreadsPerWarp / 2; i >= 1; i /= 2) {
+            num_tiles += __shfl_down_sync(0xffffffff, num_tiles, i);
+            num_split_tiles += __shfl_down_sync(0xffffffff, num_split_tiles, i);
+        }
+        if (lane == 0) { atomicAdd(total_blocks_smem + 1, num_tiles); atomicAdd(total_blocks_smem + 2, num_split_tiles); }
+        __syncthreads();
+        // num_n_blocks ignores the local window, so leave local attention as is
+        if (!is_local && total_blocks > 0 && total_blocks_smem[2] * num_head > num_sm) {
+            int num_waves = cutlass::ceil_div(total_blocks_smem[1] * num_head, num_sm);
+            int64_t num_splits = int64_t(num_n_blocks) * num_waves * num_sm / (int64_t(total_blocks) * num_head);
+            // Raise splits only if s <= num_splits_static (out_accum size), and to at most n_blocks / 4
+            if (num_splits <= num_splits_static) { num_splits_dynamic = std::max(std::min(int(num_splits), num_n_blocks / 4), num_splits_dynamic); }
+        }
         // num_n_blocks per work tile for the batch
         num_n_blocks = cutlass::ceil_div(num_n_blocks, num_splits_dynamic); 
     }
@@ -243,6 +261,7 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bo
                 params.num_nheads_in_l2_ptr,
                 enable_pdl,
                 params.is_causal,
+                params.is_local,
                 packgqa,
                 max_kvblocks_in_l2);
         });
