@@ -812,3 +812,30 @@ def test_hd512_learnable_sink_vs_reference(heads, heads_kv, num_splits, shape, m
     if is_fake_mode():
         return
     _check(results, q, k, v, lens_q, lens_k, causal=True, sink=sink)
+
+
+@pytest.mark.parametrize("seqlen_q", [1, 128], ids=["1cta", "2cta"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_nan_inputs_stay_visible(seqlen_q):
+    """A NaN in Q must reach that row of O, and only that row."""
+    lens_q, lens_k = [seqlen_q] * 2, [256] * 2
+    q, k, v = _peaked_inputs(lens_q, lens_k, 16, 2)
+    if not is_fake_mode():
+        q[0, 0, 0, 0] = math.nan
+    results, config = _call(q, k, v, lens_q, lens_k, "dense")
+    assert config.use_2cta_instrs == (seqlen_q == 128)
+    if is_fake_mode():
+        return
+    assert results[0][0][0, 0].isnan().all()
+    assert results[0][0][0, 1:].isfinite().all() and results[1][0].isfinite().all()
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_rows_without_keys_ignore_nan_v():
+    """Causal rows before key 0 give O = 0 even if the V rows that were loaded hold NaN."""
+    q = torch.randn(2, 8, 8, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, 4, 2, 512, device="cuda", dtype=torch.bfloat16)
+    out, _ = flash_attn_func(q, k, torch.full_like(k, math.nan), causal=True)
+    if is_fake_mode():
+        return
+    assert (out[:, :4] == 0).all()

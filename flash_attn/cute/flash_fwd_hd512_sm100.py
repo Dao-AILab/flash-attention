@@ -1813,6 +1813,9 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                 self.sm_stats_barrier_full.arrive_and_wait()
                 row_sum = sRowSum[tidx % self.cta_tile_m, 0] + sRowSum[tidx % self.cta_tile_m, 1]
                 row_max_log2 = sRowMax[tidx % self.cta_tile_m, 0] * softmax_scale_log2
+                # A fully masked row (before the sink is added) has O = 0, even if the V rows that
+                # were loaded hold NaN. A NaN row sum comes from NaN inputs: O must stay NaN.
+                zero_O = row_sum == 0.0
                 output_correction = Float32(1.0)
                 if const_expr(learnable_sink is not None):
                     if const_expr(not self.is_split_kv) or split_idx == 0:
@@ -1831,9 +1834,6 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                 acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
                 scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0)
                 scale = scale * output_correction
-                # Write exact zeros for any empty/fully-masked row (e.g. seqlen_k == 0 or
-                # causal rows before key 0), even if unused V rows hold NaN/Inf.
-                zero_O = acc_O_mn_row_is_zero_or_nan
 
                 if const_expr(mLSE is not None):
                     LN2 = math.log(2.0)
