@@ -785,3 +785,30 @@ def test_hd512_varlen_out_and_lse(heads, heads_kv, layout, num_splits):
         return
     for results, _ in runs:
         _check(results, q, k, v, lens_q, lens_k, causal=True)
+
+
+@pytest.mark.parametrize("heads,heads_kv", [(16, 2), (6, 2)])
+@pytest.mark.parametrize("num_splits", [1, 3])
+@pytest.mark.parametrize("shape", ["prefill", "decode", "rows_without_keys"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_learnable_sink_vs_reference(heads, heads_kv, num_splits, shape, monkeypatch):
+    """Sink on both kernels. Rows without keys: split 0 has no KV work but owns the sink, so it must
+    store O = 0 next to LSE = sink. The partials are poisoned, so a skipped store shows up."""
+    s_q, s_k = {"prefill": (130, 300), "decode": (1, 300), "rows_without_keys": (400, 256)}[shape]
+    lens_q, lens_k = [s_q] * 2, [s_k] * 2
+    q, k, v = _peaked_inputs(lens_q, lens_k, heads, heads_kv)
+    sink = torch.randn(heads, device="cuda")
+    empty = torch.empty
+
+    def poisoned_empty(*size, **kwargs):
+        t = empty(*size, **kwargs)
+        return t.fill_(math.nan) if kwargs.get("dtype") == torch.float32 and t.ndim >= 4 else t
+
+    with monkeypatch.context() as m:
+        m.setattr(torch, "empty", poisoned_empty)
+        results, _ = _call(
+            q, k, v, lens_q, lens_k, "dense", causal=True, num_splits=num_splits, learnable_sink=sink
+        )
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal=True, sink=sink)

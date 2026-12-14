@@ -1882,50 +1882,18 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                     consumer_states_O[split] = consumer_state_Oi
                 consumer_state_O0, consumer_state_O1 = consumer_states_O
             else:
-                if const_expr(mLSE is not None):
-                    lse_empty = Float32(-Float32.inf)
-                    if const_expr(learnable_sink is not None):
-                        if const_expr(not self.is_split_kv) or split_idx == 0:
-                            lse_empty = load_learnable_sink(
-                                learnable_sink,
-                                head_idx,
-                                m_block * self.cta_tile_m + tidx % self.cta_tile_m,
-                                self.qhead_per_kvhead,
-                                self.pack_gqa,
-                                qhead_per_kvhead_valid=self.qhead_per_kvhead_valid,
-                            )
-                    self.store_lse(
-                        mLSE, seqlen, head_idx, batch_idx, split_idx, m_block, tidx, lse_empty
+                # Only split-KV has tiles without KV work (BlockInfo.has_kv_work).
+                if const_expr(self.is_split_kv and mLSE is not None):
+                    self.store_empty_split(
+                        mO,
+                        mLSE,
+                        learnable_sink,
+                        seqlen,
+                        head_idx,
+                        batch_idx,
+                        split_idx,
+                        m_block,
+                        tidx,
                     )
-                if const_expr(not self.is_split_kv):
-                    mO_cur = seqlen.offset_batch_Q(mO, batch_idx, dim=3)[None, None, head_idx]
-                    tOgO = thr_tiled_copy_O_r2g.partition_D(
-                        cute.local_tile(
-                            mO_cur, (self.cta_tile_m, self.hdimv_split), (m_block, None)
-                        )
-                    )
-                    row_limit = seqlen.seqlen_q * (
-                        self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
-                    )
-                    store_row = m_block * self.cta_tile_m + tOicOi[0][0] < row_limit
-                    if store_row:
-                        tOrO_zero = cute.make_rmem_tensor_like(
-                            tOicOi_t2r[None, None, 0], self.dtype_O
-                        )
-                        tOrO_zero.fill(0.0)
-                        elems_per_store = self.o_store_bits // self.dtype_O.width
-                        n_atoms = cute.size(tOrO_zero) // elems_per_store
-                        tOrO_zero_v = cute.make_tensor(
-                            tOrO_zero.iterator, cute.make_layout((elems_per_store, n_atoms))
-                        )
-                        for split in cutlass.range_constexpr(self.num_hdimv_splits):
-                            tOgO_cur = tOgO[None, None, None, split]
-                            for i in cutlass.range_constexpr(cute.size(tOtOs_t2r[split], mode=[2])):
-                                for j in cutlass.range_constexpr(n_atoms):
-                                    cute.copy(
-                                        thr_tiled_copy_O_r2g,
-                                        tOrO_zero_v[None, j],
-                                        tOgO_cur[(None, i * n_atoms + j), 0, 0],
-                                    )
 
             work_tile = tile_scheduler.advance_to_next_work()
