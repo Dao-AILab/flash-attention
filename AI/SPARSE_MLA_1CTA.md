@@ -26,7 +26,7 @@ Related:
 
 | | 2CTA | 1CTA, 128-key mainloop | 1CTA, kb64 mainloop |
 |---|---|---|---|
-| dense | yes | yes | 64 heads per KV head, or fewer on decode (`seqlen_q = 1`, one KV head) |
+| dense | yes | yes | 64 heads per KV head, or fewer on decode (`seqlen_q = 1`) |
 | sparse top-k gather | any head count (padded to 128) | <= 64 heads | <= 64 heads |
 | more than 64 heads per KV head | yes | dense only | no |
 | fp8 with descales | no | yes | no |

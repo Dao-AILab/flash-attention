@@ -82,6 +82,7 @@ from flash_attn.cute.tile_scheduler import DynamicPersistentVarlenScheduler
 from flash_attn.cute.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
 from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
 from flash_attn.cute.flash_fwd_mla_1cta_kb64_sm100 import FlashAttentionMLAForward1CtaKb64Sm100
+from flash_attn.cute.flash_fwd_hd512_sm100 import FlashAttentionForwardHd512Sm100
 from flash_attn.cute.flash_bwd_mla_sm100 import FlashAttentionSparseMLABackwardSm100
 from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100 import dQdQvGemmKernel
 from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100_h64 import dQdQvGemmKernelH64
@@ -135,7 +136,7 @@ def _get_device_arch():
 def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int, alignment: int) -> None:
     """Validate head dimension constraints based on compute capability."""
     is_deepseek_shape = head_dim == 192 and head_dim_v == 128
-    is_deepseek_mla_absorbed_shape = (head_dim == 64 or head_dim == head_dim_v) and head_dim_v == 512
+    is_deepseek_mla_absorbed_shape = (head_dim in (64, 128) or head_dim == head_dim_v) and head_dim_v == 512
     is_hdim256_shape = head_dim == 256 and head_dim_v == 256
     is_standard_range = 8 <= head_dim <= 128 and 8 <= head_dim_v <= 128
 
@@ -831,6 +832,11 @@ def _flash_attn_fwd(
     alignment = 16 // v.element_size()
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
+        if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
+            raise ValueError(
+                f"Asymmetric head_dim={head_dim}, head_dim_v=512 requires qv (MLA); "
+                "for standard K!=V attention use head_dim == head_dim_v == 512"
+            )
     if softmax_scale is None:
         softmax_scale = (
             1.0 / math.sqrt(head_dim) if qv is None or q is None
@@ -977,6 +983,15 @@ def _flash_attn_fwd(
     mla_1cta = mla_kernel in ("1cta", "1cta_kb64")
     mla_1cta_kb64 = mla_kernel == "1cta_kb64"
     use_swapab = mla_kernel is None and config.use_swapab
+    use_hd512 = arch // 10 in [10, 11] and qv is None and head_dim == 512 and head_dim_v == 512
+    if use_hd512:
+        if requires_grad:
+            raise ValueError("SM100 hd512 backward is not supported yet (forward-only)")
+        if softcap is not None or score_mod is not None:
+            raise ValueError("SM100 hd512 does not yet support score_mod or softcap")
+        if local:
+            raise ValueError("SM100 hd512 does not yet support local sliding window; use mask_mod")
+    use_hd512_2cta = use_hd512 and config.use_2cta_instrs
     prepare_split_metadata = mla_kernel is None and needs_split_metadata(config, inputs)
     use_dynamic_varlen = (
         mla_kernel is None and config.use_dynamic_varlen and scheduler_metadata is None
@@ -1051,7 +1066,7 @@ def _flash_attn_fwd(
         assert q is None or qv.shape[:-1] == q.shape[:-1]
         assert qv.shape[-1] == head_dim_v
         assert head_dim_v == 512
-        assert q is None or head_dim == 64
+        assert q is None or head_dim in (64, 128)
         assert not local, "local not yet supported with qv"
         # validate_mla_fwd_config keeps descales, fp8 and split kv on the 1CTA kernel.
         assert softcap is None
@@ -1141,7 +1156,11 @@ def _flash_attn_fwd(
             **(SWAPAB.split_policy(head_dim) if use_swapab else {}),
         )
 
-    has_scheduler_metadata = scheduler_metadata is not None and not disable_scheduler_metadata
+    # The hd512 kernels run num_splits splits of every tile in batch order, so the combine must not
+    # see a caller's per-batch split counts or batch order.
+    has_scheduler_metadata = (
+        scheduler_metadata is not None and not disable_scheduler_metadata and not use_hd512
+    )
     if has_scheduler_metadata:
         num_m_blocks = scheduler_metadata.num_m_blocks_ptr
         num_splits_dynamic = scheduler_metadata.num_splits_dynamic_ptr
@@ -1247,7 +1266,7 @@ def _flash_attn_fwd(
 
     paged_kv_tma = (
         None if page_table is None
-        else page_size % 64 == 0 if mla_1cta_kb64
+        else page_size % 64 == 0 if (mla_1cta_kb64 or (use_hd512 and not use_hd512_2cta))
         else page_size == config.tile_n
     )
 
@@ -1267,9 +1286,10 @@ def _flash_attn_fwd(
         else:
             n_batch, n_q_rows = q.shape[0], q.shape[0] * q.shape[1] * q_mult
         # The varlen schedulers pad every batch by up to one (cluster, Q-stage) tile:
-        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // tile_m + 2 * batch for c <= 2,
-        # T >= tile_m. Persistent grids are at most a cluster-rounded SM count.
-        m_blocks_bound = n_q_rows // config.tile_m + 2 * n_batch + 1
+        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // cta_tile_m + 2 * batch for c <= 2,
+        # T >= cta_tile_m. Persistent grids are at most a cluster-rounded SM count.
+        cta_tile_m = config.tile_m // 2 if use_hd512_2cta else config.tile_m
+        m_blocks_bound = n_q_rows // cta_tile_m + 2 * n_batch + 1
         n_heads_sched = num_head_kv if q_mult > 1 else num_head
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
@@ -1284,7 +1304,9 @@ def _flash_attn_fwd(
         head_dim,
         head_dim_v,
         qhead_per_kvhead,  # the real count; MLA head padding follows from the key
-        num_head_kv if qv is not None else None,  # MLA kernels specialize on nheads_kv
+        # MLA (qv) kernels specialize on nheads_kv; hd512 takes it dynamically so PTX is identical
+        # across KV head counts.
+        num_head_kv if qv is not None else None,
         causal,
         score_mod_hash,
         mask_mod_hash,
@@ -1531,10 +1553,45 @@ def _flash_attn_fwd(
                         has_seqused_q=seqused_q is not None,
                         has_cu_seqlens_q=cu_seqlens_q is not None,
                         disable_bitmask=disable_sparse_kv_bitmask,
+                        hdim=head_dim,
+                        hdimv=head_dim_v,
                         has_qk=has_qk,
                         rescale_threshold=mla_fwd_rescale_threshold,
                         use_clc_scheduler=config.use_clc_scheduler,
                     )
+            elif use_hd512_2cta:
+                fa_fwd = FlashAttentionMLAForwardSm100(
+                    is_causal=causal,
+                    use_cpasync_load_KV=(paged_kv_tma is False),
+                    topk_length=0,
+                    is_topk_gather=False,
+                    pack_gqa=config.pack_gqa,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    nheads_kv=num_head_kv,
+                    has_seqused_q=seqused_q is not None,
+                    has_cu_seqlens_q=cu_seqlens_q is not None,
+                    disable_bitmask=True,
+                    has_qk=False,
+                    rescale_threshold=mla_fwd_rescale_threshold,
+                    use_clc_scheduler=config.use_clc_scheduler,
+                    separate_kv=True,
+                    mask_mod=mask_mod,
+                )
+            elif use_hd512:
+                fa_fwd = FlashAttentionForwardHd512Sm100(
+                    is_causal=causal,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    nheads_kv=num_head_kv,
+                    hdim=head_dim,
+                    hdimv=head_dim_v,
+                    pack_gqa=config.pack_gqa,
+                    use_clc_scheduler=config.use_clc_scheduler,
+                    has_seqused_q=seqused_q is not None,
+                    has_cu_seqlens_q=cu_seqlens_q is not None,
+                    is_split_kv=is_split_kv,
+                    paged_kv_tma=paged_kv_tma,
+                    mask_mod=mask_mod,
+                )
             else:
                 fwd_cls = FlashAttentionForwardSm100
                 # SwapAB never runs block scales (config.SWAPAB.rejection).
@@ -1616,6 +1673,54 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink=learnable_sink_tensor,
                 mOlo=o_lo_tensor,
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_hd512_2cta:
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                None,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                None,
+                None,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                None,
+                page_table_tensor,
+                None,
+                window_size_left,
+                window_size_right,
+                learnable_sink=learnable_sink_tensor,
+                mOlo=None,
+                aux_data=AuxData(cute_aux_tensors, aux_scalars),
+                tensormap_workspace=tensormap_workspace_tensor,
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_hd512:
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                tensormap_workspace_tensor,
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1710,6 +1815,51 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                # The 2CTA kernel also takes aux_data and tensormap_workspace. Pass them: a kernel
+                # loaded from the disk cache has no default arguments.
+                *(() if mla_1cta else (AuxData(), None)),
+            )
+        elif use_hd512_2cta:
+            _flash_attn_fwd.compile_cache[compile_key](
+                None,
+                q_call,
+                k_call,
+                v_call,
+                out.detach(),
+                lse,
+                softmax_scale,
+                None,
+                None,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                None,
+                page_table,
+                None,
+                window_size_left,
+                window_size_right,
+                learnable_sink,
+                None,
+                AuxData(aux_tensors, aux_scalars),
+                tensormap_workspace,
+            )
+        elif use_hd512:
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if not is_split_kv else out_partial,
+                lse_partial if is_split_kv else lse,
+                softmax_scale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+                tensormap_workspace,
             )
         else:
             call_args = [
