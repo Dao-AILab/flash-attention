@@ -1284,9 +1284,10 @@ def _flash_attn_fwd(
         else:
             n_batch, n_q_rows = q.shape[0], q.shape[0] * q.shape[1] * q_mult
         # The varlen schedulers pad every batch by up to one (cluster, Q-stage) tile:
-        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // tile_m + 2 * batch for c <= 2,
-        # T >= tile_m. Persistent grids are at most a cluster-rounded SM count.
-        m_blocks_bound = n_q_rows // config.tile_m + 2 * n_batch + 1
+        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // cta_tile_m + 2 * batch for c <= 2,
+        # T >= cta_tile_m. Persistent grids are at most a cluster-rounded SM count.
+        cta_tile_m = config.tile_m // 2 if use_hd512_2cta else config.tile_m
+        m_blocks_bound = n_q_rows // cta_tile_m + 2 * n_batch + 1
         n_heads_sched = num_head_kv if q_mult > 1 else num_head
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
@@ -1695,6 +1696,7 @@ def _flash_attn_fwd(
                 learnable_sink=learnable_sink_tensor,
                 mOlo=None,
                 aux_data=AuxData(cute_aux_tensors, aux_scalars),
+                tensormap_workspace=tensormap_workspace_tensor,
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1714,6 +1716,7 @@ def _flash_attn_fwd(
                 page_table_tensor,
                 learnable_sink_tensor,
                 AuxData(cute_aux_tensors, aux_scalars),
+                tensormap_workspace_tensor,
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1808,9 +1811,9 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
-                # The 2CTA kernel also takes aux_data. Pass it: a kernel loaded from the disk
-                # cache has no default arguments.
-                *(() if mla_1cta else (AuxData(),)),
+                # The 2CTA kernel also takes aux_data and tensormap_workspace. Pass them: a kernel
+                # loaded from the disk cache has no default arguments.
+                *(() if mla_1cta else (AuxData(), None)),
             )
         elif use_hd512_2cta:
             _flash_attn_fwd.compile_cache[compile_key](
@@ -1835,6 +1838,7 @@ def _flash_attn_fwd(
                 learnable_sink,
                 None,
                 AuxData(aux_tensors, aux_scalars),
+                tensormap_workspace,
             )
         elif use_hd512:
             _flash_attn_fwd.compile_cache[compile_key](
@@ -1851,6 +1855,7 @@ def _flash_attn_fwd(
                 page_table,
                 learnable_sink,
                 AuxData(aux_tensors, aux_scalars),
+                tensormap_workspace,
             )
         else:
             call_args = [

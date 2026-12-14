@@ -58,6 +58,7 @@ from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1Ct
 from flash_attn.cute.flash_fwd_mla_1cta_kb64_sm100 import pair_barrier_sync
 from flash_attn.cute.flash_fwd_decode_sm100 import mask_mod_keep
 from flash_attn.cute.mask import AuxData
+from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
 from flash_attn.cute.utils import scalar_to_ssa
 
 
@@ -299,6 +300,7 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         mPageTable: Optional[cute.Tensor] = None,
         learnable_sink: Optional[cute.Tensor] = None,
         aux_data: AuxData = AuxData(),
+        tensormap_workspace: Optional[cute.Tensor] = None,
         stream: cuda.CUstream = cuda.CUstream(0),
     ):
         self.dtype_Q = mQ.element_type
@@ -440,6 +442,18 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         )
         tma_atom_Q = tma_atom_K = tma_atom_V = None
         tma_tensor_Q, tma_tensor_K, tma_tensor_V = mQ, mK, mV
+        # Bound V loads by the logical sequence length: the load warp rewrites its CTA's copy
+        # of the V TMA descriptor per work tile (tensormap.replace) so rows at or past the
+        # sequence end are out of bounds for TMA and arrive zero-filled.
+        self.ragged_tma_V = (
+            (not self.use_cpasync_kv)
+            and mPageTable is None
+            and (mCuSeqlensK is not None or mSeqUsedK is not None)
+            and not (isinstance(mV.stride[0], int) and mV.stride[0] == 0)
+        )
+        if const_expr(self.ragged_tma_V):
+            assert tensormap_workspace is not None, "ragged V TMA loads need a tensormap workspace"
+        mV_gmem = mV if const_expr(self.ragged_tma_V) else None
         if const_expr(not self.use_cpasync_kv):
             tma_load_op = cpasync.CopyBulkTensorTileG2SOp(self.cta_group)
             tma_atom_Q, tma_tensor_Q = cute.nvgpu.make_tiled_tma_atom_B(
@@ -549,6 +563,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
             learnable_sink,
             num_splits,
             aux_data,
+            mV_gmem,
+            tensormap_workspace if const_expr(self.ragged_tma_V) else None,
         ).launch(
             grid=grid_dim,
             block=[self.threads_per_cta, 1, 1],
@@ -593,6 +609,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         learnable_sink: Optional[cute.Tensor],
         num_splits: Int32,
         aux_data: AuxData,
+        mV_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if const_expr(not self.use_cpasync_kv):
@@ -816,6 +834,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                     tma_tensor_Q,
                     tma_tensor_K,
                     tma_tensor_V,
+                    mV_gmem,
+                    tensormap_workspace,
                     mPageTable,
                     tma_atom_Q,
                     tma_atom_K,
@@ -953,6 +973,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         mQ: cute.Tensor,
         mK: cute.Tensor,
         mV: cute.Tensor,
+        mV_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
         mPageTable: Optional[cute.Tensor],
         tma_atom_Q: cute.CopyAtom,
         tma_atom_K: cute.CopyAtom,
@@ -973,6 +995,20 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         thr_mma = tiled_mma_64.get_slice(0)
         part_cols = self.hdimv // self.num_kv_parts
 
+        tensormap_manager = None
+        tensormap_V_gmem = None
+        v_desc_ptr = None
+        if const_expr(self.ragged_tma_V):
+            tensormap_manager, tensormap_V_gmem, v_desc_ptr = cta_tensormap_slot(
+                tensormap_workspace
+            )
+            tensormap_manager.init_tensormap_from_atom(
+                tma_atom_V, tensormap_V_gmem, self.load_warp_id
+            )
+            tensormap_manager.fence_tensormap_initialization()
+        v_desc_batch_idx = Int32(-1)
+        v_desc_acquire = Int32(0)
+
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
             m_block, head_idx, batch_idx, split_idx = self._tile_coords(
@@ -983,6 +1019,21 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                 block_info, seqlen, m_block, split_idx
             )
             if has_work:
+                if const_expr(self.ragged_tma_V) and batch_idx != v_desc_batch_idx:
+                    v_desc_batch_idx = batch_idx
+                    v_desc_acquire = Int32(1)
+                    v_rows_end = (
+                        seqlen.offset_k + seqlen.seqlen_k
+                        if const_expr(seqlen.has_cu_seqlens_k)
+                        else seqlen.seqlen_k
+                    )
+                    tensormap_manager.update_tensormap(
+                        (bound_rows(mV_gmem, v_rows_end, mode=0),),
+                        (tma_atom_V,),
+                        (tensormap_V_gmem,),
+                        self.load_warp_id,
+                        (None,),
+                    )
                 kv_head_idx = (
                     head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
                 )
@@ -1079,9 +1130,13 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                     k_state.advance()
 
                     # V block (all 4 parts onto pipeline_V full barrier)
+                    if const_expr(self.ragged_tma_V) and v_desc_acquire == 1:
+                        acquire_tensormap(tensormap_manager, tensormap_V_gmem)
+                        v_desc_acquire = Int32(0)
                     stage_v = v_state.index
                     pipeline_V.producer_acquire(v_state)
                     full_bar_v = pipeline_V.producer_get_barrier(v_state)
+                    desc_kwargs = {"tma_desc_ptr": v_desc_ptr} if const_expr(self.ragged_tma_V) else {}
                     for p in cutlass.range_constexpr(self.num_kv_parts):
                         src_v = (
                             tVgV[None, n_block, p]
@@ -1093,6 +1148,7 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                             src_v,
                             tVsV[None, stage_v * self.num_kv_parts + p],
                             tma_bar_ptr=full_bar_v,
+                            **desc_kwargs,
                         )
                     v_state.advance()
 
