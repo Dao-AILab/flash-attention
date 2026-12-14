@@ -124,16 +124,17 @@ def cross_entropy_bwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_SMOOTHING: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     col_block_idx = tl.program_id(1)
     logits_ptr = logits_ptr + row_idx * logits_row_stride.to(tl.int64)
     dlogits_ptr = dlogits_ptr + row_idx * dlogits_row_stride.to(tl.int64)
     col_offsets = col_block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     label_idx = tl.load(labels_ptr + row_idx)
-    if label_idx != ignore_index:
-        dloss = tl.load(dloss_ptr + row_idx * dloss_row_stride)
-    else:
-        dloss = 0.0
+    if label_idx == ignore_index:
+        zeros = tl.zeros((BLOCK_SIZE,), dtype=dlogits_ptr.dtype.element_ty)
+        tl.store(dlogits_ptr + col_offsets, zeros, mask=col_offsets < n_cols)
+        return
+    dloss = tl.load(dloss_ptr + row_idx * dloss_row_stride.to(tl.int64))
     logits = tl.load(logits_ptr + col_offsets, mask=col_offsets < n_cols, other=-float("inf")).to(
         tl.float32
     ) * logit_scale
