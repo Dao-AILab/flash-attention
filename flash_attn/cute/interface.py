@@ -1808,6 +1808,9 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                # The 2CTA kernel also takes aux_data. Pass it: a kernel loaded from the disk
+                # cache has no default arguments.
+                *(() if mla_1cta else (AuxData(),)),
             )
         elif use_hd512_2cta:
             _flash_attn_fwd.compile_cache[compile_key](

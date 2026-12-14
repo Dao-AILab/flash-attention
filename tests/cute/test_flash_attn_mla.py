@@ -22,7 +22,7 @@ from flash_attn.cute.testing import (
     maybe_fake_tensor_mode,
     unpad_input,
 )
-from flash_attn.cute.cache_utils import JITCache
+from flash_attn.cute.cache_utils import JITCache, JITPersistentCache
 from flash_attn.cute.interface import (
     TensorwiseScales,
     _flash_attn_bwd_sparse_mla,
@@ -3864,3 +3864,27 @@ def test_flash_attn_mla_cache_separates_kv_head_counts(head_counts, monkeypatch)
         probabilities = torch.softmax(scores / math.sqrt(64 + 512), dim=-1)
         reference = torch.einsum("bhqk,bkhd->bqhd", probabilities, v_expanded)
         torch.testing.assert_close(out.float(), reference, atol=0.04, rtol=0.04)
+
+
+@pytest.mark.parametrize("mla_1cta", ["0", "1"], ids=["2cta", "1cta"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_runs_from_disk_cache(mla_1cta, monkeypatch, tmp_path):
+    """A kernel loaded from the persistent cache must accept the same call as a fresh one.
+
+    The loaded function has no Python signature, so it cannot fill in default arguments:
+    the interface has to pass every kernel argument.
+    """
+    if not (IS_SM100 or IS_SM110):
+        pytest.skip()
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", mla_1cta)
+    torch.manual_seed(0)
+    qv = torch.randn(1, 2, 64, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 17, 1, 512, device="cuda", dtype=torch.bfloat16)
+    outputs = []
+    for _ in range(2):  # compile and export, then load with an empty in-memory cache
+        monkeypatch.setattr(_flash_attn_fwd, "compile_cache", JITPersistentCache(tmp_path))
+        outputs.append(_flash_attn_fwd(None, None, v, qv=qv, num_splits=1)[0])
+    assert len(list(tmp_path.glob("*.o"))) == 1
+    if is_fake_mode():
+        return
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
