@@ -982,6 +982,10 @@ def test_hd512_requires_grad_rejected():
         )
 
 
+@pytest.mark.skipif(
+    os.environ.get("FLASH_ATTENTION_TEST_EXPECT_CACHED") == "1",
+    reason="Compiles into a fresh tmp_path JITPersistentCache",
+)
 @pytest.mark.parametrize("seqlen_q", [1, 128], ids=["1cta", "2cta"])
 @pytest.mark.parametrize("layout", ["dense", "seqused"])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)

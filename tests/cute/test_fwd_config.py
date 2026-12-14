@@ -1286,3 +1286,17 @@ def test_fwd_codegen_config_is_cached(config, changes):
     key_config = interface.fwd_codegen_config(config)
     assert key_config == replace(config, **changes)
     assert interface.fwd_codegen_config(config) is key_config
+
+
+def test_sm100_hd512_tile_mn_validation():
+    prefill = make_inputs(head_dim=512, head_dim_v=512)
+    cfg_2cta = select_fwd_config(prefill._replace(requested_tile_m=128, requested_tile_n=128))
+    assert cfg_2cta.use_2cta_instrs and (cfg_2cta.tile_m, cfg_2cta.tile_n) == (128, 128)
+
+    decode = make_inputs(**_DECODE, head_dim=512, head_dim_v=512)
+    cfg_1cta = select_fwd_config(decode._replace(requested_tile_m=64, requested_tile_n=64))
+    assert not cfg_1cta.use_2cta_instrs and (cfg_1cta.tile_m, cfg_1cta.tile_n) == (64, 64)
+
+    for tile_m, tile_n in ((64, 128), (64, 64)):
+        with pytest.raises(ValueError, match=r"SM100 hd512 2CTA requires tile_mn=\(128, 128\)"):
+            select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
