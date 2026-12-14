@@ -313,16 +313,20 @@ def _layer_norm_fwd(
         out = torch.empty_like(x, dtype=x.dtype if out_dtype is None else out_dtype)
     if residual is not None:
         residual_dtype = residual.dtype
+    elif residual_dtype is None:
+        residual_dtype = x.dtype
     if (
         residual is not None
-        or (residual_dtype is not None and residual_dtype != x.dtype)
+        or residual_dtype != x.dtype
         or dropout_p > 0.0
         or rowscale is not None
         or x1 is not None
     ):
         if residual_out is None:
-            residual_out = torch.empty_like(
-                x, dtype=residual_dtype if residual_dtype is not None else x.dtype
+            residual_out = torch.empty_like(x, dtype=residual_dtype)
+        elif residual_out.dtype != residual_dtype:
+            raise ValueError(
+                f"Expected residual_out to have dtype {residual_dtype}, got {residual_out.dtype}"
             )
     else:
         residual_out = None

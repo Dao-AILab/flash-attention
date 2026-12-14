@@ -8,6 +8,7 @@ from einops import rearrange, repeat
 from flash_attn.ops.triton.layer_norm import (
     layer_norm_fn,
     layer_norm_ref,
+    rms_norm_fn,
     rms_norm_ref,
     layer_norm_linear_fn,
 )
@@ -43,6 +44,38 @@ def test_preallocated_residual_out(is_rms_norm):
     expected_grads = torch.autograd.grad(expected, inputs, grad)
     for actual, reference in zip(actual_grads, expected_grads):
         torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_preallocated_residual_out_chained_rms_norm(has_residual):
+    torch.manual_seed(731)
+    x = torch.randn(2, 7, 4096, device="cuda", dtype=torch.float16)
+    x1 = torch.randn_like(x)
+    residual = torch.randn_like(x, dtype=torch.float32) if has_residual else None
+    weight = torch.randn(x.shape[-1], device="cuda", dtype=torch.float32)
+    buf = torch.full_like(x, float("nan"), dtype=torch.float32)
+    buf1 = torch.full_like(buf, float("nan"))
+
+    _, carried = rms_norm_fn(
+        x, weight, None, residual=residual, prenorm=True,
+        residual_in_fp32=not has_residual, residual_out=buf,
+    )
+    y, total = rms_norm_fn(x1, weight, None, residual=carried, prenorm=True, residual_out=buf1)
+    assert carried.data_ptr() == buf.data_ptr()
+    assert total.data_ptr() == buf1.data_ptr()
+    expected = x.float() + residual if has_residual else x.float()
+    torch.testing.assert_close(buf, expected, rtol=0, atol=0)
+    expected = x1.float() + expected
+    torch.testing.assert_close(buf1, expected, rtol=0, atol=0)
+    expected_y = expected * torch.rsqrt(expected.square().mean(-1, keepdim=True) + 1e-6) * weight
+    torch.testing.assert_close(y, expected_y.half(), atol=4e-3, rtol=4e-3)
+
+
+def test_preallocated_residual_out_wrong_dtype():
+    x = torch.randn(2, 128, device="cuda", dtype=torch.float16)
+    weight = torch.ones(x.shape[-1], device="cuda")
+    with pytest.raises(ValueError, match="residual_out.*float32"):
+        rms_norm_fn(x, weight, None, residual=x.float(), prenorm=True, residual_out=torch.empty_like(x))
 
 
 # @pytest.mark.parametrize("zero_centered_weight", [False, True])
