@@ -1007,3 +1007,63 @@ def test_hd512_runs_from_disk_cache(seqlen_q, layout, monkeypatch, tmp_path):
     for (o0, lse0), (o1, lse1) in zip(outputs[0], outputs[1]):
         torch.testing.assert_close(o0, o1, rtol=0, atol=0)
         torch.testing.assert_close(lse0, lse1, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "batch_size,nheads,nheads_kv,seqlen_k,num_splits",
+    [
+        (4, 32, 4, 2048, 0),    # ratio 8, 16 tiles (<= 30), auto split
+        (20, 96, 2, 2048, 0),   # ratio 48 (does not divide 128), 40 tiles (31-76), auto split
+        (32, 16, 4, 1024, 1),   # ratio 4, 128 tiles (> 1 wave on all SKUs), unsplit
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_mla_hdim64_gqa_decode_kb64(
+    batch_size, nheads, nheads_kv, seqlen_k, num_splits, dtype, monkeypatch
+):
+    """Dense head_dim=64 GQA decode with num_heads_kv > 1 and nheads_per_kv < 64 routes to
+    1cta_kb64 (including non-divisor ratios like 96/2) and matches FP32 reference O and LSE."""
+    monkeypatch.delenv("FLASH_ATTENTION_MLA_1CTA", raising=False)
+    torch.manual_seed(17)
+    d_rope, d_v = 64, 512
+    g = nheads // nheads_kv
+    q_rope = torch.randn(batch_size, 1, nheads, d_rope, device="cuda")
+    qv = torch.randn(batch_size, 1, nheads, d_v, device="cuda")
+    k_rope = torch.randn(batch_size, seqlen_k, nheads_kv, d_rope, device="cuda")
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d_v, device="cuda")
+    if not is_fake_mode():
+        for i in range(batch_size):
+            target = torch.randint(0, seqlen_k, (nheads,), device="cuda")
+            for h in range(nheads):
+                kv_h = h // g
+                q_rope[i, 0, h] = 0.35 * k_rope[i, target[h], kv_h] + 0.5 * q_rope[i, 0, h]
+                qv[i, 0, h] = 0.35 * v[i, target[h], kv_h] + 0.5 * qv[i, 0, h]
+    q_rope, qv, k_rope, v = (t.to(dtype) for t in (q_rope, qv, k_rope, v))
+    scale = (d_rope + d_v) ** -0.5
+
+    configs, orig_get_fwd_config = [], fa_interface._get_fwd_config
+
+    def spy(*args, **kwargs):
+        result = orig_get_fwd_config(*args, **kwargs)
+        configs.append(result[0])
+        return result
+
+    monkeypatch.setattr(fa_interface, "_get_fwd_config", spy)
+    out, lse = flash_attn_func(
+        q_rope, k_rope, v, qv=qv, softmax_scale=scale, num_splits=num_splits, return_lse=True
+    )
+    assert configs and configs[-1].kernel == "1cta_kb64"
+    if is_fake_mode():
+        return
+    q_full = torch.cat([q_rope.float(), qv.float()], dim=-1)
+    k_full = torch.cat([k_rope.float(), v.float()], dim=-1).repeat_interleave(g, dim=2)
+    v_full = v.float().repeat_interleave(g, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q_full, k_full) * scale
+    probs = torch.softmax(scores, dim=-1)
+    o_ref = torch.einsum("bhqk,bkhd->bqhd", probs, v_full)
+    # MLA LSE layout is (batch, seqlen_q, nheads)
+    lse_ref = torch.logsumexp(scores, dim=-1).transpose(1, 2)
+    err = (out.float() - o_ref).abs().max() / o_ref.abs().max().clamp_min(1e-6)
+    assert err.item() < 0.02, f"O relative error {err.item():.2e}"
+    assert (lse - lse_ref).abs().max().item() < 1e-3
