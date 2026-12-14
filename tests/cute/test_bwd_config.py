@@ -831,7 +831,12 @@ SM90_HEAD_LOOP_CASES = [
     ((128, 32, 8, 8192, 1), dict(causal=True), 1),  # one sequence: long-tile tail
     ((256, 32, 8, 2048, 16), {}, 1),  # hdim > 128
     ((128, 32, 8, 2048, 16), dict(local=True), 1),
-    ((128, 32, 8, 2048, 16), dict(deterministic=True), 1),
+    ((128, 32, 8, 2048, 16), dict(deterministic=True), 4),
+    ((128, 32, 8, 2048, 16), dict(deterministic=True, causal=True), 2),  # causal: pairs
+    ((64, 64, 8, 4096, 16), dict(deterministic=True, causal=True), 4),
+    ((128, 32, 8, 4096, 16), dict(deterministic=True), 4),
+    ((128, 32, 8, 8192, 16), dict(deterministic=True), 1),  # whole group past 4 MB a head
+    ((128, 32, 8, 4096, 16), dict(deterministic=True, causal=True), 1),  # pairs past 2 MB
     ((128, 32, 8, 2048, 16), dict(requested_head_loop=False), 1),
     ((256, 32, 8, 8192, 1), dict(causal=True, requested_head_loop=True), 4),
     ((128, 32, 32, 2048, 16), {}, 1),  # MHA

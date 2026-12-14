@@ -541,6 +541,7 @@ class FlashAttentionBackwardSm90:
             TileScheduler = SingleTileLPTBwdScheduler
         else:
             TileScheduler = SingleTileScheduler
+        causal_gqa = self.qhead_per_kvhead > 1 and self.is_causal
         tile_sched_args = TileSchedulerArguments(
             cute.ceil_div(cute.size(mK.shape[0]), self.tile_n),
             cute.size(mQ.shape[2]) // self.heads_per_tile,
@@ -565,7 +566,13 @@ class FlashAttentionBackwardSm90:
             # As in the forward, sections sized for the full 50 MB L2 thrash it on H100 (up to 40%
             # slower deterministic backward at some head dims); 16 MB measured best across head
             # dims and seqlens.
-            l2_size_bytes=16 * 1024 * 1024,
+            # Causal GQA: one head per section, so a head's tiles launch back to back. A wider
+            # section launches the short tiles of all its heads first: the query heads of a KV
+            # head then reach an n_block's ordered dK / dV adds together and queue there, and
+            # under the head loop the short tiles run ahead through the heads, away from the
+            # long tiles that reuse their Q / dO / dQaccum (2-10% slower at 1k-4k).
+            l2_size_bytes=0 if causal_gqa else 16 * 1024 * 1024,
+            qhead_fold=self.heads_per_tile,
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
         )
 

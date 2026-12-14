@@ -3299,25 +3299,27 @@ _SM90_BWD_HEAD_LOOP_GAIN_1K = 0.12
 # the loop loses with the longest tile against an SM's average work: -9% at 1.9x (Llama-3.1-8B,
 # batch 1, 8k), -4% at 3.9x, -1% at 7.8x.
 _SM90_BWD_HEAD_LOOP_IMBALANCE = 0.2
+# Deterministic mode orders every tile's dQ adds, which is cheap only while the tiles of a
+# query head run side by side, and the loop spreads them over its heads. A subgroup stops
+# paying past 2 MB of Q / dO / dQaccum per query head (2k at hdim 128, 4k at hdim 64) and
+# costs 2-5% from four times that; the whole group, which also drops the ordered dK / dV
+# adds, pays up to twice as far.
+_SM90_BWD_DET_HEAD_LOOP_MAX_Q_ELEMS = 2048 * 128
 
 
 def sm90_bwd_head_loop_candidate(inputs: BwdHeuristicInputs) -> int:
     """Query heads the SM90 backward head loop would cover, before its heuristic: the whole GQA
-    group, or for causal groups longer than 4 the largest divisor up to 4 at hdim 64, 2 above.
-    1 outside its scope: MHA, hdim > 128, block sparsity, local masking or deterministic mode."""
+    group, or for causal groups longer than 4 (any length in deterministic mode) the largest
+    divisor up to 4 at hdim 64, 2 above.
+    1 outside its scope: MHA, hdim > 128, block sparsity or local masking."""
     qh = inputs.qhead_per_kvhead
-    if (
-        qh == 1
-        or inputs.head_dim > 128
-        or inputs.use_block_sparsity
-        or inputs.local
-        or inputs.deterministic
-    ):
+    if qh == 1 or inputs.head_dim > 128 or inputs.use_block_sparsity or inputs.local:
         return 1
-    if inputs.causal and qh > 4:
+    if inputs.causal and (qh > 4 or inputs.deterministic):
         # Causal tiles of a KV head drift apart across its heads, multiplying the live Q / dO /
         # dQaccum footprint by the loop length: past 4 heads, whole groups lose 10-35% to
-        # subgroups that still fit L2.
+        # subgroups that still fit L2. Deterministic mode launches a head's short tiles first,
+        # so they drift further: a whole group of 4 at hdim 128 loses 6-9% to pairs.
         cap = 4 if inputs.head_dim <= 64 else 2
         return max(d for d in range(1, cap + 1) if qh % d == 0)
     return qh
@@ -3328,7 +3330,8 @@ def select_sm90_bwd_heads_per_tile(inputs: BwdHeuristicInputs, *, tile_m: int, t
 
     FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces 1 / the whole group (block sparsity stays off).
     Otherwise the sm90_bwd_head_loop_candidate loops only where its saving beats the wave
-    quantization (non-causal) or the long-tile tail (causal) it adds.
+    quantization (non-causal) or the long-tile tail (causal) it adds, and in deterministic mode
+    only up to _SM90_BWD_DET_HEAD_LOOP_MAX_Q_ELEMS per query head.
     """
     qh = inputs.qhead_per_kvhead
     if qh == 1 or inputs.use_block_sparsity or inputs.requested_head_loop is False:
@@ -3343,6 +3346,9 @@ def select_sm90_bwd_heads_per_tile(inputs: BwdHeuristicInputs, *, tile_m: int, t
     batch = max(inputs.batch_size, 1)
     mean_q = inputs.total_q / batch if inputs.has_cu_seqlens else inputs.max_seqlen_q
     mean_k = inputs.total_k / batch if inputs.has_cu_seqlens else inputs.max_seqlen_k
+    max_q_elems = _SM90_BWD_DET_HEAD_LOOP_MAX_Q_ELEMS * (2 if heads == qh else 1)
+    if inputs.deterministic and mean_q * inputs.head_dim > max_q_elems:
+        return 1
     gain = _SM90_BWD_HEAD_LOOP_GAIN_1K * 1024 / max(mean_q, 1) * (1.0 if heads == qh else 0.5)
     n_blocks = math.ceil(mean_k / tile_n)
     tiles = batch * inputs.num_heads * n_blocks
