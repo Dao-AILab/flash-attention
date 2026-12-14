@@ -127,7 +127,12 @@ class FlashAttentionMLAForwardSm100:
         # a cluster tile, which can run past its sequence, and the ragged TMA O store that keeps
         # such tiles in bounds cannot skip padded rows: store O per row instead, guarded by
         # seqlen_q and is_valid_qhead_row. Heads padded to 128 keep TMA O (one token per tile).
-        self.use_tma_O = not (self.pad_qheads and self.is_varlen_q and qhead_per_kvhead < 128)
+        # cu_seqlens_q without pack_gqa also stores O per row: the ragged store needs pack_gqa, and
+        # the plain TMA store writes whole 64-row boxes, over the next sequence's first rows.
+        self.use_tma_O = not (
+            (self.pad_qheads and self.is_varlen_q and qhead_per_kvhead < 128)
+            or (has_cu_seqlens_q and not pack_gqa)
+        )
 
         if const_expr(self.use_varlen_scheduler):
             self.TileScheduler = SingleTileVarlenScheduler

@@ -823,6 +823,55 @@ def test_flash_attn_mla_2cta_dense_varlen(h, causal, mode, monkeypatch):
         _check_mla_vs_ref(o, l, o_ref, l_ref, f"sequence {i}")
 
 
+@pytest.mark.parametrize(
+    "h,h_kv,pack_gqa",
+    [(8, 8, None), (6, 2, False), (16, 2, False), (64, 1, False), (16, 2, None)],
+    ids=["mha", "gqa3-unpacked", "gqa8-unpacked", "mqa64-unpacked", "gqa8-packed"],
+)
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_2cta_dense_varlen_o_stays_in_sequence(h, h_kv, pack_gqa, causal, monkeypatch):
+    """Dense 2CTA MLA with cu_seqlens_q and several tokens per tile: a tile that runs past its
+    sequence must not write O rows of the next one. The TMA O store writes whole 64-row boxes,
+    which only the ragged descriptor (pack_gqa) clips; without pack_gqa O is stored per row.
+    Sequence 0 ends early in its tile, so an overrun lands on sequences 1 to 3."""
+    if not IS_SM100:
+        pytest.skip()
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "0")
+    device, dtype = "cuda", torch.bfloat16
+    torch.random.manual_seed(0)
+    seqlens_q, seqlens_k = [37, 129, 1, 200], [100, 300, 64, 200]
+    starts_q = list(itertools.accumulate([0] + seqlens_q))
+    starts_k = list(itertools.accumulate([0] + seqlens_k))
+    q = torch.randn(starts_q[-1], h, 64, device=device, dtype=dtype)
+    qv = torch.randn(starts_q[-1], h, 512, device=device, dtype=dtype)
+    k = torch.randn(starts_k[-1], h_kv, 64, device=device, dtype=dtype)
+    v = torch.randn(starts_k[-1], h_kv, 512, device=device, dtype=dtype)
+    call = dict(
+        qv=qv, causal=causal, pack_gqa=pack_gqa, num_splits=1, return_lse=True,
+        cu_seqlens_q=torch.tensor(starts_q, dtype=torch.int32, device=device),
+        cu_seqlens_k=torch.tensor(starts_k, dtype=torch.int32, device=device),
+        max_seqlen_q=max(seqlens_q), max_seqlen_k=max(seqlens_k),
+    )
+    # The overrun races with the next sequence's own tiles: repeat the launch.
+    runs = [_flash_attn_fwd(q, k, v, **call)[:2] for _ in range(4)]
+    if is_fake_mode():
+        return
+    g = h // h_kv
+    for i in range(len(seqlens_q)):
+        rows, keys = slice(starts_q[i], starts_q[i + 1]), slice(starts_k[i], starts_k[i + 1])
+        refs = [
+            _mla_dense_ref(
+                q[None, rows, j * g : (j + 1) * g], qv[None, rows, j * g : (j + 1) * g],
+                k[None, keys, j : j + 1], v[None, keys, j : j + 1], causal,
+            )
+            for j in range(h_kv)
+        ]
+        o_ref, l_ref = (torch.cat(x, dim=2) for x in zip(*refs))
+        for out, lse in runs:
+            _check_mla_vs_ref(out[rows][None], lse[rows][None], o_ref, l_ref, f"sequence {i}")
+
+
 @pytest.mark.skipif(not MLA_1CTA, reason="learnable sink test for the 1CTA MLA kernel")
 @pytest.mark.parametrize("num_splits", [1, 3])
 @pytest.mark.parametrize("causal", [False, True])
