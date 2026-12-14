@@ -536,6 +536,7 @@ class MHA(nn.Module):
             causal=self.inner_cross_attn.causal,
             rotary_interleaved=self.rotary_emb.interleaved if self.rotary_emb_dim > 0 else False,
             alibi_slopes=alibi_slopes,
+            window_size=self.inner_cross_attn.window_size,
         )
         return context
 
@@ -568,6 +569,7 @@ class MHA(nn.Module):
                 softmax_scale=self.inner_cross_attn.softmax_scale,
                 causal=self.inner_cross_attn.causal,
                 alibi_slopes=alibi_slopes,
+                window_size=self.inner_cross_attn.window_size,
             )
 
     def forward(
@@ -876,6 +878,7 @@ class ParallelMHA(nn.Module):
             causal=self.inner_cross_attn.causal,
             rotary_interleaved=self.rotary_emb.interleaved if self.rotary_emb_dim > 0 else False,
             alibi_slopes=alibi_slopes,
+            window_size=self.inner_cross_attn.window_size,
         )
         return context
 
@@ -904,6 +907,7 @@ class ParallelMHA(nn.Module):
                 softmax_scale=self.inner_cross_attn.softmax_scale,
                 causal=self.inner_cross_attn.causal,
                 alibi_slopes=alibi_slopes,
+                window_size=self.inner_cross_attn.window_size,
             )
             return context
 
