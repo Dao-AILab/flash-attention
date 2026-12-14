@@ -7,10 +7,10 @@ prefill / decode sequence lengths and GQA ratios (e.g., Gemma 4 global attention
 
 - TMEM (448 / 512 cols, Layout E `.ws` M=64):
     O0 (128 cols) + O1 (128 cols) + S (64 cols) + Q dual-packed (128 cols) = 448 cols.
-- SMEM (~208 / 227 KB):
+- SMEM (~218 / 227 KB):
     Q stages through sK[0] once per tile and copies into TMEM via `tcgen05.cp.128x256b`, leaving
     192 KB of KV ring SMEM split between sK (num_stages_K x 64 KB) and sV (num_stages_V x 64 KB),
-    plus sP (8 KB) and softmax/epilogue exchange buffers (~8 KB).
+    plus sP (8 KB), sX (16 KB), and softmax/epilogue stats buffers (~2 KB).
 - Pipeline:
     S(n) streams behind 4x16 KB TMA parts of sK[n] and immediately releases pipeline_K so K(n+1)
     prefetches; V(n) loads into pipeline_V (double-buffered by default: num_stages_K=1,
@@ -63,7 +63,8 @@ from flash_attn.cute.utils import scalar_to_ssa
 
 
 class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
-    # -O2 avoids excessive register spilling and cuts compile time on the 1CTA 512-dim loop.
+    # Inherited from FlashAttentionMLAForward1CtaSm100: -O2 avoids excessive register spilling
+    # and cuts ptxas compile time on the 1CTA 512-dim loop.
     ptxas_options = "-O2"
 
     def __init__(

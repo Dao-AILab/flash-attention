@@ -1938,6 +1938,15 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
                 num_splits = _hd512_num_splits_heuristic(
                     total_mblocks, inputs.num_sms, num_n_blocks, 32
                 )
+        if (
+            inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m
+        ) or (
+            inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
+        ):
+            raise ValueError(
+                f"SM100 hd512 {'2CTA' if use_2cta else '1CTA'} requires tile_mn=({tile_m}, {tile_n}), "
+                f"got ({inputs.requested_tile_m}, {inputs.requested_tile_n})"
+            )
         config = FwdConfig(
             device_capacity=inputs.device_capacity,
             tile_m=tile_m,

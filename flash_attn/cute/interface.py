@@ -1304,7 +1304,9 @@ def _flash_attn_fwd(
         head_dim,
         head_dim_v,
         qhead_per_kvhead,  # the real count; MLA head padding follows from the key
-        num_head_kv if qv is not None else None,  # MLA kernels specialize on nheads_kv
+        # MLA (qv) kernels specialize on nheads_kv; hd512 takes it dynamically so PTX is identical
+        # across KV head counts.
+        num_head_kv if qv is not None else None,
         causal,
         score_mod_hash,
         mask_mod_hash,
