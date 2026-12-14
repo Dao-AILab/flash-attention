@@ -1172,7 +1172,9 @@ def _flash_attn_fwd(
     # The hd512 kernels run num_splits splits of every tile in batch order, so the combine must not
     # see a caller's per-batch split counts or batch order.
     has_scheduler_metadata = (
-        scheduler_metadata is not None and not disable_scheduler_metadata and not use_hd512
+        scheduler_metadata is not None
+        and not disable_scheduler_metadata
+        and not (use_hd512 or use_sm120_hd512 or use_sm120_hd512_mla)
     )
     if has_scheduler_metadata:
         num_m_blocks = scheduler_metadata.num_m_blocks_ptr

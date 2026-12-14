@@ -1917,6 +1917,13 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         else:
             tile_m, tile_n = 64, 32
             pack_gqa = False if inputs.pack_gqa is None else bool(inputs.pack_gqa and can_pack_64)
+        if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
+            inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
+        ):
+            raise ValueError(
+                f"SM120 hd512 requires tile_mn=({tile_m}, {tile_n}), "
+                f"got ({inputs.requested_tile_m}, {inputs.requested_tile_n})"
+            )
         packed_seqlen_q = inputs.max_seqlen_q * (inputs.qhead_per_kvhead if pack_gqa else 1)
         num_m_blocks = ceil_div(packed_seqlen_q, tile_m)
         heads_per_m_block = 1 if pack_gqa else inputs.qhead_per_kvhead

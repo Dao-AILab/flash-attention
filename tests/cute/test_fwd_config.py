@@ -1300,3 +1300,20 @@ def test_sm100_hd512_tile_mn_validation():
     for tile_m, tile_n in ((64, 128), (64, 64)):
         with pytest.raises(ValueError, match=r"SM100 hd512 2CTA requires tile_mn=\(128, 128\)"):
             select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+
+
+def test_sm120_hd512_tile_mn_validation():
+    prefill = make_inputs(device_arch=120, head_dim=512, head_dim_v=512)
+    cfg_pre = select_fwd_config(prefill._replace(requested_tile_m=64, requested_tile_n=32))
+    assert (cfg_pre.tile_m, cfg_pre.tile_n) == (64, 32)
+
+    decode = make_inputs(device_arch=120, **_DECODE, head_dim=512, head_dim_v=512)
+    cfg_dec = select_fwd_config(decode._replace(requested_tile_m=16, requested_tile_n=32))
+    assert (cfg_dec.tile_m, cfg_dec.tile_n) == (16, 32)
+
+    for tile_m, tile_n in ((64, 64), (128, 32)):
+        with pytest.raises(ValueError, match=r"SM120 hd512 requires tile_mn=\(64, 32\)"):
+            select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+    for tile_m, tile_n in ((16, 64), (32, 32)):
+        with pytest.raises(ValueError, match=r"SM120 hd512 requires tile_mn=\(16, 32\)"):
+            select_fwd_config(decode._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
