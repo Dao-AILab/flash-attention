@@ -40,9 +40,11 @@ from flash_attn.cute.block_sparsity import (
 from flash_attn.cute.cache_utils import get_jit_cache
 from flash_attn.cute.config import (
     BwdHeuristicInputs,
+    FwdHeuristicInputs,
     bwd_kv_subtile_factor,
     config_kv_subtile_factor,
     select_bwd_config,
+    select_fwd_config,
 )
 from flash_attn.cute.compute_block_sparsity import compute_block_sparsity
 from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
@@ -296,7 +298,7 @@ def _run_mask_test(
     use_autograd=False,
 ):
     # The SM90 forward kernel keeps Q and two stages each of K and V in shared memory.
-    if COMPUTE_CAPABILITY == 9 and not use_autograd:
+    if COMPUTE_CAPABILITY == 9:
         smem_bytes = (tile_m + 4 * tile_n) * headdim * (torch.finfo(dtype).bits // 8) + 1024
         if smem_bytes > 227 * 1024:
             pytest.skip("The selected SM90 forward tile exceeds shared memory capacity")
@@ -393,10 +395,18 @@ def _run_mask_test(
         *_,
     ) = bm.as_tuple()
 
-    # SM90 block-sparse backward expects BlockMask granularity (128, 128) regardless of fwd tiling.
+    # SM90 backward chooses its own tile; its KV block must match that tile.
     sparse_tile_m_bwd = sparse_tile_m
     tile_n_bwd = tile_n
-    if COMPUTE_CAPABILITY == 9 and use_block_sparsity and (sparse_tile_m, tile_n) != (128, 128):
+    if COMPUTE_CAPABILITY == 9 and use_block_sparsity:
+        sparse_tile_m_bwd = 128
+        bwd_config = select_bwd_config(BwdHeuristicInputs(
+            device_arch=90, head_dim=headdim, head_dim_v=headdim_v,
+            num_heads=nheads, num_heads_kv=nheads_kv, dtype=str(dtype),
+            use_block_sparsity=True, sparse_block_size_q=sparse_tile_m_bwd,
+            has_mask_mod=True,
+        ))
+        tile_n_bwd = bwd_config.tile_n
         bm_bwd = create_block_mask(
             mask_mod_flex,
             batch_size,
@@ -404,7 +414,7 @@ def _run_mask_test(
             seqlen_q,
             seqlen_k,
             device="cuda",
-            BLOCK_SIZE=(128, 128),
+            BLOCK_SIZE=(sparse_tile_m_bwd, tile_n_bwd),
         )
         (
             _seq_q,
@@ -419,8 +429,6 @@ def _run_mask_test(
             full_q_idx,
             *_,
         ) = bm_bwd.as_tuple()
-        sparse_tile_m_bwd = 128
-        tile_n_bwd = 128
 
     softmax_scale = 1.0 / math.sqrt(headdim)
 
@@ -454,6 +462,22 @@ def _run_mask_test(
         k_ag = tensors["k"].detach().requires_grad_(True)
         v_ag = tensors["v"].detach().requires_grad_(True)
 
+        fwd_config = None
+        if COMPUTE_CAPABILITY == 9:
+            fwd_config = select_fwd_config(FwdHeuristicInputs(
+                device_arch=90, num_sms=torch.cuda.get_device_properties("cuda").multi_processor_count,
+                dtype=str(dtype), head_dim=headdim, head_dim_v=headdim_v,
+                num_heads=nheads, num_heads_kv=nheads_kv, batch_size=batch_size,
+                total_q=batch_size * seqlen_q, total_k=batch_size * seqlen_k,
+                max_seqlen_q=seqlen_q, max_seqlen_k=seqlen_k,
+                pack_gqa=pack_gqa, has_mask_mod=True, has_lse=True, requires_grad=True,
+                use_block_sparsity=use_block_sparsity,
+                sparse_mask_per_head=use_block_sparsity and not pack_gqa,
+                sparse_q_block_size=sparse_tile_m if use_block_sparsity else None,
+                sparse_kv_block_size=tile_n if use_block_sparsity else None,
+                requested_tile_m=tile_m, requested_tile_n=tile_n,
+            ))
+
         out_cute, lse_cute = flash_attn_func(
             q_ag,
             k_ag,
@@ -467,6 +491,7 @@ def _run_mask_test(
             block_sparse_tensors=block_sparse_mask_fwd,
             block_sparse_tensors_bwd=block_sparse_mask_bwd,
             return_lse=True,
+            config=fwd_config,
         )
     else:
         out_tuple = _flash_attn_fwd(
@@ -584,6 +609,20 @@ def _run_mask_test(
             dv_pt,
             dtype,
             min(seqlen_q, seqlen_k),
+        )
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90 shared memory capacity")
+@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128)])
+@pytest.mark.parametrize("use_autograd", [False, True])
+def test_sm90_mask_oversized_tile_is_skipped(tile_m, tile_n, use_autograd):
+    with pytest.raises(pytest.skip.Exception, match="exceeds shared memory capacity"):
+        _run_mask_test(
+            seqlen_q=128, seqlen_k=128, nheads=16, kv_mode="mha",
+            headdim=256, dtype=torch.bfloat16, mask_name="causal",
+            window_size=None, window_left=None, window_right=None,
+            tile_m=tile_m, tile_n=tile_n, use_block_sparsity=True,
+            use_autograd=use_autograd,
         )
 
 
