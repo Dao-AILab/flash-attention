@@ -86,6 +86,10 @@ from flash_attn.cute.flash_bwd_mla_sm100 import FlashAttentionSparseMLABackwardS
 from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100 import dQdQvGemmKernel
 from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100_h64 import dQdQvGemmKernelH64
 from flash_attn.cute.flash_bwd_mla_dk_sm100 import dKGemmKernel
+from flash_attn.cute.flash_bwd_mla_det_reduce import (
+    DeterministicAccumReduceKernel,
+    choose_det_num_workers,
+)
 
 
 from flash_attn.cute.utils import AuxData
@@ -2917,6 +2921,61 @@ def _bwd_dsink_reduce(
 _bwd_dsink_reduce.compile_cache = get_jit_cache("bwd_dsink")
 
 
+def _get_det_device_hw(device_index: int, arch: int) -> Tuple[int, int]:
+    """Static (sm_count, total_memory_bytes) for deterministic worker count selection."""
+    num_sms = get_num_sms_for_selection(device_index, arch)
+    if torch.cuda.is_available():
+        total_mem = torch.cuda.get_device_properties(device_index).total_memory
+    else:
+        # Static fallback for CPU-only fake-tensor cross-compilation.
+        total_mem = 80 * (1024**3)
+    return num_sms, total_mem
+
+
+def _sparse_mla_det_reduce(
+    part: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    accumulate: bool,
+) -> None:
+    """Deterministically sum ``part[0..C-1, ...]`` into ``out[...]`` in fixed worker order."""
+    assert out.is_contiguous() and part.is_contiguous(), (
+        "deterministic sparse MLA reduction requires contiguous workspace and output tensors"
+    )
+    numel = out.numel()
+    if numel == 0:
+        return
+    assert numel % 4 == 0, f"deterministic sparse MLA reduction requires numel % 4 == 0, got {numel}"
+    num_workers = part.shape[0]
+    part_2d = part.view(num_workers, numel)
+    out_1d = out.view(numel)
+    compile_key = (accumulate,)
+    if compile_key not in _sparse_mla_det_reduce.compile_cache:
+        sym = cute.sym_int
+        sym64 = cute.sym_int64
+        m_part = fake_tensor(Float32, (sym(), sym64()), divisibility=4)
+        m_out = fake_tensor(Float32, (sym64(),), divisibility=4)
+        _sparse_mla_det_reduce.compile_cache[compile_key] = cute.compile(
+            DeterministicAccumReduceKernel(accumulate=accumulate),
+            m_part,
+            m_out,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+    if not is_fake_mode():
+        _sparse_mla_det_reduce.compile_cache[compile_key](part_2d, out_1d)
+
+
+_sparse_mla_det_reduce.compile_cache = get_jit_cache("bwd_dsa_det_reduce")
+
+
+def _alloc_det_part(target: torch.Tensor, num_workers: int) -> torch.Tensor:
+    """Return a (num_workers, *target.shape) FP32 workspace, aliasing target when num_workers == 1."""
+    if num_workers == 1:
+        return target.unsqueeze(0)
+    return torch.zeros((num_workers, *target.shape), dtype=torch.float32, device=target.device)
+
+
 def _flash_attn_bwd_sparse_mla(
     q: Optional[torch.Tensor],
     k: Optional[torch.Tensor],
@@ -2975,7 +3034,6 @@ def _flash_attn_bwd_sparse_mla(
     # (AI/SPARSE_MLA_64H.md).
     fuse_dk_rope = recompute_p and q is not None and k is not None and qhead_tile == 64
     assert gather_kv_length % 128 == 0, f"sparse MLA bwd: {gather_kv_length=} must be divisible by 128"
-    assert deterministic is False, "sparse MLA bwd: deterministic mode not yet supported"
     assert seqused_q is None and seqused_k is None, "sparse MLA bwd: seqused_q,k not yet supported"
 
     if softmax_scale is None:
@@ -3033,12 +3091,9 @@ def _flash_attn_bwd_sparse_mla(
     prealloc_dv = dv is not None
     if not prealloc_dq and q is not None:
         dq = torch.empty_like(q)
-    if not prealloc_dk and k is not None:
-        dk = torch.zeros_like(k, dtype=torch.float32)
-    if not prealloc_dv:
-        dv = torch.zeros_like(v, dtype=torch.float32)
     if not prealloc_dqv:
         dqv = torch.empty_like(qv)
+
     bwd_chunk = token_chunk if token_chunk is not None else 0
     n_tokens = total_q if varlen_q else seqlen_q
     # Chunking slices the token axis; non-varlen slices stay contiguous only for batch 1.
@@ -3047,6 +3102,64 @@ def _flash_attn_bwd_sparse_mla(
         and (varlen_q or batch_size == 1)
         and n_tokens > bwd_chunk
     )
+
+    # Deterministic worker counts (pure static function of device hardware + tensor shapes).
+    # Each 2-CTA cluster in the main kernel owns 2 private CTA accumulator slices (zero cluster syncs).
+    det_num_clusters_dv = 1
+    det_num_cta_slices_dv = 2
+    det_num_workers_dk = 1
+    if deterministic:
+        if prealloc_dv:
+            assert dv.is_contiguous(), "deterministic sparse MLA backward requires contiguous dv"
+        if prealloc_dk and k is not None:
+            assert dk.is_contiguous(), "deterministic sparse MLA backward requires contiguous dk"
+        dev_idx = device.index if device.index is not None else (
+            torch.cuda.current_device() if torch.cuda.is_available() else 0
+        )
+        num_sms, total_gpu_mem = _get_det_device_hw(dev_idx, arch)
+        tokens_per_sched_batch = min(n_tokens, bwd_chunk) if can_chunk else n_tokens
+        sched_batches = 1 if varlen_q else batch_size
+        total_cap = min(16 * (1024**3), max(1024**3, total_gpu_mem // 8))
+        bytes_per_slice_dv = v.numel() * 4 + (k.numel() * 4 if fuse_dk_rope else 0)
+        unfused_dk_active = k is not None and not fuse_dk_rope
+        if can_chunk and unfused_dk_active:
+            # Both workspaces stay live across chunks; share total_cap proportionally to slice size.
+            dv_share = max(1, bytes_per_slice_dv)
+            dk_share = max(1, k.numel() * 4)
+            dv_cap = max(2 * bytes_per_slice_dv, (total_cap * dv_share) // (dv_share + dk_share))
+            dk_cap = max(k.numel() * 4, total_cap - dv_cap)
+        else:
+            dv_cap = total_cap
+            dk_cap = total_cap
+        det_num_clusters_dv = choose_det_num_workers(
+            tokens_per_sched_batch,
+            sched_batches,
+            2 * bytes_per_slice_dv,
+            max(1, num_sms // 2),
+            total_gpu_mem,
+            max_workspace_bytes=dv_cap,
+        )
+        det_num_cta_slices_dv = 2 * det_num_clusters_dv
+        if unfused_dk_active:
+            det_num_workers_dk = choose_det_num_workers(
+                tokens_per_sched_batch,
+                sched_batches,
+                k.numel() * 4,
+                num_sms,
+                total_gpu_mem,
+                max_workspace_bytes=dk_cap,
+            )
+
+    if not prealloc_dk and k is not None:
+        if deterministic and (fuse_dk_rope or det_num_workers_dk > 1):
+            dk = torch.empty_like(k, dtype=torch.float32)
+        else:
+            dk = torch.zeros_like(k, dtype=torch.float32)
+    if not prealloc_dv:
+        if deterministic:
+            dv = torch.empty_like(v, dtype=torch.float32)
+        else:
+            dv = torch.zeros_like(v, dtype=torch.float32)
     if bwd_chunk > 0 and not can_chunk and n_tokens > bwd_chunk:
         warnings.warn(
             "gather_bwd_token_chunk requires varlen or batch_size == 1; "
@@ -3120,6 +3233,17 @@ def _flash_attn_bwd_sparse_mla(
         fake_mode=fake_mode,
     )
 
+    if deterministic:
+        dv_accum_buf = torch.zeros((det_num_cta_slices_dv, *dv.shape), dtype=torch.float32, device=device)
+        dk_fused_buf = (
+            torch.zeros((det_num_cta_slices_dv, *dk.shape), dtype=torch.float32, device=device)
+            if fuse_dk_rope
+            else None
+        )
+    else:
+        dv_accum_buf = dv
+        dk_fused_buf = dk if fuse_dk_rope else None
+
     compile_key = (
         dtype,
         head_dim,
@@ -3134,6 +3258,7 @@ def _flash_attn_bwd_sparse_mla(
         gather_kv_length,
         disable_sparse_kv_bitmask,
         recompute_p,
+        deterministic,
     )
 
     if compile_key not in _flash_attn_bwd_sparse_mla.compile_cache:
@@ -3163,8 +3288,8 @@ def _flash_attn_bwd_sparse_mla(
             dk_tensor,
          ) = [
             to_cute_tensor(t)
-            for t in (v, qv, dout, p, scale_p, dpsum, ds, dv, gather_kv_indices, q_kernel, k_kernel, lse_log2,
-                      dk if fuse_dk_rope else None)
+            for t in (v, qv, dout, p, scale_p, dpsum, ds, dv_accum_buf, gather_kv_indices, q_kernel, k_kernel, lse_log2,
+                      dk_fused_buf)
         ]
 
         fa_bwd_obj = FlashAttentionSparseMLABackwardSm100(
@@ -3175,6 +3300,7 @@ def _flash_attn_bwd_sparse_mla(
             has_seqused_q=seqused_q is not None,
             disable_bitmask=disable_sparse_kv_bitmask,
             recompute_P=recompute_p,
+            deterministic=deterministic,
         )
         fa_bwd_kernel = cute.compile(
             fa_bwd_obj,
@@ -3205,6 +3331,9 @@ def _flash_attn_bwd_sparse_mla(
     v_sq = v.squeeze(-2)
     k_sq = k.squeeze(-2) if k is not None else None
     dk_sq = dk.squeeze(-2) if k is not None else None
+    dk_unfused_part = None
+    if deterministic and can_chunk and k is not None and not fuse_dk_rope:
+        dk_unfused_part = _alloc_det_part(dk_sq, det_num_workers_dk)
 
     if can_chunk:
         token_ranges = [(i, min(i + bwd_chunk, n_tokens)) for i in range(0, n_tokens, bwd_chunk)]
@@ -3240,8 +3369,8 @@ def _flash_attn_bwd_sparse_mla(
         # limits exactly. This matters in recompute_p mode, where a relaxed limit
         # would unmask entries the forward masked (in load-p mode those entries
         # carry p = 0 and the relaxation is harmless).
-        v_mk, dv_mk, k_mk = v, dv, k_kernel
-        dk_mk = dk if fuse_dk_rope else None
+        v_mk, dv_mk, k_mk = v, dv_accum_buf, k_kernel
+        dk_mk = dk_fused_buf
         cu_seqlens_k_mk = cu_seqlens_k
         skip_main = False
         if can_chunk and causal:
@@ -3253,9 +3382,13 @@ def _flash_attn_bwd_sparse_mla(
                     skip_main = True
                 else:
                     v_mk = v[:, :k_end]
-                    dv_mk = dv[:, :k_end]
+                    dv_mk = dv_accum_buf[:, :, :k_end] if deterministic else dv[:, :k_end]
                     k_mk = k_kernel[:, :k_end] if k_kernel is not None else None
-                    dk_mk = dk[:, :k_end] if fuse_dk_rope else None
+                    dk_mk = (
+                        (dk_fused_buf[:, :, :k_end] if deterministic else dk[:, :k_end])
+                        if fuse_dk_rope
+                        else None
+                    )
             else:
                 # Per doc, keep only the keys the forward's causal limit could
                 # reach from queries before tok1 (bottom-right alignment). Only
@@ -3308,12 +3441,39 @@ def _flash_attn_bwd_sparse_mla(
                 seqused_k,
             )
 
+        if deterministic and not can_chunk:
+            # Reduce and free dv_accum_buf before allocating dk_unfused_part to minimize peak VRAM.
+            _sparse_mla_det_reduce(dv_accum_buf, dv, accumulate=prealloc_dv)
+            if fuse_dk_rope:
+                _sparse_mla_det_reduce(dk_fused_buf, dk, accumulate=prealloc_dk)
+            dv_accum_buf = None
+            dk_fused_buf = None
+
         _sparse_mla_dq_dqv(
             ds_c, k_sq, v_sq, dq_c, dqv_c, idx_c, cu_seqlens_q_c, cu_seqlens_k,
         )
 
         if k is not None and not fuse_dk_rope:
-            _sparse_mla_dk(ds_c, idx_c, q_c, dk_sq, cu_seqlens_q_c, cu_seqlens_k)
+            if deterministic:
+                if not can_chunk:
+                    dk_unfused_part = _alloc_det_part(dk_sq, det_num_workers_dk)
+                _sparse_mla_dk(
+                    ds_c, idx_c, q_c, dk_unfused_part, cu_seqlens_q_c, cu_seqlens_k,
+                    deterministic=True,
+                )
+                if not can_chunk:
+                    if det_num_workers_dk > 1:
+                        _sparse_mla_det_reduce(dk_unfused_part, dk_sq, accumulate=prealloc_dk)
+                    dk_unfused_part = None
+            else:
+                _sparse_mla_dk(ds_c, idx_c, q_c, dk_sq, cu_seqlens_q_c, cu_seqlens_k)
+
+    if deterministic and can_chunk:
+        _sparse_mla_det_reduce(dv_accum_buf, dv, accumulate=prealloc_dv)
+        if fuse_dk_rope:
+            _sparse_mla_det_reduce(dk_fused_buf, dk, accumulate=prealloc_dk)
+        if dk_unfused_part is not None and det_num_workers_dk > 1:
+            _sparse_mla_det_reduce(dk_unfused_part, dk_sq, accumulate=prealloc_dk)
 
     # return dk, dv in float32: all-reduce across sequence-parallel ranks must happen
     # before downcasting to avoid rounding error during inter-rank grad accumulation
@@ -3416,12 +3576,14 @@ def _compile_sparse_mla_dk(
     head_dim: int,
     topk: int,
     varlen: bool,
+    deterministic: bool = False,
 ):
     kernel = dKGemmKernel(
         topk,
         nheads,
         head_dim,
         varlen,
+        deterministic=deterministic,
     )
     # Check if configuration can be implemented
     kernel.check_can_implement()
@@ -3435,11 +3597,12 @@ def _compile_sparse_mla_dk(
     seqlen_k_fake = sym()
     total_q_fake = (batch_fake, seqlen_q_fake) if not varlen else (sym(),)
     total_k_fake = (batch_fake, seqlen_k_fake) if not varlen else (sym(),)
+    dk_shape = (sym(), *total_k_fake, head_dim) if deterministic else (*total_k_fake, head_dim)
 
     mdS = fake_tensor(dtype, (*total_q_fake, nheads, topk), divisibility=div)
     mI = fake_tensor(Int32, (*total_q_fake, topk), divisibility=div)
     mQ = fake_tensor(dtype, (*total_q_fake, nheads, head_dim), divisibility=div)
-    mdK = fake_tensor(dtype_acc, (*total_k_fake, head_dim), divisibility=div)
+    mdK = fake_tensor(dtype_acc, dk_shape, divisibility=div)
     mCuSeqlensQ = fake_tensor(Int32, (batchp1_fake,), divisibility=1) if varlen else None
     mCuSeqlensK = fake_tensor(Int32, (batchp1_fake,), divisibility=1) if varlen else None
     
@@ -3463,6 +3626,8 @@ def _sparse_mla_dk(
     dk: torch.Tensor,
     cu_seqlens_q: Optional[torch.Tensor],
     cu_seqlens_k: Optional[torch.Tensor],
+    *,
+    deterministic: bool = False,
 ):
     """Compute dKaccum = scatter(dS'^T @ Q, I).
 
@@ -3470,7 +3635,7 @@ def _sparse_mla_dk(
       dS:          (*total_q, heads, topk), bf16
       index_topk:  (*total_q, topk), int32
       Q:           (*total_q, heads, dim), bf16
-      dK:          (*total_q, dim), fp32
+      dK:          (*total_k, dim) or (num_workers, *total_k, dim) if deterministic, fp32
       cuSeqlensQ:  (batch + 1,), int32, omit for non-varlen
       cuSeqlensK:  (batch + 1,), int32, omit for non-varlen
 
@@ -3490,7 +3655,7 @@ def _sparse_mla_dk(
     head_dim = q.shape[-1] if q is not None else 0
 
     compile_key = (
-        dtype_cute, dtype_acc_cute, nheads, head_dim, topk, varlen,
+        dtype_cute, dtype_acc_cute, nheads, head_dim, topk, varlen, deterministic,
     )
 
     if compile_key not in _sparse_mla_dk.compile_cache:

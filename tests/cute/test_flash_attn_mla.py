@@ -2511,7 +2511,7 @@ def test_flash_attn_mla_sparse_bwd_token_chunk_varlen(nheads, shared_kv, recompu
 @pytest.mark.parametrize("deterministic", [False, True])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_mla_sparse_bwd_deterministic(varlen, deterministic):
-    """Public autograd must reject unsupported deterministic sparse-MLA backward."""
+    """Public autograd supports non-deterministic and deterministic sparse-MLA backward."""
     if not IS_SM100:
         pytest.skip()
     torch.random.manual_seed(0)
@@ -2536,13 +2536,6 @@ def test_flash_attn_mla_sparse_bwd_deterministic(varlen, deterministic):
             pack_gqa=True, deterministic=deterministic,
         )
     g = torch.randn_like(out)
-    if deterministic:
-        with pytest.raises(
-            AssertionError, match="^sparse MLA bwd: deterministic mode not yet supported$"
-        ):
-            torch.autograd.grad(out, (q, k, v, qv), g)
-        return
-
     grads = torch.autograd.grad(out, (q, k, v, qv), g)
     if is_fake_mode():
         return
