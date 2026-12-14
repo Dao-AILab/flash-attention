@@ -985,6 +985,8 @@ def _flash_attn_fwd(
     use_swapab = mla_kernel is None and config.use_swapab
     use_hd512 = arch // 10 in [10, 11] and qv is None and head_dim == 512 and head_dim_v == 512
     if use_hd512:
+        if requires_grad:
+            raise ValueError("SM100 hd512 backward is not supported yet (forward-only)")
         if softcap is not None or score_mod is not None:
             raise ValueError("SM100 hd512 does not yet support score_mod or softcap")
         if local:

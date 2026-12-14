@@ -883,3 +883,21 @@ def test_hd512_varlen_ignores_unused_v_rows(poison, layout, seqlen_q, num_splits
         _check(results[:1], q[:1], k[:1], v[:1], lens_q[:1], lens_k[:1])
     else:
         _check(results, q, k, v, lens_q, lens_k)
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_requires_grad_rejected():
+    """SM100 hd512 is forward-only and must reject requires_grad inputs cleanly."""
+    q = torch.randn(1, 64, 8, 512, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
+    k = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="backward"):
+        flash_attn_func(q, k, v)
+
+    cu = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
+    q_v = q.squeeze(0).detach().requires_grad_(True)
+    with pytest.raises(ValueError, match="backward"):
+        flash_attn_varlen_func(
+            q_v, k.squeeze(0), v.squeeze(0), cu_seqlens_q=cu, cu_seqlens_k=cu,
+            max_seqlen_q=64, max_seqlen_k=64,
+        )
