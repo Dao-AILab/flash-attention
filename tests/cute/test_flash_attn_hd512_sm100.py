@@ -1,10 +1,16 @@
 # Copyright (c) 2026, FlashAttention contributors.
+import itertools
 import math
+import os
 
 import pytest
 import torch
 
+from flash_attn.cute import interface as fa_interface
 from flash_attn.cute.interface import flash_attn_func, flash_attn_varlen_func
+from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
+
+USE_FAKE_TENSOR = os.environ.get("FLASH_ATTENTION_FAKE_TENSOR") == "1"
 
 if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (
     10,
@@ -639,3 +645,143 @@ def test_hd512_unsupported_score_mod_and_local_guards():
         flash_attn_func(q, k, v, window_size=(64, 0))
     with pytest.raises(ValueError, match="score_mod"):
         flash_attn_func(q, k, v, score_mod=lambda s, b, h, q_i, k_i, seq, aux: s)
+
+
+# ---- Checks against an fp32 reference on peaked logits ----
+#
+# Every query strongly prefers one random key, so a single missing, extra or misplaced key changes
+# O well above the tolerance (with flat random logits, dropping a whole KV block can pass). Errors
+# are relative to the largest reference output. Each case also asserts which kernel ran.
+
+
+def _cu(lens):
+    return _i32(list(itertools.accumulate(lens, initial=0)))
+
+
+def _i32(xs):
+    return torch.tensor(xs, dtype=torch.int32, device="cuda")
+
+
+def _peaked_inputs(lens_q, lens_k, heads, heads_kv, dtype=torch.bfloat16):
+    """Padded (b, s, h, 512) Q, K, V whose rows past each length hold finite values."""
+    torch.manual_seed(5)
+    b, s_q, s_k, g = len(lens_q), max(lens_q), max(lens_k), heads // heads_kv
+    q = torch.randn(b, s_q, heads, 512, device="cuda")
+    k = torch.randn(b, s_k, heads_kv, 512, device="cuda")
+    v = torch.randn(b, s_k, heads_kv, 512, device="cuda")
+    if not is_fake_mode():
+        for i in range(b):
+            target = torch.randint(0, max(lens_k[i], 1), (s_q, heads), device="cuda")
+            for h in range(heads):
+                q[i, :, h] = 0.35 * k[i, target[:, h], h // g] + 0.5 * q[i, :, h]
+    return q.to(dtype), k.to(dtype), v.to(dtype)
+
+
+def _ref(q, k, v, causal=False, sink=None):
+    """(O, LSE) of one sequence, (s_q, h, d) and (h, s_q); rows without a visible key give 0 / -inf."""
+    s_q, heads, d = q.shape
+    s_k, g = k.shape[0], heads // k.shape[1]
+    s = torch.einsum("qhd,khd->hqk", q.float(), k.float().repeat_interleave(g, 1)) * d**-0.5
+    if causal:
+        limit = torch.arange(s_q, device=q.device)[:, None] + s_k - s_q
+        s = s.masked_fill(torch.arange(s_k, device=q.device)[None] > limit, -math.inf)
+    if sink is not None:
+        s = torch.cat([s, sink[:, None, None].expand(heads, s_q, 1)], -1)
+    if s.shape[-1] == 0:
+        return torch.zeros_like(q, dtype=torch.float32), torch.full((heads, s_q), -math.inf, device=q.device)
+    p = torch.softmax(s, -1).nan_to_num(0.0)[..., :s_k]
+    return torch.einsum("hqk,khd->qhd", p, v.float().repeat_interleave(g, 1)), torch.logsumexp(s, -1)
+
+
+def _call(q, k, v, lens_q, lens_k, layout, **kw):
+    """Run one layout. Returns per-sequence [(O, LSE)] (None in the compile pass) and the config."""
+    configs, select = [], fa_interface._get_fwd_config
+
+    def spy(*args, **kwargs):
+        result = select(*args, **kwargs)
+        configs.append(result[0])
+        return result
+
+    cat = lambda x, lens: torch.cat([x[i, :n] for i, n in enumerate(lens)])
+    fa_interface._get_fwd_config = spy
+    try:
+        if layout == "dense":
+            out, lse = flash_attn_func(q, k, v, return_lse=True, **kw)
+        else:
+            hints = {"max_seqlen_q": max(lens_q), "max_seqlen_k": k.shape[1]}
+            if layout == "seqused":
+                args, hints = (q, k, v), {"seqused_q": _i32(lens_q), "seqused_k": _i32(lens_k)}
+            elif layout == "cu":
+                args = (cat(q, lens_q), cat(k, lens_k), cat(v, lens_k))
+                hints.update(cu_seqlens_q=_cu(lens_q), cu_seqlens_k=_cu(lens_k))
+            else:  # packed Q; K/V sequences own k.shape[1] rows each and use lens_k of them
+                args = (cat(q, lens_q), k.flatten(0, 1), v.flatten(0, 1))
+                hints.update(
+                    cu_seqlens_q=_cu(lens_q),
+                    cu_seqlens_k=_cu([k.shape[1]] * len(lens_k)),
+                    seqused_k=_i32(lens_k),
+                )
+            out, lse = flash_attn_varlen_func(*args, return_lse=True, **hints, **kw)
+    finally:
+        fa_interface._get_fwd_config = select
+    if is_fake_mode():
+        return None, configs[-1]
+    if out.ndim == 4:
+        return [(out[i, :n], lse[i, :, :n]) for i, n in enumerate(lens_q)], configs[-1]
+    starts = [0]
+    for n in lens_q:
+        starts.append(starts[-1] + n)
+    return [(out[a:b], lse[:, a:b]) for a, b in itertools.pairwise(starts)], configs[-1]
+
+
+def _check(results, q, k, v, lens_q, lens_k, causal=False, sink=None):
+    for i, (out, lse) in enumerate(results):
+        o_ref, l_ref = _ref(q[i, : lens_q[i]], k[i, : lens_k[i]], v[i, : lens_k[i]], causal, sink)
+        assert not out.isnan().any(), f"sequence {i}: NaN in O"
+        err = (out.float() - o_ref).abs().max() / o_ref.abs().max().clamp_min(1e-6)
+        assert err.item() < 0.02, f"sequence {i}: O relative error {err.item():.2e}"
+        empty = torch.isneginf(l_ref)
+        assert torch.equal(torch.isneginf(lse), empty), f"sequence {i}: rows without keys"
+        assert (lse - l_ref)[~empty].abs().max().item() < 1e-3 if (~empty).any() else True
+
+
+def _num_m_blocks(config, lens_q, ratio):
+    rows = max(lens_q) * (ratio if config.pack_gqa else 1)
+    return -(-rows // config.tile_m)
+
+
+@pytest.mark.parametrize("heads,heads_kv", [(8, 8), (6, 2), (8, 1), (16, 2)])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_1cta_several_m_blocks(heads, heads_kv, causal, dtype):
+    """1CTA kernel with several M blocks, packed and unpacked heads (split-KV prefill)."""
+    lens_q, lens_k = [200, 200], [333, 333]
+    q, k, v = _peaked_inputs(lens_q, lens_k, heads, heads_kv, dtype)
+    results, config = _call(q, k, v, lens_q, lens_k, "dense", causal=causal, num_splits=3)
+    assert not config.use_2cta_instrs
+    assert _num_m_blocks(config, lens_q, heads // heads_kv) > 1
+    assert config.pack_gqa == (heads // heads_kv == 8)
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal)
+
+
+@pytest.mark.parametrize("heads,heads_kv", [(8, 8), (6, 2), (16, 2)])
+@pytest.mark.parametrize("layout", ["cu", "seqused"])
+@pytest.mark.parametrize("num_splits", [1, 3])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_varlen_out_and_lse(heads, heads_kv, layout, num_splits):
+    """Varlen O and LSE on both kernels. Sequence 0 ends early in its tile: without packed heads, a
+    full-tile O store would overwrite the next sequence (a race, hence the repeats)."""
+    lens_q, lens_k = [37, 129, 1, 200], [100, 300, 64, 200]
+    q, k, v = _peaked_inputs(lens_q, lens_k, heads, heads_kv)
+    runs = [
+        _call(q, k, v, lens_q, lens_k, layout, causal=True, num_splits=num_splits)
+        for _ in range(3)
+    ]
+    assert all(config.use_2cta_instrs == (num_splits == 1) for _, config in runs)
+    if is_fake_mode():
+        return
+    for results, _ in runs:
+        _check(results, q, k, v, lens_q, lens_k, causal=True)
