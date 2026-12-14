@@ -56,12 +56,14 @@ from flash_attn.cute.block_sparse_utils import (
 )
 
 
-def _packed_q_tma_row_dimensions(tensors):
-    """Find descriptor dimensions that map one-to-one to the packed token axis."""
+def _tma_row_dimensions(tensors_and_token_modes):
+    """Find descriptor dimensions that map one-to-one to the token axes."""
     dimensions = []
-    for tensor, rows_mode in zip(tensors, (0, 1, 1, 0)):
+    for tensor, token_mode in tensors_and_token_modes:
         strides = tensor.stride
-        token_stride = strides[rows_mode][1]
+        token_stride = strides
+        for mode_idx in token_mode:
+            token_stride = token_stride[mode_idx]
         if (
             not isinstance(token_stride, cute.ScaledBasis)
             or not token_stride.is_static()
@@ -2594,16 +2596,12 @@ class FlashAttentionBackwardSm100:
         q_tma_row_dimensions = None
         if const_expr(
             self.ragged_q_tma
+            and self.pack_gqa
             and self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED
-            and self.is_causal
-            and not self.is_local
-            and not self.use_block_sparsity
-            and self.pack_factor == 4
-            and self.tile_hdim == 128
-            and self.tile_hdimv == 128
-            and self.q_dtype == cutlass.BFloat16
         ):
-            q_tma_row_dimensions = _packed_q_tma_row_dimensions((mQ, mdO, mQt, mdOt))
+            q_tma_row_dimensions = _tma_row_dimensions(
+                ((mQ, (0, 1)), (mdO, (1, 1)), (mQt, (1, 1)), (mdOt, (0, 1)))
+            )
         kv_desc_ptrs = (None, None, None)
         q_desc_ptrs = (None, None, None, None)
         if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
