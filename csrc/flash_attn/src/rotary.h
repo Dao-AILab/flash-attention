@@ -52,9 +52,12 @@ __forceinline__ __device__ void copy_rotary_interleaved(Tensor<Engine0, Layout0>
                     if (get<1>(identity_MN(0, 0, k)) < rotary_dim) {
                         cute::copy(Cos(_, m, k), rCos(_, m, k));
                         cute::copy(Sin(_, m, k), rSin(_, m, k));
-                        Tensor S_fp32 = convert_type<float>(rS(_, m, k));
-                        Tensor cos_fp32 = convert_type<float>(rCos(_, m, k));
-                        Tensor sin_fp32 = convert_type<float>(rSin(_, m, k));
+                        Tensor S_fp32 = make_tensor_like<float>(rS(_, m, k));
+                        convert_type_out(rS(_, m, k), S_fp32);
+                        Tensor cos_fp32 = make_tensor_like<float>(rCos(_, m, k));
+                        convert_type_out(rCos(_, m, k), cos_fp32);
+                        Tensor sin_fp32 = make_tensor_like<float>(rSin(_, m, k));
+                        convert_type_out(rSin(_, m, k), sin_fp32);
                         #pragma unroll
                         for (int i = 0; i < size<0>(rS) / 2; ++i) {
                             float real = S_fp32(2 * i) * cos_fp32(i) - S_fp32(2 * i + 1) * sin_fp32(i);
@@ -62,12 +65,7 @@ __forceinline__ __device__ void copy_rotary_interleaved(Tensor<Engine0, Layout0>
                             S_fp32(2 * i) = real;
                             S_fp32(2 * i + 1) = imag;
                         }
-                        // Idk but I need to copy for the convert_type to work
-                        Tensor S_fp32_copy = make_fragment_like(S_fp32);
-                        cute::copy(S_fp32, S_fp32_copy);
-                        using T = typename Engine0::value_type;
-                        Tensor S_og_type = convert_type<T>(S_fp32_copy);
-                        cute::copy(S_og_type, rS(_, m, k));
+                        convert_type_out(S_fp32, rS(_, m, k));
                     }
                     cute::copy(rS(_, m, k), D(_, m, k));
                 } else if (Clear_OOB_K) {
@@ -123,20 +121,19 @@ __forceinline__ __device__ void copy_rotary_contiguous(Tensor<Engine0, Layout0> 
                         cute::copy(gCos, rCos(_, m, k));
                         cute::copy(gSin, rSin(_, m, k));
                         // if (cute::thread0()) { print_tensor(rCos(_, m, k)); print_tensor(rSin(_, m, k)); }
-                        Tensor S_fp32 = convert_type<float>(rS(_, m, k));
-                        Tensor S_other_fp32 = convert_type<float>(rS_other);
-                        Tensor cos_fp32 = convert_type<float>(rCos(_, m, k));
-                        Tensor sin_fp32 = convert_type<float>(rSin(_, m, k));
+                        Tensor S_fp32 = make_tensor_like<float>(rS(_, m, k));
+                        convert_type_out(rS(_, m, k), S_fp32);
+                        Tensor S_other_fp32 = make_tensor_like<float>(rS_other);
+                        convert_type_out(rS_other, S_other_fp32);
+                        Tensor cos_fp32 = make_tensor_like<float>(rCos(_, m, k));
+                        convert_type_out(rCos(_, m, k), cos_fp32);
+                        Tensor sin_fp32 = make_tensor_like<float>(rSin(_, m, k));
+                        convert_type_out(rSin(_, m, k), sin_fp32);
                         #pragma unroll
                         for (int i = 0; i < size<0>(rS); ++i) {
                             S_fp32(i) = S_fp32(i) * cos_fp32(i) + S_other_fp32(i) * (is_left ? -sin_fp32(i) : sin_fp32(i));
                         }
-                        // Idk but I need to copy for the convert_type to work
-                        Tensor S_fp32_copy = make_fragment_like(S_fp32);
-                        cute::copy(S_fp32, S_fp32_copy);
-                        using T = typename Engine0::value_type;
-                        Tensor S_og_type = convert_type<T>(S_fp32_copy);
-                        cute::copy(S_og_type, rS(_, m, k));
+                        convert_type_out(S_fp32, rS(_, m, k));
                         // if (cute::thread0()) { print_tensor(rS(_, m, k)); }
                     }
                     cute::copy(rS(_, m, k), D(_, m, k));

@@ -238,6 +238,21 @@ __forceinline__ __device__ auto convert_type(Tensor<Engine, Layout> const &tenso
     return out;
 }
 
+// Converts tensor into out, a register tensor the caller allocated with the same number of elements.
+template <typename Engine, typename Layout, typename TensorOut>
+__forceinline__ __device__ void convert_type_out(Tensor<Engine, Layout> const &tensor, TensorOut &&out) {
+    using From_type = typename Engine::value_type;
+    using To_type = typename cute::remove_cvref_t<TensorOut>::value_type;
+    constexpr int FragmentSize = sizeof(From_type) > sizeof(To_type) ? sizeof(From_type) / sizeof(To_type) : sizeof(To_type) / sizeof(From_type);
+    static_assert(decltype(size(tensor))::value % FragmentSize == 0, "Fragment size does not vectorize properly");
+    Tensor frag = recast<cutlass::Array<From_type, FragmentSize> const>(tensor);
+    Tensor out_frg = recast<cutlass::Array<To_type, FragmentSize>>(out);
+    static_assert(decltype(size(frag))::value == decltype(size(out_frg))::value);
+    cutlass::NumericArrayConverter<To_type, From_type, FragmentSize> convert_op;
+    #pragma unroll
+    for (int i = 0; i < size(frag); ++i) { out_frg(i) = convert_op(frag(i)); }
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename Engine, typename Layout>
