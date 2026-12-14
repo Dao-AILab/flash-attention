@@ -858,3 +858,24 @@ def test_hd512_caller_scheduler_metadata(num_splits):
     if is_fake_mode():
         return
     _check(results, q, k, v, lens_q, lens_k, causal=True)
+
+
+@pytest.mark.xfail(
+    not USE_FAKE_TENSOR, strict=True,
+    reason="hd512 loads V rows past the sequence end with TMA, and P = 0 times NaN is NaN",
+)
+@pytest.mark.parametrize("poison", [math.nan, math.inf], ids=["nan", "inf"])
+@pytest.mark.parametrize("seqlen_q,num_splits", [(1, 1), (1, 4), (130, 1)])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_varlen_ignores_unused_v_rows(poison, seqlen_q, num_splits):
+    """Varlen KV: V rows past seqused_k must not reach O, as at the other head dims."""
+    lens_q, lens_k = [seqlen_q] * 2, [197, 330]
+    q, k, v = _peaked_inputs(lens_q, lens_k, 16, 2)
+    v_bad = v.clone()
+    if not is_fake_mode():
+        for i, n in enumerate(lens_k):
+            v_bad[i, n:] = poison
+    results, _ = _call(q, k, v_bad, lens_q, lens_k, "packed_q_used_k", num_splits=num_splits)
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k)
