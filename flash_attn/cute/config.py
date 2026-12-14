@@ -3327,14 +3327,15 @@ def can_fold_LSE_dPsum(
     )
 
 
-def sm90_bwd_dQacc_use_TMA(tile_hdim: int, deterministic: bool, use_block_sparsity: bool) -> bool:
+def sm90_bwd_dQacc_use_TMA(tile_hdim: int, use_block_sparsity: bool) -> bool:
     """Whether the SM90 backward stages dQ in smem for a bulk reduce-add by the dQ store warp.
 
     As in C++ FA3 (dQacc_use_TMA), hdim 256 instead reduces dQ from registers with
-    red.global.add, which frees the 64 KB staging buffer for a larger KV tile. The
-    semaphore-ordered deterministic and the block-sparse dQ stores need the staging buffer.
+    red.global.add, which frees the 64 KB staging buffer for a larger KV tile. In deterministic
+    mode the dQ store warp still takes and releases the semaphore around those reduces. The
+    block-sparse dQ store needs the staging buffer.
     """
-    return tile_hdim < 256 or deterministic or use_block_sparsity
+    return tile_hdim < 256 or use_block_sparsity
 
 
 # fmt: off
@@ -3344,7 +3345,6 @@ def select_sm90_bwd_tile(
     causal: bool,
     local: bool,
     sparse_block_size_q: int | None,
-    deterministic: bool = False,
 ) -> dict:
     """Return the SM90 backward tile and MMA fields of BwdConfig.
 
@@ -3380,15 +3380,6 @@ def select_sm90_bwd_tile(
             tile_m=64, tile_n=64,
             num_stages_Q=1, num_stages_dO=1, num_stages_PdS=1,
             SdP_swapAB=False, dKV_swapAB=False, dQ_swapAB=False,
-            AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
-        )
-    if deterministic:
-        # The smem dQaccum staging buffer (64 KB) leaves no room for the C++ FA3 tile;
-        # 64x48 is the largest tile_n that fits a 2-stage Q pipeline.
-        return dict(
-            tile_m=64, tile_n=48,
-            num_stages_Q=2, num_stages_dO=1, num_stages_PdS=1,
-            SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
             AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
         )
     # C++ FA3: 64x80 (1, 1, false, true, true, 2, 1, 1, 1), dQ reduced from registers.
@@ -3520,7 +3511,6 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                     inputs.causal,
                     inputs.local,
                     bwd_sparse_q_block_size(inputs),
-                    deterministic=inputs.deterministic,
                 ),
                 num_threads=3 * 128,
                 V_in_regs=inputs.requested_V_in_regs,
@@ -3671,9 +3661,7 @@ def sm90_bwd_smem_bytes(
         and config.SdP_swapAB
         and not config.dKV_swapAB
     )
-    dQacc_use_TMA = sm90_bwd_dQacc_use_TMA(
-        tile_hdim, inputs.deterministic, inputs.use_block_sparsity
-    )
+    dQacc_use_TMA = sm90_bwd_dQacc_use_TMA(tile_hdim, inputs.use_block_sparsity)
     buffers = (  # (bytes, alignment)
         (8 * 2 * (Q_stage + dO_stage), 8),  # Q / dO mbarriers
         (4 * stat_rows * Q_stage, 128),  # sLSE

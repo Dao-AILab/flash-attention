@@ -442,9 +442,7 @@ class FlashAttentionBackwardSm90:
         self.num_producer_threads = 32
 
         self.use_block_sparsity = cutlass.const_expr(blocksparse_tensors is not None)
-        self.dQacc_use_TMA = sm90_bwd_dQacc_use_TMA(
-            self.tile_hdim, self.deterministic, self.use_block_sparsity
-        )
+        self.dQacc_use_TMA = sm90_bwd_dQacc_use_TMA(self.tile_hdim, self.use_block_sparsity)
         # Without the smem staging, compute dQ in two halves of hdim (one M atom per warp group
         # each) and reduce the first while the second runs, as C++ FA3 does (Slice_dQKV_Mma):
         # half the dQ accumulator registers are live at a time.
@@ -829,7 +827,7 @@ class FlashAttentionBackwardSm90:
                     blocksparse_tensors,
                     qhead_per_kvhead_divmod,
                 )
-            if const_expr(self.dQacc_use_TMA) and warp_idx == 1:
+            if const_expr(self.dQacc_use_TMA or self.deterministic) and warp_idx == 1:
                 self.dQaccum_store(
                     mdQaccum,
                     sdQaccum,
@@ -1777,11 +1775,24 @@ class FlashAttentionBackwardSm90:
                 )
             else:
                 tdQgdQaccum_cur = tdQgdQaccum[None, None, None, m_block]
+                if const_expr(self.deterministic):
+                    # Hold dQ in registers until dQaccum_store has this m_block's semaphore
+                    cute.arch.barrier(
+                        barrier_id=int(NamedBarrierBwd.dQEmptyWG0) + warp_group_idx,
+                        number_of_threads=self.num_threads_per_warp_group + cute.arch.WARP_SIZE,
+                    )
                 self.dQaccum_red_add(acc_dQ, tdQgdQaccum_cur, 0)
                 if const_expr(self.slice_dQ_mma):
                     # (6b) [GEMM 4] second half of dQ, after dK and the first half
                     mma_dsk_fn_half1(acc_dQ, A_idx=smem_idx_PdS, wg_wait=0)
                     self.dQaccum_red_add(acc_dQ, tdQgdQaccum_cur, 1)
+                if const_expr(self.deterministic):
+                    # dQaccum_store releases the semaphore after this barrier, which orders these
+                    # reduces before the release.
+                    cute.arch.barrier(
+                        barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
+                        number_of_threads=self.num_threads_per_warp_group + cute.arch.WARP_SIZE,
+                    )
 
             warpgroup.wait_group(0)
             pipeline_Q.consumer_release(consumer_state_Q)
@@ -1989,7 +2000,7 @@ class FlashAttentionBackwardSm90:
     def dQaccum_store(
         self,
         mdQaccum: cute.Tensor,
-        sdQaccum: cute.Tensor,
+        sdQaccum: Optional[cute.Tensor],
         block_info: BlockInfo,
         TileSchedulerCls: cutlass.Constexpr[Callable],
         SeqlenInfoCls: cutlass.Constexpr[Callable],
@@ -2036,7 +2047,10 @@ class FlashAttentionBackwardSm90:
                         m_block = m_block_min + iter_idx
                         m_block_safe = m_block
 
-                        num_dQ_chunks = self.num_wg_dQ
+                        # Without the smem staging there is no buffer to hand back and no bulk
+                        # reduce: the MMA warps wait on dQEmpty for the semaphore and reduce dQ
+                        # from registers.
+                        num_dQ_chunks = self.num_wg_dQ if const_expr(self.dQacc_use_TMA) else 0
                         for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
                             if const_expr(not self.deterministic):
                                 # If deterministic, we already waited at the end of the prev iter
@@ -2065,6 +2079,14 @@ class FlashAttentionBackwardSm90:
                                 lock_value,
                             )
 
+                        if const_expr(not self.dQacc_use_TMA):
+                            for warp_group_idx in cutlass.range_constexpr(self.num_wg_dQ):
+                                cute.arch.barrier_arrive(
+                                    barrier_id=int(NamedBarrierBwd.dQEmptyWG0) + warp_group_idx,
+                                    number_of_threads=self.num_threads_per_warp_group
+                                    + cute.arch.WARP_SIZE,
+                                )
+
                         for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
                             cute.arch.barrier(
                                 barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
@@ -2081,7 +2103,15 @@ class FlashAttentionBackwardSm90:
 
                         # Semaphore release: signal that this n_block is done with this m_block
                         if const_expr(self.deterministic):
-                            cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
+                            if const_expr(self.dQacc_use_TMA):
+                                cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
+                            else:
+                                for warp_group_idx in cutlass.range_constexpr(self.num_wg_dQ):
+                                    cute.arch.barrier(
+                                        barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
+                                        number_of_threads=self.num_threads_per_warp_group
+                                        + cute.arch.WARP_SIZE,
+                                    )
                             barrier.arrive_inc(
                                 mdQ_semaphore_cur[(m_block_safe, None)].iterator,
                                 warp_local_tidx,
