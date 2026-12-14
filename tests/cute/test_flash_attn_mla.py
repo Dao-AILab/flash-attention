@@ -2507,6 +2507,52 @@ def test_flash_attn_mla_sparse_bwd_token_chunk_varlen(nheads, shared_kv, recompu
         check_tensor_vs_ref(name, a, r, p_)
 
 
+@pytest.mark.parametrize("varlen", [False, True], ids=["fixed", "varlen"])
+@pytest.mark.parametrize("deterministic", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_sparse_bwd_deterministic(varlen, deterministic):
+    """Public autograd must reject unsupported deterministic sparse-MLA backward."""
+    if not IS_SM100:
+        pytest.skip()
+    torch.random.manual_seed(0)
+    device, dtype = "cuda", torch.bfloat16
+    seqlen_q, seqlen_k, nheads = 1, 128, 24
+    q = torch.randn(seqlen_q, nheads, 64, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(seqlen_k, 1, 64, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(seqlen_k, 1, 512, device=device, dtype=dtype, requires_grad=True)
+    qv = torch.randn(seqlen_q, nheads, 512, device=device, dtype=dtype, requires_grad=True)
+    indices = torch.arange(seqlen_k, device=device, dtype=torch.int32)[None]
+    if varlen:
+        out, _ = flash_attn_varlen_func(
+            q, k, v, qv=qv, gather_kv_indices=indices,
+            cu_seqlens_q=torch.tensor([0, seqlen_q], device=device, dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, seqlen_k], device=device, dtype=torch.int32),
+            max_seqlen_q=seqlen_q, max_seqlen_k=seqlen_k,
+            pack_gqa=True, deterministic=deterministic,
+        )
+    else:
+        out, _ = flash_attn_func(
+            q[None], k[None], v[None], qv=qv[None], gather_kv_indices=indices[None],
+            pack_gqa=True, deterministic=deterministic,
+        )
+    g = torch.randn_like(out)
+    if deterministic:
+        with pytest.raises(
+            AssertionError, match="^sparse MLA bwd: deterministic mode not yet supported$"
+        ):
+            torch.autograd.grad(out, (q, k, v, qv), g)
+        return
+
+    grads = torch.autograd.grad(out, (q, k, v, qv), g)
+    if is_fake_mode():
+        return
+
+    assert torch.isfinite(out).all()
+    for grad in grads:
+        assert torch.isfinite(grad).all()
+        assert (grad != 0).any()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("recompute_p", [False, True])
 @pytest.mark.parametrize("varlen", [False, True])

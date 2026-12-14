@@ -562,6 +562,10 @@ class FlashAttentionBackwardSm90:
             is_persistent=False,
             lpt=self.spt,
             head_swizzle=self.deterministic,
+            # As in the forward, sections sized for the full 50 MB L2 thrash it on H100 (up to 40%
+            # slower deterministic backward at some head dims); 16 MB measured best across head
+            # dims and seqlens.
+            l2_size_bytes=16 * 1024 * 1024,
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
         )
 
