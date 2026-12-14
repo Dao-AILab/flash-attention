@@ -1154,7 +1154,11 @@ def _flash_attn_fwd(
             **(SWAPAB.split_policy(head_dim) if use_swapab else {}),
         )
 
-    has_scheduler_metadata = scheduler_metadata is not None and not disable_scheduler_metadata
+    # The hd512 kernels run num_splits splits of every tile in batch order, so the combine must not
+    # see a caller's per-batch split counts or batch order.
+    has_scheduler_metadata = (
+        scheduler_metadata is not None and not disable_scheduler_metadata and not use_hd512
+    )
     if has_scheduler_metadata:
         num_m_blocks = scheduler_metadata.num_m_blocks_ptr
         num_splits_dynamic = scheduler_metadata.num_splits_dynamic_ptr

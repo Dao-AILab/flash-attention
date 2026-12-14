@@ -839,3 +839,22 @@ def test_hd512_rows_without_keys_ignore_nan_v():
     if is_fake_mode():
         return
     assert (out[:, :4] == 0).all()
+
+
+@pytest.mark.parametrize("num_splits", [1, 4])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_caller_scheduler_metadata(num_splits):
+    """Caller metadata carries per-batch split counts. The hd512 kernels run num_splits splits for
+    every sequence, and the combine must merge all of them."""
+    lens_q, lens_k = [37, 129, 1, 200], [100, 300, 64, 900]
+    q, k, v = _peaked_inputs(lens_q, lens_k, 16, 2)
+    metadata = fa_interface.get_scheduler_metadata(
+        max_seqlen_q=max(lens_q), max_seqlen_k=max(lens_k), nheads=16, nheads_kv=2, headdim=512,
+        num_splits=num_splits, causal=True, cu_seqlens_q=_cu(lens_q), cu_seqlens_k=_cu(lens_k),
+    )
+    results, _ = _call(
+        q, k, v, lens_q, lens_k, "cu", causal=True, num_splits=num_splits, scheduler_metadata=metadata
+    )
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal=True)
