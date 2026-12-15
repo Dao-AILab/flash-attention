@@ -347,6 +347,40 @@ def check_varlen_vs_torch_flash(
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="SM100 short packed GQA",
+)
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("kv_heads", [2, 4, 8])
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
+def test_short_varlen_gqa_backward(causal, kv_heads):
+    torch.manual_seed(37)
+    # Include empty sequences and unequal query/key lengths.
+    cq = _padded_cu_seqlens([1, 0, 63, 32] * 4, 16)
+    ck = _padded_cu_seqlens([9, 0, 64, 48] * 4, 16)
+    q, k, v, dout = [
+        torch.randn(n, h, 128, device="cuda", dtype=torch.bfloat16)
+        for n, h in [(384, 16), (484, kv_heads), (484, kv_heads), (384, 16)]
+    ]
+
+    def step(bound):
+        inputs = [x.detach().requires_grad_() for x in (q, k, v)]
+        out, _ = flash_attn_varlen_func(
+            *inputs, cu_seqlens_q=cq, cu_seqlens_k=ck,
+            max_seqlen_q=64, max_seqlen_k=bound, causal=causal, deterministic=True,
+        )
+        return torch.autograd.grad(out, inputs, dout)
+
+    reference = step(129)
+    actual = step(64)
+    if is_fake_mode():
+        return
+    for x, y, repeated in zip(actual, reference, step(64)):
+        torch.testing.assert_close(x, y, rtol=0.015, atol=0.015)
+        assert torch.equal(x, repeated)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="SM100 short packed MHA",
 )
 @pytest.mark.parametrize("causal", [False, True])
