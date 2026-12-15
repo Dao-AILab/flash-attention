@@ -273,6 +273,8 @@ class TileSchedulerArguments(ParamsBase):
     # their L2 sections using the combined Q, dO, and dQaccum memory footprint of all
     # qhead_fold query heads; the backward passes seqlen_k as unpacked Q rows for that.
     qhead_fold: cutlass.Constexpr[int] = 1
+    # One tile per (sequence, head), including slots for empty sequences.
+    direct_packed: cutlass.Constexpr[bool] = False
 
 
 class SingleTileScheduler:
@@ -1305,6 +1307,7 @@ class SingleTileVarlenScheduler:
         total_q: Int32
         scheduling_mode: cutlass.Constexpr[SchedulingMode]
         decoder: VarlenDecoder
+        direct_packed: cutlass.Constexpr[bool] = False
 
         @staticmethod
         @cute.jit
@@ -1322,6 +1325,10 @@ class SingleTileVarlenScheduler:
                 "At least one of mCuSeqlensQ or mSeqUsedQ must be provided"
             )
             assert args.cluster_shape_mn[1] == 1, "Only cluster_shape_mn[1] == 1 is supported"
+            if const_expr(args.direct_packed):
+                assert scheduling_mode == SchedulingMode.STATIC and args.cluster_shape_mn[0] == 1
+                assert args.mCuSeqlensQ is not None and args.mSeqUsedQ is None
+                assert not args.is_split_kv
             decoder = VarlenDecoder.create(
                 args,
                 fold_splits_into_scan=False,
@@ -1335,6 +1342,7 @@ class SingleTileVarlenScheduler:
                 total_q=args.total_q,
                 scheduling_mode=scheduling_mode,
                 decoder=decoder,
+                direct_packed=args.direct_packed,
             )
 
     def __init__(
@@ -1405,6 +1413,8 @@ class SingleTileVarlenScheduler:
         ip=None,
     ) -> Tuple[Int32, Int32, Int32]:
         d = params.decoder
+        if params.direct_packed:
+            return (d.num_batch, d.num_head, Int32(1))
         total_blocks_max = (
             params.total_q + d.num_batch * (d.cluster_shape_m * d.tile_shape_mn[0] - 1)
         ) // d.tile_shape_mn[0]
@@ -1414,8 +1424,15 @@ class SingleTileVarlenScheduler:
 
     @cute.jit
     def _decode_work_tile(self) -> WorkTileInfo:
-        """Map self._tile_idx to (block, head, batch, split) via warp-level prefix sums."""
+        """Map a grid coordinate to (block, head, batch, split)."""
         d = self.params.decoder
+        if const_expr(self.params.direct_packed):
+            # Empty segments have no KV rows and must never enter the MMA pipeline.
+            batch, head = self._tile_idx, self._split_idx  # grid.x and grid.y
+            valid = d.mCuSeqlensQ[batch + 1] > d.mCuSeqlensQ[batch]
+            return WorkTileInfo(
+                (Int32(0), head, batch, Int32(0)), valid and self._is_first_block
+            )
         next_tile_idx = self._tile_idx // d.cluster_shape_m
         block, head_idx, batch_idx, _, _, _, is_valid = d.decode(next_tile_idx, Int32(0), Int32(0))
         is_valid = is_valid and self._is_first_block

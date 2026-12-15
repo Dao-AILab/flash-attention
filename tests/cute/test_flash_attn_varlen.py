@@ -376,6 +376,57 @@ def test_short_varlen_mha_single_cta(causal):
         assert torch.equal(x.view(torch.int16), repeated.view(torch.int16))
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="SM100 short packed MHA",
+)
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
+def test_short_varlen_mha_replay(causal):
+    """Reassign empty slots across graph replays, including beyond the batch search threshold."""
+    from unittest.mock import patch
+
+    import flash_attn.cute.interface as fa
+
+    torch.manual_seed(42)
+    q, k, v, dout = [
+        torch.randn(n, 4, 128, device="cuda", dtype=torch.bfloat16) for n in (96, 160, 160, 96)
+    ]
+    layouts = [
+        ([64, 0, 32], [128, 0, 32]),
+        ([0] * 256 + [1, 95, 0], [0] * 256 + [0, 128, 32]),
+    ]
+    cq, ck = [_padded_cu_seqlens(lengths, 259) for lengths in layouts[0]]
+
+    def step():
+        inputs = [x.detach().requires_grad_() for x in (q, k, v)]
+        out, _ = flash_attn_varlen_func(
+            *inputs, cu_seqlens_q=cq, cu_seqlens_k=ck, max_seqlen_q=96, max_seqlen_k=128,
+            causal=causal, deterministic=True,
+        )
+        return torch.autograd.grad(out, inputs, dout)
+
+    # Compile both schedules with identical bounds and the same 1CTA math.
+    with patch.object(fa, "_direct_packed_bwd", wraps=fa._direct_packed_bwd) as dispatch:
+        step()
+    assert fa._direct_packed_bwd(*dispatch.call_args.args)
+    with patch.object(fa, "_direct_packed_bwd", return_value=False):
+        step()
+    if is_fake_mode():
+        return
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = step()
+    for qlens, klens in layouts + layouts[:1]:
+        cq.copy_(_padded_cu_seqlens(qlens, 259))
+        ck.copy_(_padded_cu_seqlens(klens, 259))
+        graph.replay()
+        with patch.object(fa, "_direct_packed_bwd", return_value=False):
+            expected = step()
+        for x, y in zip(actual, expected):
+            assert torch.equal(x, y)
+
+
 def generate_varlen_args(
     batch_size=8,
     n_heads=16,

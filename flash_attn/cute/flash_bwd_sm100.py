@@ -235,6 +235,7 @@ class FlashAttentionBackwardSm100:
         dO_stage: int,
         fold_LSE_dPsum: bool,
     ):
+        self.direct_packed = False
         # Pad head_dim to a multiple of 32 (k_block_size). Must stay a multiple of 32 so
         # that the dQ accumulator reduce (dQ_reduce_ncol up to 32) tiles evenly and matches
         # both the preprocess kernel and the interface's head_dim_rounded (also mult of 32).
@@ -1156,6 +1157,7 @@ class FlashAttentionBackwardSm100:
             element_size=self.k_dtype.width // 8,
             is_persistent=self.is_persistent,  # persistent mode not tested
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
+            direct_packed=self.direct_packed,
             lpt=self.spt,
             head_swizzle=self.deterministic,
             # the tile's Q / dO / dQaccum footprint covers its packed heads and, with the head
