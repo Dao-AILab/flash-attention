@@ -24,7 +24,7 @@ from decode_test_utils import (
 )
 from flash_attn.cute import interface
 from flash_attn.cute.config import select_fwd_config
-from flash_attn.cute.interface import _flash_attn_fwd, flash_attn_func
+from flash_attn.cute.interface import _flash_attn_fwd, flash_attn_func, flash_attn_varlen_func
 from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 
 USE_FAKE_TENSOR = int(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", 0)) == 1
@@ -746,6 +746,42 @@ def test_per_sequence_splits_follow_the_window(combine_split_counts):
     counts = combine_split_counts[-1].tolist()
     assert counts[:2] == [1, 1]
     assert 1 < counts[3] == counts[4] <= 4
+
+
+@pytest.mark.parametrize("kv_layout", ["paged", "dense"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_short_window_auto_split_skips_prepare_and_combine(kv_layout, monkeypatch, combine_split_counts):
+    if interface._get_device_arch() != 100:
+        pytest.skip("The short-window split policy targets SM100")
+    lengths = [0, 300, 16385, 24576]
+    if kv_layout == "paged":
+        q, k, v, table, used = ragged_paged_inputs(lengths, page_size=128, pages_per_row=256)
+    else:
+        q, k, v, table, used = ragged_dense_inputs(lengths, capacity=32768)
+    # Batch row 1 has no query token. Row 0 has a query but no keys.
+    rows = [0, 2, 3]
+    cu = torch.tensor([0, 1, 1, 2, 3], device="cuda", dtype=torch.int32)
+    monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "auto")
+    configs = record_fwd_configs(monkeypatch)
+
+    def unexpected_prepare(*args, **kwargs):
+        pytest.fail("Short-window single-split decode should skip split preparation")
+
+    monkeypatch.setattr(interface, "_get_scheduler_metadata", unexpected_prepare)
+    out, lse = flash_attn_varlen_func(
+        q[rows, 0], k, v, cu_seqlens_q=cu, max_seqlen_q=1, page_table=table, seqused_k=used,
+        causal=True, window_size=(256, 0), num_splits=0, return_lse=True,
+    )
+    (config,) = configs
+    assert config.use_swapab and config.num_splits == 1
+    assert not combine_split_counts
+    if is_fake_mode():
+        return
+    if table is None:
+        ref = decode_reference(q[rows], k[rows], v[rows], seqused=used[rows], window=256)
+    else:
+        ref = decode_reference(q[rows], k, v, page_table=table[rows], seqused=used[rows], window=256)
+    assert_decode_close(out[:, None], lse.T[:, :, None], ref)
 
 
 # Varlen Q replay steps: (cu_seqlens_q, seqused_k). An empty-query sequence moves between
