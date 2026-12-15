@@ -134,7 +134,7 @@ def cross_entropy_bwd_kernel(
         zeros = tl.zeros((BLOCK_SIZE,), dtype=dlogits_ptr.dtype.element_ty)
         tl.store(dlogits_ptr + col_offsets, zeros, mask=col_offsets < n_cols)
         return
-    dloss = tl.load(dloss_ptr + row_idx * dloss_row_stride.to(tl.int64))
+    dloss = tl.load(dloss_ptr + row_idx * dloss_row_stride)
     logits = tl.load(logits_ptr + col_offsets, mask=col_offsets < n_cols, other=-float("inf")).to(
         tl.float32
     ) * logit_scale
