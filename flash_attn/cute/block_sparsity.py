@@ -49,34 +49,6 @@ class BlockSparseTensorsTorch(NamedTuple):
     spt: bool | None = None
 
 
-def _ordered_to_dense_simple(
-    num_blocks: torch.Tensor,
-    indices: torch.Tensor,
-    num_cols: int,
-) -> torch.Tensor:
-    """Convert ordered sparse representation to dense binary matrix.
-
-    Args:
-        num_blocks: [B, H, num_rows] count of valid entries per row
-        indices: [B, H, num_rows, max_entries] column indices (valid entries packed left)
-        num_cols: total number of columns
-
-    Returns:
-        dense: [B, H, num_rows, num_cols] binary int32 matrix
-    """
-    B, H, num_rows, max_entries = indices.shape
-    device = indices.device
-    dense = torch.zeros(B, H, num_rows, num_cols + 1, dtype=torch.int32, device=device)
-    col_range = torch.arange(max_entries, device=device)
-    valid = col_range[None, None, None, :] < num_blocks[:, :, :, None]
-    safe_indices = torch.where(valid, indices.long(), num_cols)
-    row_idx = torch.arange(num_rows, device=device)[None, None, :, None].expand_as(indices)
-    b_idx = torch.arange(B, device=device)[:, None, None, None].expand_as(indices)
-    h_idx = torch.arange(H, device=device)[None, :, None, None].expand_as(indices)
-    dense[b_idx, h_idx, row_idx, safe_indices] = 1
-    return dense[:, :, :, :num_cols]
-
-
 def compute_dq_write_order(
     fwd_mask_cnt: torch.Tensor,
     fwd_mask_idx: torch.Tensor,
@@ -113,37 +85,48 @@ def compute_dq_write_order(
         and bwd_full_idx respectively, containing lock values.
     """
     device = fwd_mask_idx.device
-    B, H, num_m, max_kv_partial = fwd_mask_idx.shape
-    _, _, num_n, max_q_partial = bwd_mask_idx.shape
+    B, H, num_m, _ = fwd_mask_idx.shape
+    _, _, num_n, _ = bwd_mask_idx.shape
 
     has_full = fwd_full_cnt is not None and fwd_full_idx is not None
+    if has_full and fwd_full_idx.shape[:2] != (B, H):
+        B, H = torch.broadcast_shapes((B, H), fwd_full_idx.shape[:2])
 
-    dense_partial = _ordered_to_dense_simple(fwd_mask_cnt, fwd_mask_idx, num_n)
+    # Both lists contribute to one binary grid. Send padding to a spare column.
+    dense = torch.zeros(B, H, num_m, num_n + 1, dtype=torch.uint8, device=device)
+
+    def mark(cnt, idx):
+        slots = torch.arange(idx.shape[-1], device=device, dtype=torch.int32)
+        valid = slots < cnt.unsqueeze(-1)
+        # Either list may be shared across batches or heads.
+        safe = torch.where(valid, idx, num_n).long()
+        dense.scatter_(-1, safe.expand(B, H, -1, -1), 1)
+
+    mark(fwd_mask_cnt, fwd_mask_idx)
     if has_full:
-        dense_full = _ordered_to_dense_simple(fwd_full_cnt, fwd_full_idx, num_n)
-        dense = (dense_partial + dense_full).clamp(max=1)
-    else:
-        dense = dense_partial
+        mark(fwd_full_cnt, fwd_full_idx)
+    dense = dense[..., :num_n]
 
-    cumsum = dense.cumsum(dim=-1)
-    rank_table = (cumsum - dense).to(torch.int32)
-
+    # The maximum count is num_n. Keep one int32 table for the exclusive scan.
+    rank_table = dense.cumsum(-1, dtype=torch.int32)
     if spt:
-        total_per_m = cumsum[:, :, :, -1:]
-        rank_table = (total_per_m - 1 - rank_table).to(torch.int32)
+        total = rank_table[..., -1:].clone()
+    rank_table.sub_(dense)
+    if spt:
+        rank_table.neg_().add_(total - 1)
 
-    def _gather_write_order(bwd_idx, bwd_cnt):
-        b_i = torch.arange(B, device=device)[:, None, None, None].expand_as(bwd_idx)
-        h_i = torch.arange(H, device=device)[None, :, None, None].expand_as(bwd_idx)
-        n_i = torch.arange(bwd_idx.shape[2], device=device)[None, None, :, None].expand_as(bwd_idx)
-        m_vals = bwd_idx.long().clamp(0, num_m - 1)
-        return rank_table[b_i, h_i, m_vals, n_i].to(torch.int32)
+    def _gather_write_order(bwd_idx):
+        rows = bwd_idx.clamp(0, num_m - 1).long()
+        table = rank_table.transpose(-1, -2)
+        if rows.shape[:2] != (B, H):
+            table = table.expand(*rows.shape[:2], -1, -1)
+        return table.gather(-1, rows)
 
-    dq_write_order = _gather_write_order(bwd_mask_idx, bwd_mask_cnt)
+    dq_write_order = _gather_write_order(bwd_mask_idx)
 
     dq_write_order_full = None
     if has_full and bwd_full_cnt is not None and bwd_full_idx is not None:
-        dq_write_order_full = _gather_write_order(bwd_full_idx, bwd_full_cnt)
+        dq_write_order_full = _gather_write_order(bwd_full_idx)
 
     return dq_write_order, dq_write_order_full
 
