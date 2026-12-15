@@ -58,6 +58,14 @@ def test_every_architecture_selects_a_valid_default(device_arch, causal):
         ({}, True, True),
         ({"device_arch": 90, "num_heads": 24, "num_heads_kv": 8, **_HD128}, None, True),
         ({"num_heads": 24, "num_heads_kv": 8, **_HD256}, None, False),
+        ({"num_heads": 24, "num_heads_kv": 8, **_HD256, "page_size": 128}, None, False),
+        # hd256 prefers 2CTA over PackGQA only where 2CTA is possible: not with other page
+        # sizes or FLASH_ATTENTION_DISABLE_2CTA (#3146). Block sparsity stays unpacked
+        # (non-divisible PackGQA faults, see test_flash_attn_hd256_features.py).
+        ({"num_heads": 24, "num_heads_kv": 8, **_HD256, "page_size": 896}, None, True),
+        ({"num_heads": 24, "num_heads_kv": 8, **_HD256, "disable_2cta": True}, None, True),
+        ({"num_heads": 24, "num_heads_kv": 8, **_HD256, "page_size": 896,
+          "use_block_sparsity": True}, None, False),
         # Per-head sparse masks force pack_gqa off, even over an explicit request.
         ({"num_heads_kv": 4, "use_block_sparsity": True, "sparse_mask_per_head": True},
          True, False),
@@ -99,6 +107,79 @@ def test_selection_policy(changes, expected):
     config = select_fwd_config(make_inputs(**changes))
 
     assert {name: getattr(config, name) for name in expected} == expected
+
+
+# A 2048-token step in 512 CUDA-graph request slots: slots outnumber the real M tiles.
+_PADDED_VARLEN = dict(has_cu_seqlens_q=True, has_cu_seqlens_k=True, batch_size=512, total_q=2048,
+                      total_k=2048, max_seqlen_q=2048, max_seqlen_k=2048, causal=True)
+_HD256_6_1 = dict(_HD256, num_heads=6, num_heads_kv=1)
+# GB300 high-head varlen, where the packed-varlen CLC rule also fires.
+_GB300_CLC_VARLEN = dict(device_arch=103, num_heads=32, num_heads_kv=32, batch_size=64,
+                         total_q=8192, total_k=8192, max_seqlen_q=1024, max_seqlen_k=65536,
+                         causal=True, has_cu_seqlens_q=True, has_cu_seqlens_k=True)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        (_PADDED_VARLEN, {"use_dynamic_varlen": True, "num_splits": 1, "use_2cta_instrs": False}),
+        # More request slots than M tiles: the route overrides the GB300 CLC rule.
+        (_GB300_CLC_VARLEN, {"use_dynamic_varlen": True, "use_clc_scheduler": False}),
+        ({**_GB300_CLC_VARLEN, "batch_size": 8},
+         {"use_dynamic_varlen": False, "use_clc_scheduler": True}),
+        # Not routed, config unchanged: few slots (hd256 6/1 stays unpacked 2CTA), decode (one M
+        # tile), heuristic SplitKV, mask_mod, caller metadata, SM90.
+        ({**_PADDED_VARLEN, **_HD256_6_1, "batch_size": 4},
+         {"use_dynamic_varlen": False, "pack_gqa": False, "use_2cta_instrs": True}),
+        ({**_PADDED_VARLEN, "max_seqlen_q": 1}, {"use_dynamic_varlen": False}),
+        ({**_PADDED_VARLEN, **_HD256_6_1, "batch_size": 4, "total_q": 150, "total_k": 8192,
+          "max_seqlen_q": 150, "max_seqlen_k": 8192, "requested_num_splits": None},
+         {"use_dynamic_varlen": False, "pack_gqa": False}),
+        ({**_PADDED_VARLEN, "has_mask_mod": True}, {"use_dynamic_varlen": False}),
+        ({**_PADDED_VARLEN, **_SEMAPHORE}, {"use_dynamic_varlen": False}),
+        ({**_PADDED_VARLEN, "device_arch": 90}, {"use_dynamic_varlen": False}),
+    ],
+)
+def test_padded_varlen_routes_dynamic_scheduler(changes, expected):
+    config = select_fwd_config(make_inputs(**changes))
+
+    assert {name: getattr(config, name) for name in expected} == expected
+
+
+def test_routed_config_is_the_semaphore_selection():
+    """A routed config runs with the tile semaphore the interface allocates: it equals the
+    selection for a caller-built semaphore except for the exp2 emulation, which it keeps from
+    the unrouted selection, and its SMEM layout and registers re-derive unchanged. hd256 6/1
+    takes PackGQA on the 1CTA route, and its semaphore selection picks a different exp2
+    emulation."""
+    inputs = make_inputs(**_PADDED_VARLEN, **_HD256_6_1)
+    routed = select_fwd_config(inputs)
+    with_semaphore = select_fwd_config(inputs._replace(**_SEMAPHORE))
+    unrouted = config_module._select_fwd_config(inputs)
+    ex2 = dict(
+        ex2_emu_freq=unrouted.ex2_emu_freq, ex2_emu_start_frg=unrouted.ex2_emu_start_frg
+    )
+
+    assert routed.use_dynamic_varlen and routed.pack_gqa and not unrouted.pack_gqa
+    assert routed == replace(with_semaphore, use_dynamic_varlen=True, **ex2)
+    assert derive_fwd_config(routed, inputs, **ex2) == routed
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"disable_scheduler_metadata": True}, "scheduler metadata enabled"),
+        (_SEMAPHORE, "no caller-built scheduler_metadata"),
+        ({"has_cu_seqlens_q": False, "has_seqused_q": True}, "varlen Q"),
+    ],
+)
+def test_explicit_dynamic_varlen_config_validation(changes, match):
+    inputs = make_inputs(**_PADDED_VARLEN)
+    routed = select_fwd_config(inputs)
+
+    validate_fwd_config(routed, inputs)
+    with pytest.raises(ValueError, match=match):
+        validate_fwd_config(routed, inputs._replace(**changes))
 
 
 @pytest.mark.parametrize(
@@ -196,6 +277,10 @@ def test_split_selection(changes, expected_splits, expected_tile_n):
         ({**_HD128}, dict(ex2_emu_start_frg=-1), "must be >= 0"),
         ({"device_arch": 90, **_HD128}, dict(ex2_emu_freq=16), "SM100-only options"),
         ({"device_arch": 80}, dict(ex2_emu_start_frg=1), "SM100-only options"),
+        # Softmax stats release order: either order is valid outside S ping-pong; SM100-only.
+        ({}, dict(sm_stats_cross_stage=False), None),
+        ({"max_seqlen_q": 1}, dict(sm_stats_cross_stage=True), "softmax stats release order"),
+        ({"device_arch": 90, **_HD128}, dict(sm_stats_cross_stage=True), "SM100-only options"),
         # SMEM layout: any layout that fits is the caller's choice.
         ({**_HD128}, dict(kv_stage=2), None),
         ({**_HD128}, dict(kv_stage=1), r"kv_stage must be in \[2, 32\], got 1"),
@@ -253,6 +338,18 @@ def test_smem_model_matches_measured_kernel_allocations():
     too_wide = replace(select_fwd_config(hd192), tile_n=192, q_stage=1, use_2cta_instrs=False)
     with pytest.raises(ValueError, match="needs 247808 bytes of shared memory"):
         validate_fwd_config(too_wide, hd192)
+
+
+def test_sm107_layouts_may_exceed_the_sm100_smem_capacity():
+    # hd256 with 8 K/V stages places operands above 256 KiB: sm_107 only.
+    inputs = make_inputs(**_HD256, causal=True, device_arch=107)
+    selected = select_fwd_config(inputs)
+    assert selected.kv_stage < 8  # selection keeps the 224 KiB budget
+    deep = derive_fwd_config(selected, inputs, kv_stage=8)
+    assert SM100_SMEM_BYTES < sm100_fwd_smem_bytes(deep, inputs) <= 327 * 1024
+    sm100 = inputs._replace(device_arch=100)
+    with pytest.raises(ValueError, match="SM100 provides 232448"):
+        validate_fwd_config(replace(deep, registers=select_fwd_config(sm100).registers), sm100)
 
 
 def test_2cta_hd192_three_kv_stages_use_the_even_layout():
@@ -449,6 +546,21 @@ def test_clc_respects_cuda_grid_limits(changes, clc):
             derive_fwd_config(config, inputs, use_clc_scheduler=True, is_static_persistent=False)
 
 
+def test_softmax_stats_release_order_follows_the_measured_table():
+    # BF16 hd64 non-causal measured faster with cross-stage on SM100, same-stage on SM103.
+    inputs = make_inputs(device_arch=100)
+    assert select_fwd_config(inputs).sm_stats_cross_stage
+    assert not select_fwd_config(inputs._replace(device_arch=103)).sm_stats_cross_stage
+    assert not select_fwd_config(
+        inputs._replace(dtype="torch.float8_e4m3fn", **_HD128)
+    ).sm_stats_cross_stage
+    # S ping-pong never uses cross-stage; deriving without it re-derives the table choice.
+    decode = inputs._replace(max_seqlen_q=1)
+    decode_config = select_fwd_config(decode)
+    assert decode_config.use_s_ping_pong and not decode_config.sm_stats_cross_stage
+    assert derive_fwd_config(decode_config, decode, use_s_ping_pong=False).sm_stats_cross_stage
+
+
 # Frozen copies of the register and SMEM policy the forward kernels applied before it moved
 # into the selector (flash_fwd_sm100.py __init__ and the FP8 override in __call__;
 # flash_fwd_sm90.py; FlashAttentionForwardSm100's SharedStorage layout).
@@ -466,12 +578,15 @@ _LEGACY_SM100_TUNING = {
 }
 
 
-def legacy_sm100_registers(fp8, hd_padded, causal, use_2cta, sm103, paged_non_tma, q_stage):
+def legacy_sm100_registers(dtype, hd_padded, causal, use_2cta, sm103, paged_non_tma, q_stage):
+    fp8 = "float8" in dtype
     key = (use_2cta, causal, hd_padded, sm103)
     if hd_padded < 96:
         regs = (184, 64, 80) if paged_non_tma else (200, 64, 48)
     else:
-        if not paged_non_tma and key in _LEGACY_SM100_TUNING:
+        if not paged_non_tma and dtype == "torch.bfloat16" and key == (True, False, 128, False):
+            softmax, correction = 192, 64  # BF16 2CTA hd128 override
+        elif not paged_non_tma and key in _LEGACY_SM100_TUNING:
             softmax, correction = _LEGACY_SM100_TUNING[key]
         elif not paged_non_tma:
             softmax, correction = 192, 80
@@ -571,7 +686,7 @@ def test_sm100_registers_match_the_legacy_kernel_policy():
         got = select_registers(inputs, tile_m=128, tile_n=128, q_stage=q_stage,
                                num_splits=1, use_2cta_instrs=use_2cta, use_clc_scheduler=False)
         expected = legacy_sm100_registers(
-            "float8" in dtype, inputs.head_dim_padded, causal, use_2cta,
+            dtype, inputs.head_dim_padded, causal, use_2cta,
             device_arch == 103, page is not None, q_stage,
         )
         assert got == expected, (device_arch, dtype, d, causal, use_2cta, page, q_stage)
@@ -660,7 +775,7 @@ def test_selected_configs_carry_the_legacy_policy(case):
     )
     assert (config.overlap_sO_sQ, config.kv_stage) == expected_layout, config
     expected_registers = legacy_sm100_registers(
-        fp8, inputs.head_dim_padded, inputs.causal, config.use_2cta_instrs, sm103, False,
+        inputs.dtype, inputs.head_dim_padded, inputs.causal, config.use_2cta_instrs, sm103, False,
         config.q_stage,
     )
     assert config.registers == expected_registers, config

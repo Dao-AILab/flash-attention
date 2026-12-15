@@ -150,8 +150,26 @@ class DynamicPersistentSchedulerState(SchedulerState):
 # claimed_x by C and optionally reverses M for LPT, while unsplit 1CTA grids use the
 # L2-swizzled static mapping. StaticPersistentTileScheduler takes num_block as a cluster
 # count, caps the grid at the SM count rounded down to whole clusters, and strides over work
-# by the launched cluster count. Varlen metadata units and the backward/MLA contracts are
-# separate. Row mapping: NOTE [SM100 forward coordinate spaces] in flash_fwd_sm100.py.
+# by the launched cluster count. Varlen metadata units and the MLA contracts are separate;
+# the backward's is NOTE [SM100 backward work coordinates] below. Row mapping: NOTE [SM100
+# forward coordinate spaces] in flash_fwd_sm100.py.
+
+
+# NOTE [SM100 backward work coordinates]
+# The SM100 backward tiles KV rows. With C = cta_group_size (2 for 2CTA, else 1), every CTA
+# of a cluster receives the same logical (work_n, head, batch) and validity: work_n is the
+# C * tile_n-row KV work tile, the CTA rank is not part of it. The kernel applies the rank
+# once, work_kv_block(work_n, cta_rank) = work_n * C + cta_rank (NOTE [SM100 backward
+# coordinate spaces] in flash_bwd_sm100.py).
+#
+# The backward passes work tiles in num_block (ceil_div(seqlen_k, C * tile_n)) with
+# use_cluster_idx = (C > 1). SingleTileScheduler then reads cluster_idx(); SingleTileLPTBwd-
+# Scheduler and SingleTileVarlenScheduler decode blockIdx.x // C and skip their CTA-rank fold.
+# Grids still count physical CTAs (physical_x = C * cluster_slot + cta_rank). Without
+# use_cluster_idx (sm90 backward, cluster 1) the same schedulers hand out CTA tiles as before.
+# The head is a scheduler head (NOTE [SM100 backward coordinate spaces]): num_head counts
+# query heads, packed groups, or KV heads under the head loop; qhead_fold tells the
+# deterministic schedulers how many query heads' Q / dO / dQaccum one tile touches.
 
 
 class WorkTileInfo(cutlass.utils.WorkTileInfo):
@@ -197,7 +215,8 @@ class TileSchedulerProtocol(Protocol):
         """Producer-side prefetch of next work tile (no-op for static schedulers).
 
         For dynamic schedulers: producer acquire (+ issue CLC query) + producer state advance.
-        Called by the scheduler warp, or the load warp for late CLC claims.
+        Only called by the single producer warp (CLC: the scheduler warp, or the load warp for
+        late claims; dynamic: the first load warp).
         """
         ...
 
@@ -205,6 +224,8 @@ class TileSchedulerProtocol(Protocol):
         """Producer-side cleanup after the last tile.
 
         No-op for static schedulers. For dynamic schedulers: pipeline producer_tail.
+        DynamicPersistentVarlenScheduler also reports this CTA finished; the last CTA zeroes
+        the semaphore.
         """
         ...
 
@@ -247,6 +268,11 @@ class TileSchedulerArguments(ParamsBase):
     # every batch's first splits launch before the excess splits, which exit at once. Cluster
     # shape (1, 1) only.
     split_major: cutlass.Constexpr[bool] = False
+    # Backward GQA: each tile processes qhead_fold query heads in total (its packed heads
+    # and, under the head loop, every sub-group of the KV head). Deterministic schedulers size
+    # their L2 sections using the combined Q, dO, and dQaccum memory footprint of all
+    # qhead_fold query heads; the backward passes seqlen_k as unpacked Q rows for that.
+    qhead_fold: cutlass.Constexpr[int] = 1
 
 
 class SingleTileScheduler:
@@ -802,6 +828,8 @@ class SingleTileLPTBwdScheduler:
         num_hb_quotient: Int32
         cluster_shape_mn: cutlass.Constexpr[Tuple[int, int]] = (1, 1)
         spt: cutlass.Constexpr[bool] = True
+        # num_block counts work tiles (clusters); see NOTE [SM100 backward work coordinates]
+        use_cluster_idx: cutlass.Constexpr[bool] = False
 
         @staticmethod
         @cute.jit
@@ -816,7 +844,9 @@ class SingleTileLPTBwdScheduler:
             )
             size_one_dqaccum_head = cutlass.Int64(args.seqlen_k) * (args.headdim) * 4
             # size_one_dqaccum_head = 0
-            size_one_head = size_one_qdo_head + size_one_dqaccum_head
+            # seqlen_k here is the unpacked Q rows: every query head of the fold adds a full
+            # Q / dO / dQaccum footprint
+            size_one_head = (size_one_qdo_head + size_one_dqaccum_head) * args.qhead_fold
             log2_floor = lambda n: 31 - clz(n)
             swizzle = (
                 1 if size_l2 < size_one_head else (1 << log2_floor(Int32(size_l2 // size_one_head)))
@@ -826,7 +856,10 @@ class SingleTileLPTBwdScheduler:
             # swizzle. Instead we want to divide by the remainder.
             num_hb_quotient = (args.num_head * args.num_batch) // swizzle
             num_hb_remainder = (args.num_head * args.num_batch) % swizzle
-            num_block = cute.ceil_div(args.num_block, args.cluster_shape_mn[0])
+            if const_expr(args.use_cluster_idx):
+                num_block = args.num_block  # already in work tiles (clusters)
+            else:
+                num_block = cute.ceil_div(args.num_block, args.cluster_shape_mn[0])
             return SingleTileLPTBwdScheduler.Params(
                 total_blocks=(num_block * args.cluster_shape_mn[0])
                 * args.num_head
@@ -842,6 +875,7 @@ class SingleTileLPTBwdScheduler:
                 num_hb_quotient=Int32(num_hb_quotient),
                 cluster_shape_mn=args.cluster_shape_mn,
                 spt=args.lpt,
+                use_cluster_idx=args.use_cluster_idx,
             )
 
     def __init__(self, params: Params, tile_idx: Int32, *, loc=None, ip=None):
@@ -896,7 +930,7 @@ class SingleTileLPTBwdScheduler:
         batch_idx, head_idx = divmod(bidhb_actual, params.num_head_divmod)
         if cutlass.const_expr(params.spt):
             block = params.num_block - 1 - block
-        if cutlass.const_expr(params.cluster_shape_mn[0] > 1):
+        if cutlass.const_expr(params.cluster_shape_mn[0] > 1 and not params.use_cluster_idx):
             bidx_in_cluster = cute.arch.block_in_cluster_idx()
             block = block * params.cluster_shape_mn[0] + bidx_in_cluster[0]
         is_valid = self._tile_idx < params.total_blocks
@@ -982,6 +1016,8 @@ class VarlenDecoder(ParamsBase):
         # if backward, add dqaccum block size to calculate swizzle
         if head_swizzle:
             kv_block_size += args.headdim * 4 * args.tile_shape_mn[1]
+            # num_n_blocks below counts unpacked query rows (from the K tiles): the whole fold
+            kv_block_size *= args.qhead_fold
         max_kvblock_in_l2 = size_l2 // kv_block_size
         return VarlenDecoder(
             num_head=args.num_head,
@@ -1143,10 +1179,21 @@ class VarlenDecoder(ParamsBase):
             m_blocks_in_group = cute.arch.shuffle_sync(cumulative, cute.arch.WARP_SIZE - 1)
             group_end_tile = m_blocks_in_group * self.num_head + group_start_tile
 
+            # Padded cu_seqlens repeat the last offset; once a group starts there, every
+            # remaining batch is empty and the tile is invalid without scanning the tail.
+            stop_at_padding = const_expr(
+                self.mCuSeqlensQ is not None
+                and self.mSeqUsedQ is None
+                and self.virtual_batch_idx_ptr is None
+            )
             batch_idx = bidb_start
             while group_end_tile <= next_tile_idx:
                 batch_idx += cute.arch.WARP_SIZE - 1
-                if batch_idx >= self.num_batch:
+                at_padding = Boolean(False)
+                if const_expr(stop_at_padding):
+                    if batch_idx < self.num_batch:
+                        at_padding = self.mCuSeqlensQ[batch_idx] == self.mCuSeqlensQ[self.num_batch]
+                if batch_idx >= self.num_batch or at_padding:
                     batch_idx = Int32(self.num_batch)
                     group_end_tile = next_tile_idx + 1
                 else:
@@ -1461,7 +1508,45 @@ class SingleTileVarlenScheduler:
         return scheduler
 
 
+# DynamicPersistentVarlenScheduler semaphore: the low bits count claimed tiles (all tiles handed out
+# in one launch), the high bits count finished CTAs (at most the grid, about the SM count).
+SEMAPHORE_CLAIM_BITS = 24
+SEMAPHORE_FINISHED_BITS = 32 - SEMAPHORE_CLAIM_BITS
+SEMAPHORE_CLAIM_MASK = (1 << SEMAPHORE_CLAIM_BITS) - 1
+SEMAPHORE_MAX_CTAS = (1 << SEMAPHORE_FINISHED_BITS) - 1
+
+
 class DynamicPersistentVarlenScheduler:
+    """Persistent varlen scheduler: a grid of at most SEMAPHORE_MAX_CTAS CTAs claims tiles from
+    ``tile_count_semaphore`` with an atomic add, after each CTA's first tile (its block index).
+
+    The semaphore must be zero at launch and belong to one in-flight launch at a time; the last
+    CTA to finish resets it (see ``producer_tail``), so launches ordered on one stream can reuse it
+    without a host-side reset.
+    """
+
+    # Claimed tiles per launch must stay below this (the semaphore's claim field).
+    MAX_TILES = 1 << SEMAPHORE_CLAIM_BITS
+
+    @staticmethod
+    def max_claimable_tiles(
+        total_q: int,
+        batch_size: int,
+        m_tile: int,
+        num_head: int,
+        num_head_kv: int,
+        pack_gqa: bool,
+        num_splits: int,
+    ) -> int:
+        """Host-side upper bound on the tiles one launch can claim, in the grid's geometry: M
+        tiles of ``m_tile`` (= q_stage * tile_m) rows over packed rows (PackGQA) per scheduled head.
+        Each nonempty request adds at most one partial tile and needs at least one of the total_q
+        rows, so padded request slots beyond total_q add none."""
+        rows_per_token = num_head // num_head_kv if pack_gqa else 1
+        heads = num_head_kv if pack_gqa else num_head
+        requests = min(batch_size, total_q)
+        return (total_q * rows_per_token // m_tile + requests + 1) * heads * max(num_splits, 1)
+
     @dataclass
     class Params(ParamsBase):
         total_q: Int32
@@ -1550,8 +1635,9 @@ class DynamicPersistentVarlenScheduler:
         ) // d.tile_shape_mn[0]
         total_blocks = total_blocks_max * d.num_head * d.num_splits
         hardware_info = HardwareInfo()
-        sm_count = (
-            hardware_info.get_device_multiprocessor_count() * params.persistent_cta_multiplier
+        sm_count = min(
+            hardware_info.get_device_multiprocessor_count() * params.persistent_cta_multiplier,
+            SEMAPHORE_MAX_CTAS,
         )
         return (cutlass.min(sm_count, total_blocks), Int32(1), Int32(1))
 
@@ -1585,13 +1671,17 @@ class DynamicPersistentVarlenScheduler:
 
     @cute.jit
     def prefetch_next_work(self, *, loc=None, ip=None):
+        """Claim the next tile and publish it to the CTA's warps.
+
+        The first load warp calls this after issuing the current tile's loads. Claiming only once
+        the one-slot pipeline is free keeps a CTA at most one tile ahead.
+        """
         ctx = self._ctx
+        ctx.producer_acquire()
         next_tile_idx = Int32(0)
         if cute.arch.lane_idx() == 0:
-            next_tile_idx = cute.arch.grid_dim()[0] + utils.atomic_add_i32(
-                1,
-                self.params.tile_count_semaphore,
-            )
+            claimed = utils.atomic_add_i32(1, self.params.tile_count_semaphore)
+            next_tile_idx = cute.arch.grid_dim()[0] + (claimed & SEMAPHORE_CLAIM_MASK)
         next_tile_idx = cute.arch.shuffle_sync(next_tile_idx, 0)
         work_info, new_group_start_tile = self.get_current_work(
             next_tile_idx, self._bidb_start, self._group_start_tile
@@ -1600,7 +1690,6 @@ class DynamicPersistentVarlenScheduler:
         # group instead of restarting at batch 0.
         self._bidb_start = Int32(work_info.tile_idx[2])
         self._group_start_tile = new_group_start_tile
-        ctx.producer_acquire()
         with cute.arch.elect_one():
             block, head_idx, batch_idx, split_idx = work_info.tile_idx
             ctx.write_work_info(block, head_idx, batch_idx, split_idx)
@@ -1628,8 +1717,25 @@ class DynamicPersistentVarlenScheduler:
         self._group_start_tile = new_group_start_tile
         return work_info
 
+    @cute.jit
     def producer_tail(self, *, loc=None, ip=None):
+        """Report this CTA finished; the last CTA resets the semaphore for the next launch.
+
+        Each CTA calls this once, after its last claim (including CTAs whose first tile is
+        invalid). Claims and the report come from the same thread to the same address, so the CTA
+        that sees ``grid - 1`` others finished observes every claim and can zero the semaphore. A
+        finished count of at least ``grid`` means the semaphore was not zero at launch or is shared
+        with a concurrent launch, so tiles may have been skipped: trap instead.
+        """
         self._ctx.producer_tail(loc=loc, ip=ip)
+        if cute.arch.lane_idx() == 0:
+            finished = Int32(1 << SEMAPHORE_CLAIM_BITS)
+            old = utils.atomic_add_i32(finished, self.params.tile_count_semaphore)
+            num_finished = (old >> SEMAPHORE_CLAIM_BITS) & SEMAPHORE_MAX_CTAS
+            if num_finished == cute.arch.grid_dim()[0] - 1:
+                utils.atomic_add_i32(-(old + finished), self.params.tile_count_semaphore)
+            elif num_finished >= cute.arch.grid_dim()[0]:
+                cute.arch.inline_ptx("trap;", read_only_args=[])
 
     def __extract_mlir_values__(self):
         values, self._values_pos = [], []

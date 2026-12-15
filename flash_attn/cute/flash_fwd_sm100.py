@@ -78,9 +78,9 @@ from flash_attn.cute.utils import AuxData
 from flash_attn.cute.config import (
     SM100_LAUNCH_REGISTERS,
     SM100_MAX_KV_STAGE,
-    SM100_SMEM_BYTES,
     SM100_THREADS_PER_CTA,
     FwdConfig,
+    sm100_smem_capacity,
     sm100_uneven_kv_smem,
 )
 
@@ -260,6 +260,9 @@ class FlashAttentionForwardSm100:
             self.use_tma_KV and not (has_tile_count_semaphore and is_varlen_q)
         ), "CLC requires TMA KV and no varlen-Q tile-count semaphore"
         self.use_clc_scheduler = config.use_clc_scheduler
+        assert not config.use_dynamic_varlen or (has_tile_count_semaphore and is_varlen_q), (
+            "use_dynamic_varlen needs the varlen-Q tile-count semaphore the interface allocates"
+        )
         self.dynamic_persistent = (
             has_tile_count_semaphore and is_varlen_q
         ) or self.use_clc_scheduler
@@ -365,11 +368,12 @@ class FlashAttentionForwardSm100:
             self.empty_warp_ids = self.empty_warp_ids + self.epilogue_warp_ids
             self.epilogue_warp_ids = self.correction_warp_ids
 
-        if self.dynamic_persistent:
-            assert len(self.empty_warp_ids) > 0, (
-                "dynamic persistent scheduling requires an empty warp to serve as the scheduler warp"
-            )
-        self.scheduler_warp_id = self.empty_warp_ids[0] if self.dynamic_persistent else None
+        if self.use_clc_scheduler:
+            assert len(self.empty_warp_ids) > 0, "CLC scheduling requires an empty warp"
+        # CLC dedicates an empty warp to scheduling (idle under clc_late_claim, when the load warp
+        # claims); dynamic scheduling claims from the first load warp after it issues the current
+        # tile's loads.
+        self.scheduler_warp_id = self.empty_warp_ids[0] if self.use_clc_scheduler else None
         # NOTE [global LPT] (config.py); validate_fwd_config admits it only on this scheduler path.
         self.lpt_global = config.lpt_global
         assert not self.lpt_global or (
@@ -405,6 +409,8 @@ class FlashAttentionForwardSm100:
         self.num_regs_softmax = config.registers.softmax
         self.num_regs_correction = config.registers.correction
         self.num_regs_other = config.registers.other
+        # See NOTE [softmax stats release order] in config.py.
+        self.sm_stats_cross_stage = config.sm_stats_cross_stage
 
         self.buffer_align_bytes = 1024
 
@@ -773,8 +779,9 @@ class FlashAttentionForwardSm100:
             ]
 
         self.shared_storage = SharedStorage
-        assert SharedStorage.size_in_bytes() <= SM100_SMEM_BYTES, (
-            f"SMEM {SharedStorage.size_in_bytes()} > {SM100_SMEM_BYTES}: "
+        smem_capacity = sm100_smem_capacity(self.arch.major * 10 + self.arch.minor)
+        assert SharedStorage.size_in_bytes() <= smem_capacity, (
+            f"SMEM {SharedStorage.size_in_bytes()} > {smem_capacity}: "
             f"overlap_sO_sQ={self.overlap_sO_sQ}, kv_stage={self.kv_stage}"
         )
 
@@ -1251,7 +1258,7 @@ class FlashAttentionForwardSm100:
         # ///////////////////////////////////////////////////////////////////////////////
         #  EMPTY / SCHEDULER WARP
         # ///////////////////////////////////////////////////////////////////////////////
-        if const_expr(self.dynamic_persistent):
+        if const_expr(self.use_clc_scheduler):
             if warp_idx == self.scheduler_warp_id:
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
                 # CLC: only the leader produces; late claims belong to the load warp.
@@ -1259,14 +1266,13 @@ class FlashAttentionForwardSm100:
                     self.scheduler_warp(tile_scheduler)
                 else:
                     self.empty_warp(tile_scheduler)
-            for i in cutlass.range_constexpr(len(self.empty_warp_ids)):
-                if warp_idx == self.empty_warp_ids[i] and warp_idx != self.scheduler_warp_id:
-                    cute.arch.setmaxregister_decrease(self.num_regs_other)
-                    self.empty_warp(tile_scheduler)
-        else:
-            for i in cutlass.range_constexpr(len(self.empty_warp_ids)):
+        for i in cutlass.range_constexpr(len(self.empty_warp_ids)):
+            if const_expr(self.empty_warp_ids[i] != self.scheduler_warp_id):
                 if warp_idx == self.empty_warp_ids[i]:
                     cute.arch.setmaxregister_decrease(self.num_regs_other)
+                    # Dynamic schedulers need every warp to consume each published tile.
+                    if const_expr(self.dynamic_persistent):
+                        self.empty_warp(tile_scheduler)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  LOAD
@@ -1486,6 +1492,10 @@ class FlashAttentionForwardSm100:
         issue_q_for_this_warp = (
             const_expr(not self.use_tma_Q or len(self.load_warp_ids) == 1) or
             warp_idx == self.load_warp_ids[0]
+        )
+        is_scheduler_producer = const_expr(self.clc_late_claim) or (
+            const_expr(self.scheduling_mode == SchedulingMode.DYNAMIC)
+            and warp_idx == self.load_warp_ids[0]
         )
         q_producer_phase = Int32(1)
         kv_producer_state = pipeline.make_pipeline_state(
@@ -1743,7 +1753,7 @@ class FlashAttentionForwardSm100:
                     self.kv_subtile_factor,
                 )
 
-            if const_expr(self.clc_late_claim):
+            if is_scheduler_producer:
                 tile_scheduler.prefetch_next_work()
             work_tile = tile_scheduler.advance_to_next_work()
             if const_expr(pipeline_load_epi is not None):
@@ -1752,7 +1762,7 @@ class FlashAttentionForwardSm100:
                     pipeline_load_epi.consumer_release(load_epi_consumer_state)
                 load_epi_consumer_state.advance()
 
-        if const_expr(self.clc_late_claim):
+        if is_scheduler_producer:
             tile_scheduler.producer_tail()
         if issue_kv_for_this_warp:
             pipeline_kv.producer_tail(kv_producer_state)
@@ -2880,13 +2890,14 @@ class FlashAttentionForwardSm100:
 
             if has_work:
                 # Ignore first signal from softmax as no correction is required
-                # pipeline_sm_stats.consumer_wait_w_index_phase(0, sm_stats_consumer_phase)
                 if const_expr(not self.use_s_ping_pong):
-                    sm_stats_barrier.arrive_and_wait_w_index(index=0 * 4 + warp_idx)
-                    pipeline_sm_stats.consumer_release_w_index(0)
-                if const_expr(self.q_stage == 2):
-                    # pipeline_sm_stats.consumer_wait_w_index_phase(1, sm_stats_consumer_phase)
-                    sm_stats_barrier.arrive_and_wait_w_index(index=1 * 4 + warp_idx)
+                    for stage in cutlass.range_constexpr(self.q_stage):
+                        # pipeline_sm_stats.consumer_wait_w_index_phase(stage, sm_stats_consumer_phase)
+                        sm_stats_barrier.arrive_and_wait_w_index(index=stage * 4 + warp_idx)
+                        # See NOTE [softmax stats release order]: cross-stage holds slot 1 until
+                        # after the next O0 rescale.
+                        if const_expr(stage == 0 or not self.sm_stats_cross_stage):
+                            pipeline_sm_stats.consumer_release_w_index(stage)
                 sm_stats_consumer_phase ^= 1
 
                 tSrScale_t2r = cute.make_rmem_tensor(tSrScale_t2r_shape, Float32)
@@ -2903,6 +2914,10 @@ class FlashAttentionForwardSm100:
                         # cute.arch.fence_view_async_tmem_load()
                         # scale = tSrScale_t2r[0]
                         scale = sScale[tidx + sm_stats_index * self.m_block_size]
+                        # Same-stage frees the slot once this thread has loaded its scale; see
+                        # NOTE [softmax stats release order].
+                        if const_expr(not self.use_s_ping_pong and not self.sm_stats_cross_stage):
+                            pipeline_sm_stats.consumer_release_w_index(stage)
                         should_rescale = cute.arch.vote_ballot_sync(scale < 1.0) != 0
                         # should_rescale = True
                         # if tidx == 0: cute.printf("Correction scale i = %d, for stage %d: %f, should_rescale = %d\n", i, stage, scale, should_rescale)
@@ -2923,10 +2938,12 @@ class FlashAttentionForwardSm100:
                             o_acc_consumer_count += 1
                         else:
                             pipeline_s_p_o.consumer_release_w_index(stage)
-                            pipeline_sm_stats.consumer_release_w_index(self.q_stage - 1 - stage)
+                            if const_expr(self.sm_stats_cross_stage):
+                                pipeline_sm_stats.consumer_release_w_index(self.q_stage - 1 - stage)
                     sm_stats_consumer_phase ^= 1
                     # o_corr_consumer_phase ^= 1
-                if const_expr(self.q_stage == 2):
+                if const_expr(self.q_stage == 2 and self.sm_stats_cross_stage):
+                    # See NOTE [softmax stats release order]: the last stage-1 slot read above.
                     pipeline_sm_stats.consumer_release_w_index(1)
                 # End of seqlen_corr_loop_steps
 
@@ -3428,10 +3445,9 @@ class FlashAttentionForwardSm100:
             tile_scheduler.prefetch_next_work()
             work_tile = tile_scheduler.advance_to_next_work()
             if cute.arch.thread_idx()[0] == self.scheduler_warp_id * cute.arch.WARP_SIZE:
-                prefix_str = "[CLC] query " if const_expr(self.use_clc_scheduler) else "[DYNAMIC] info "
                 fa_printf(
                     3,
-                    prefix_str + "sm={} cta={} (m_blk={},h={},b={},s={}) valid={}\n",
+                    "[CLC] query sm={} cta={} (m_blk={},h={},b={},s={}) valid={}\n",
                     smid(),
                     cute.arch.block_idx()[0],
                     work_tile.tile_idx[0],

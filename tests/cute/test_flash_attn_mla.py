@@ -24,6 +24,7 @@ from flash_attn.cute.testing import (
 )
 from flash_attn.cute.cache_utils import JITCache
 from flash_attn.cute.interface import (
+    TensorwiseScales,
     _flash_attn_bwd_sparse_mla,
     _flash_attn_fwd,
     flash_attn_func,
@@ -124,7 +125,8 @@ def test_flash_attn_mla_absorbed(
     batch_size = 12 if seqlen_q <= 512 else 3 if seqlen_q <= 2048 else 1
     dtype_ref = torch.bfloat16 if dtype == torch.float8_e4m3fn else dtype
     # 24 heads pad to the 64-head bwd tile and exercise the sink reduction on padded dpsum.
-    nheads_vals = [128, 24] if kv_sparsity else [16, 128]
+    # Dense 96 and 12 heads pad in-kernel on 2CTA (to 128 and 64 rows).
+    nheads_vals = [128, 24] if kv_sparsity else [12, 16, 96, 128]
     seqlen_k_base = max(min(seqlen_k // 256 * 256, 1024), 256)
     gather_kv_lengths = [seqlen_k_base - 128, seqlen_k_base] if kv_sparsity else [0]
     seqlen_k_og = seqlen_k
@@ -488,7 +490,7 @@ def test_flash_attn_mla_1cta_dense_kb64(nheads, has_qk, causal, seqlen_q, seqlen
     with a dummy block) and split-KV (explicit, heuristic, and empty splits: s_k = 3 has one
     block for 3 splits). Checked against the fp32 reference, bitwise run to run, and against
     the 2CTA kernel (FLASH_ATTENTION_MLA_1CTA=0, unsplit: 2CTA has no MLA split-KV) under the
-    bf16-rounding contract (head counts dividing 128). Fewer than 64 heads pad the one-token tile in-kernel; with fewer
+    bf16-rounding contract. Fewer than 64 heads pad the one-token tile in-kernel; with fewer
     than 64 heads only decode (seqlen_q = 1) routes to kb64, prefill shapes run the 128-key
     mainloop."""
     if not IS_SM100:
@@ -503,18 +505,14 @@ def test_flash_attn_mla_1cta_dense_kb64(nheads, has_qk, causal, seqlen_q, seqlen
     # every variant first (fake mode compiles them all, then returns)
     out, lse, *_ = _flash_attn_fwd(**call)
     out_again, lse_again, *_ = _flash_attn_fwd(**call)
-    # the 2CTA dense kernel packs heads into its 128-row tile only for ratios dividing 128
-    vs_2cta = 128 % nheads == 0
-    if vs_2cta:
-        monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "0")
-        out_2cta, lse_2cta, *_ = _flash_attn_fwd(**dict(call, num_splits=1))
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "0")
+    out_2cta, lse_2cta, *_ = _flash_attn_fwd(**dict(call, num_splits=1))
     if is_fake_mode():
         return
     assert torch.equal(out, out_again) and torch.equal(lse, lse_again), "not deterministic"
     out_ref, lse_ref = _mla_dense_ref(q_r if has_qk else None, qv_r if has_qk else q_r, k_r, v_r, causal)
     _check_mla_vs_ref(out, lse, out_ref, lse_ref, "kb64 vs reference")
-    if vs_2cta:
-        _assert_mla_fwd_close(out, out_2cta, lse, lse_2cta, "kb64 vs 2CTA")
+    _assert_mla_fwd_close(out, out_2cta, lse, lse_2cta, "kb64 vs 2CTA")
 
 
 @pytest.mark.skipif(not MLA_1CTA, reason="1CTA dense MLA, 64-key-block mainloop")
@@ -694,6 +692,68 @@ def test_flash_attn_mla_1cta_dense_kb64_varlen_paged(nheads, causal, mode, num_s
     _assert_mla_fwd_close(out, out_2cta, lse, lse_2cta, "kb64 vs 2CTA")
 
 
+@pytest.mark.parametrize("mode", ["cu_seqlens", "seqused_q", "paged128", "paged16"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("h", [96, 48, 12])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_2cta_dense_padded_heads_varlen(h, causal, mode, monkeypatch):
+    """Dense 2CTA MQA pads each token's heads in-kernel (96 -> 128, 48 and 12 -> 64). Varlen Q
+    (ragged lengths incl. 0 and multi-token rows, cu_seqlens / seqused_q) and paged KV (TMA page
+    128, cp.async page 16) match the reference in O and LSE: padded rows land in neither the next
+    token's rows nor the next sequence's (cu_seqlens stores O per row)."""
+    if not IS_SM100:
+        pytest.skip()
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "0")
+    device, dtype = "cuda", torch.bfloat16
+    torch.random.manual_seed(0)
+    seqlens_q, seqlens_k = [3, 0, 1, 70, 1], [900, 257, 64, 1500, 1]
+    b, s_q_max, s_k_max = len(seqlens_q), max(seqlens_q), max(seqlens_k)
+    cu = lambda lens: torch.tensor([0] + list(itertools.accumulate(lens)), dtype=torch.int32, device=device)  # noqa: E731
+    qs = [torch.randn(s, h, 64, device=device, dtype=dtype) for s in seqlens_q]
+    qvs = [torch.randn(s, h, 512, device=device, dtype=dtype) for s in seqlens_q]
+    ks = [torch.randn(s, 1, 64, device=device, dtype=dtype) for s in seqlens_k]
+    vs = [torch.randn(s, 1, 512, device=device, dtype=dtype) for s in seqlens_k]
+
+    def pad(xs, s_max):
+        out = torch.zeros(len(xs), s_max, *xs[0].shape[1:], device=device, dtype=xs[0].dtype)
+        for i, x in enumerate(xs):
+            out[i, : x.shape[0]] = x
+        return out
+
+    if mode == "cu_seqlens":
+        call = dict(q=torch.cat(qs), k=torch.cat(ks), v=torch.cat(vs), qv=torch.cat(qvs),
+                    cu_seqlens_q=cu(seqlens_q), max_seqlen_q=s_q_max,
+                    cu_seqlens_k=cu(seqlens_k), max_seqlen_k=s_k_max)
+    else:
+        call = dict(q=pad(qs, s_q_max), k=pad(ks, s_k_max), v=pad(vs, s_k_max),
+                    qv=pad(qvs, s_q_max), max_seqlen_q=s_q_max,
+                    seqused_q=torch.tensor(seqlens_q, dtype=torch.int32, device=device),
+                    seqused_k=torch.tensor(seqlens_k, dtype=torch.int32, device=device))
+    if mode.startswith("paged"):
+        ps = int(mode[len("paged"):])
+        npg = (s_k_max + ps - 1) // ps
+        page_table = torch.randperm(b * npg, device=device).to(torch.int32).view(b, npg)
+        k_cache = torch.empty(b * npg, ps, 1, 64, device=device, dtype=dtype)
+        v_cache = torch.empty(b * npg, ps, 1, 512, device=device, dtype=dtype)
+        k_cache[page_table.view(-1).long()] = pad(ks, npg * ps).view(b * npg, ps, 1, 64)
+        v_cache[page_table.view(-1).long()] = pad(vs, npg * ps).view(b * npg, ps, 1, 512)
+        call.update(k=k_cache, v=v_cache, page_table=page_table)
+    out, lse, *_ = _flash_attn_fwd(**call, causal=causal, num_splits=1, return_lse=True)
+    if is_fake_mode():
+        return
+    starts_q = list(itertools.accumulate([0] + seqlens_q))
+    for i, sq in enumerate(seqlens_q):
+        if sq == 0:
+            continue
+        if mode == "cu_seqlens":
+            rows = slice(starts_q[i], starts_q[i + 1])
+            o, l = out[rows][None], lse[rows][None]
+        else:
+            o, l = out[i: i + 1, :sq], lse[i: i + 1, :sq]
+        o_ref, l_ref = _mla_dense_ref(qs[i][None], qvs[i][None], ks[i][None], vs[i][None], causal)
+        _check_mla_vs_ref(o, l, o_ref, l_ref, f"sequence {i}")
+
+
 @pytest.mark.skipif(not MLA_1CTA, reason="learnable sink test for the 1CTA MLA kernel")
 @pytest.mark.parametrize("num_splits", [1, 3])
 @pytest.mark.parametrize("causal", [False, True])
@@ -723,10 +783,9 @@ def test_flash_attn_mla_1cta_learnable_sink_fp8(causal, num_splits):
     softmax_scale = 1.0 / math.sqrt(hdim + hdimv)
 
     def run(learnable_sink):
-        # Descales are only exposed by the internal entry point.
         out, lse, *_ = _flash_attn_fwd(
             q, k, v, qv=qv, causal=causal, learnable_sink=learnable_sink, num_splits=num_splits,
-            q_descale=q_descale, k_descale=kv_descale, v_descale=kv_descale, return_lse=True,
+            scales=TensorwiseScales(q_descale, kv_descale, kv_descale), return_lse=True,
         )
         return out, lse
 
@@ -779,7 +838,7 @@ def test_flash_attn_mla_1cta_fp8_descales_cuda_graph(num_splits):
     def call():
         out, lse, *_ = _flash_attn_fwd(
             q, k, v, qv=qv, causal=True, learnable_sink=sink, num_splits=num_splits,
-            q_descale=q_descale, k_descale=kv_descale, v_descale=kv_descale, return_lse=True,
+            scales=TensorwiseScales(q_descale, kv_descale, kv_descale), return_lse=True,
         )
         return out, lse
 
@@ -809,26 +868,25 @@ def test_flash_attn_mla_1cta_fp8_descales_must_be_shared():
     if not IS_SM100:
         pytest.skip()
     q, qv, k, v, q_descale, kv_descale, sink = _mla_1cta_fp8_inputs()
-    with pytest.raises(AssertionError, match="k_descale and v_descale to be the same tensor"):
+    with pytest.raises(AssertionError, match="scales.k and scales.v to be the same tensor"):
         _flash_attn_fwd(
-            q, k, v, qv=qv, q_descale=q_descale, k_descale=kv_descale,
-            v_descale=kv_descale.clone(),
+            q, k, v, qv=qv, scales=TensorwiseScales(q_descale, kv_descale, kv_descale.clone())
         )
 
 
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_mla_1cta_fp8_descale_without_rope(monkeypatch):
     """Without a rope part (q = k = None) S = Qv @ V^T, so the latent cache's descale is
-    v_descale; a lone k_descale would be ignored, so it must be rejected."""
+    scales.v; a lone scales.k would be ignored, so it must be rejected."""
     if not IS_SM100:
         pytest.skip()
     monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "1")  # fp8 MLA is 1CTA-only
     _, qv, _, v, q_descale, kv_descale, _ = _mla_1cta_fp8_inputs()
     with pytest.raises(AssertionError, match="no rope part"):
-        _flash_attn_fwd(None, None, v, qv=qv, q_descale=q_descale, k_descale=kv_descale)
-    out, *_ = _flash_attn_fwd(None, None, v, qv=qv, q_descale=q_descale, v_descale=kv_descale)
+        _flash_attn_fwd(None, None, v, qv=qv, scales=TensorwiseScales(q_descale, k=kv_descale))
+    out, *_ = _flash_attn_fwd(None, None, v, qv=qv, scales=TensorwiseScales(q_descale, v=kv_descale))
     out_shared, *_ = _flash_attn_fwd(
-        None, None, v, qv=qv, q_descale=q_descale, k_descale=kv_descale, v_descale=kv_descale
+        None, None, v, qv=qv, scales=TensorwiseScales(q_descale, kv_descale, kv_descale)
     )
     if is_fake_mode():
         return
@@ -838,7 +896,7 @@ def test_flash_attn_mla_1cta_fp8_descale_without_rope(monkeypatch):
 @pytest.mark.parametrize("present", ["q", "kv"])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_mla_1cta_fp8_partial_descales(present, monkeypatch):
-    """q_descale alone or the shared k / v descale alone: a missing one is 1 (bitwise equal
+    """scales.q alone or the shared k / v descale alone: a missing one is 1 (bitwise equal
     to passing ones), with no member shifting slots across the kernel boundary."""
     if not IS_SM100:
         pytest.skip()
@@ -849,7 +907,7 @@ def test_flash_attn_mla_1cta_fp8_partial_descales(present, monkeypatch):
     def call(qd, kvd):
         return _flash_attn_fwd(
             q, k, v, qv=qv, causal=True, learnable_sink=sink,
-            q_descale=qd, k_descale=kvd, v_descale=kvd, return_lse=True,
+            scales=TensorwiseScales(qd, kvd, kvd), return_lse=True,
         )[:2]
 
     if present == "q":
@@ -987,6 +1045,9 @@ def test_flash_attn_mla_explicit_config(api, kernel, monkeypatch):
         ("1", 64, 128, 1),                       # 1CTA kb64, TMA pages spanning two blocks
         ("1", 128, 128, 1), ("1", 128, 128, 3),  # 1CTA 128-key, TMA pages
         ("0", 64, 128, 1),                       # 2CTA, TMA pages
+        ("0", 96, 128, 1),                       # 2CTA, heads padded to 128, TMA pages
+        ("0", 96, 16, 1),                        # 2CTA, heads padded to 128, cp.async gather
+        ("0", 12, 16, 1),                        # 2CTA, heads padded to 64, cp.async gather
         ("1", 64, 16, 1),                        # 1CTA kb64, cp.async gather
     ],
     ids=lambda r: f"flag{r[0]}-h{r[1]}-page{r[2]}-splits{r[3]}",
@@ -1472,7 +1533,7 @@ def test_flash_attn_mla_1cta_sparse_fp8(nheads, causal):
     def run(learnable_sink):
         out, lse, *_ = _flash_attn_fwd(
             q, k, v, qv=qv, causal=causal, gather_kv_indices=idx, learnable_sink=learnable_sink,
-            q_descale=q_descale, k_descale=kv_descale, v_descale=kv_descale, return_lse=True,
+            scales=TensorwiseScales(q_descale, kv_descale, kv_descale), return_lse=True,
         )
         return out, lse
 
