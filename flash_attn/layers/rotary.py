@@ -145,8 +145,9 @@ def _apply_rotary_emb_qkv(
         interleaved=interleaved,
         inplace=inplace,
         conjugate=conjugate,
-        seqlen_offsets=seqlen_offsets
+        seqlen_offsets=seqlen_offsets,
     )
+    out = qkv if inplace else torch.empty_like(qkv, memory_format=torch.contiguous_format)
     if cos_k is None and sin_k is None and qkv.is_contiguous():
         # Call 1 kernel instead of 2 kernels
         # We need qkv to be contiguous so that when we reshape to combine (3, nheads)
@@ -155,20 +156,22 @@ def _apply_rotary_emb_qkv(
             batch, seqlen, three, nheads, headdim = qkv.shape
             assert three == 3
             # qk = rearrange(qkv[:, :, :2], "b s t h d -> b s (t h) d")
-            qk = qkv[:, :, :2].reshape(batch, seqlen, -1, headdim)
-            qk = apply_rotary_fn(qk, cos, sin)
+            qk = qkv[:, :, :2].view(batch, seqlen, 2 * nheads, headdim)
+            out_qk = None if inplace else out[:, :, :2].view(batch, seqlen, 2 * nheads, headdim)
+            apply_rotary_fn(qk, cos, sin, out=out_qk)
+            if not inplace:
+                out[:, :, 2].copy_(qkv[:, :, 2])
         else:
             assert qkv.dim() == 4
             assert num_heads_q is not None
             num_heads_k = (qkv.shape[2] - num_heads_q) // 2
             assert qkv.shape[2] == num_heads_q + 2 * num_heads_k
-            qk = qkv[:, :, :num_heads_q + num_heads_k]
-            qk = apply_rotary_fn(qk, cos, sin)
-        if not inplace:
-            if qkv.dim() == 5:
-                qkv = torch.cat([rearrange(qk, "b s (t h) d -> b s t h d", t=2), qkv[:, :, 2:]], dim=2)
-            else:
-                qkv = torch.cat([qk, qkv[:, :, num_heads_q + num_heads_k :]], dim=2)
+            num_heads_qk = num_heads_q + num_heads_k
+            qk = qkv[:, :, :num_heads_qk]
+            out_qk = None if inplace else out[:, :, :num_heads_qk]
+            apply_rotary_fn(qk, cos, sin, out=out_qk)
+            if not inplace:
+                out[:, :, num_heads_qk:].copy_(qkv[:, :, num_heads_qk:])
     else:
         cos_k = cos if cos_k is None else cos_k
         sin_k = sin if sin_k is None else sin_k
@@ -176,20 +179,28 @@ def _apply_rotary_emb_qkv(
             batch, seqlen, three, nheads, headdim = qkv.shape
             assert three == 3
             q, k = qkv[:, :, 0], qkv[:, :, 1]
+            out_q, out_k = (None, None) if inplace else (out[:, :, 0], out[:, :, 1])
+            apply_rotary_fn(q, cos, sin, out=out_q)
+            apply_rotary_fn(k, cos_k, sin_k, out=out_k)
+            if not inplace:
+                out[:, :, 2].copy_(qkv[:, :, 2])
         else:
             assert qkv.dim() == 4
             assert num_heads_q is not None
             num_heads_k = (qkv.shape[2] - num_heads_q) // 2
             assert qkv.shape[2] == num_heads_q + 2 * num_heads_k
-            q, k = qkv[:, :, :num_heads_q], qkv[:, :, num_heads_q : num_heads_q + num_heads_k]
-        q = apply_rotary_fn(q, cos, sin)
-        k = apply_rotary_fn(k, cos_k, sin_k)
-        if not inplace:
-            if qkv.dim() == 5:
-                qkv = torch.stack([q, k, qkv[:, :, 2]], dim=2)
-            else:
-                qkv = torch.cat([q, k, qkv[:, :, num_heads_q + num_heads_k:]], dim=2)
-    return qkv
+            num_heads_qk = num_heads_q + num_heads_k
+            q, k = qkv[:, :, :num_heads_q], qkv[:, :, num_heads_q:num_heads_qk]
+            out_q, out_k = (
+                (None, None)
+                if inplace
+                else (out[:, :, :num_heads_q], out[:, :, num_heads_q:num_heads_qk])
+            )
+            apply_rotary_fn(q, cos, sin, out=out_q)
+            apply_rotary_fn(k, cos_k, sin_k, out=out_k)
+            if not inplace:
+                out[:, :, num_heads_qk:].copy_(qkv[:, :, num_heads_qk:])
+    return out
 
 
 class ApplyRotaryEmbQKV_(torch.autograd.Function):
@@ -230,7 +241,7 @@ class ApplyRotaryEmbQKV_(torch.autograd.Function):
         else:
             cos, sin, cos_k, sin_k = ctx.saved_tensors
         dqkv = _apply_rotary_emb_qkv(
-            dqkv.clone(), cos, sin, cos_k, sin_k, interleaved=ctx.interleaved, inplace=True,
+            dqkv, cos, sin, cos_k, sin_k, interleaved=ctx.interleaved, inplace=False,
             seqlen_offsets=seqlen_offsets, num_heads_q=ctx.num_heads_q, conjugate=True,
         )
         return dqkv, None, None, None, None, None, None, None
@@ -295,17 +306,19 @@ class ApplyRotaryEmbKV_(torch.autograd.Function):
             cos, sin, seqlen_offsets = ctx.saved_tensors
         else:
             cos, sin = ctx.saved_tensors
-        dkv = dkv.clone()
+        out = torch.empty_like(dkv, memory_format=torch.contiguous_format)
         apply_rotary(
             dkv[:, :, 0],
             cos,
             sin,
             seqlen_offsets=seqlen_offsets,
             interleaved=ctx.interleaved,
-            inplace=True,
+            inplace=False,
             conjugate=True,
+            out=out[:, :, 0],
         )
-        return dkv, None, None, None, None
+        out[:, :, 1].copy_(dkv[:, :, 1])
+        return out, None, None, None, None
 
 
 apply_rotary_emb_kv_ = ApplyRotaryEmbKV_.apply
