@@ -9,23 +9,41 @@ import warnings
 
 # isort: off
 # We need to import the CUDA kernels after importing torch
-_TRITON_AMD_ENV = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE")
-USE_TRITON_ROCM = _TRITON_AMD_ENV == "TRUE"
-if _TRITON_AMD_ENV is None and getattr(torch.version, "hip", None) is not None:
-    try:
-        if torch.cuda.is_available():
-            _gcn_arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-            if any(arch in _gcn_arch for arch in ("gfx1200", "gfx1201")):
-                from aiter.ops.triton._triton_kernels.flash_attn_triton_amd import flash_attn_2 as _  # noqa: F401
-                USE_TRITON_ROCM = True
-    except Exception:
-        pass
+USE_TRITON_ROCM = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
 if not USE_TRITON_ROCM and getattr(torch.version, 'hip', None) is not None:
     try:
         import flash_attn_2_cuda
     except ImportError:
         warnings.warn("flash_attn_2_cuda (which has ROCm/HIP kernels) not found, falling back to Triton implementation")
         USE_TRITON_ROCM = True
+
+_WARNED_RDNA4_CK_BWD = False
+
+
+def _maybe_warn_rdna4_ck_backward(device: torch.device) -> None:
+    """Emit a one-time hint on RDNA 4 CK backward without initializing HIP at import time."""
+    global _WARNED_RDNA4_CK_BWD
+    if (
+        _WARNED_RDNA4_CK_BWD
+        or USE_TRITON_ROCM
+        or os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE") is not None
+        or getattr(torch.version, "hip", None) is None
+    ):
+        return
+    _WARNED_RDNA4_CK_BWD = True
+    try:
+        gcn_arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+        if any(arch in gcn_arch for arch in ("gfx1200", "gfx1201")):
+            warnings.warn(
+                "FlashAttention CK backward on RDNA 4 (gfx1200/gfx1201) may be slow on builds "
+                "without ROCm/rocm-libraries#17998; consider setting "
+                "FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE (requires aiter) or using PyTorch SDPA "
+                "(set FLASH_ATTENTION_TRITON_AMD_ENABLE=FALSE to silence this hint).",
+                UserWarning,
+                stacklevel=3,
+            )
+    except Exception:
+        pass
 
 if USE_TRITON_ROCM:
     from aiter.ops.triton._triton_kernels.flash_attn_triton_amd import flash_attn_2 as flash_attn_gpu
@@ -280,6 +298,7 @@ def _flash_attn_backward(
     deterministic: bool,
     rng_state: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    _maybe_warn_rdna4_ck_backward(q.device)
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     (
@@ -380,6 +399,7 @@ def _flash_attn_varlen_backward(
     rng_state: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
 ) -> torch.Tensor:
+    _maybe_warn_rdna4_ck_backward(q.device)
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     (
