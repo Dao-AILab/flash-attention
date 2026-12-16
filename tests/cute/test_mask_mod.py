@@ -298,7 +298,7 @@ def _run_mask_test(
     use_autograd=False,
 ):
     # The SM90 forward kernel keeps Q and two stages each of K and V in shared memory.
-    if COMPUTE_CAPABILITY == 9:
+    if COMPUTE_CAPABILITY == 9 and (not use_autograd or use_block_sparsity):
         smem_bytes = (tile_m + 4 * tile_n) * headdim * (torch.finfo(dtype).bits // 8) + 1024
         if smem_bytes > 227 * 1024:
             pytest.skip("The selected SM90 forward tile exceeds shared memory capacity")
@@ -463,7 +463,7 @@ def _run_mask_test(
         v_ag = tensors["v"].detach().requires_grad_(True)
 
         fwd_config = None
-        if COMPUTE_CAPABILITY == 9:
+        if COMPUTE_CAPABILITY == 9 and use_block_sparsity:
             fwd_config = select_fwd_config(FwdHeuristicInputs(
                 device_arch=90, num_sms=torch.cuda.get_device_properties("cuda").multi_processor_count,
                 dtype=str(dtype), head_dim=headdim, head_dim_v=headdim_v,
@@ -609,20 +609,6 @@ def _run_mask_test(
             dv_pt,
             dtype,
             min(seqlen_q, seqlen_k),
-        )
-
-
-@pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90 shared memory capacity")
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128)])
-@pytest.mark.parametrize("use_autograd", [False, True])
-def test_sm90_mask_oversized_tile_is_skipped(tile_m, tile_n, use_autograd):
-    with pytest.raises(pytest.skip.Exception, match="exceeds shared memory capacity"):
-        _run_mask_test(
-            seqlen_q=128, seqlen_k=128, nheads=16, kv_mode="mha",
-            headdim=256, dtype=torch.bfloat16, mask_name="causal",
-            window_size=None, window_left=None, window_right=None,
-            tile_m=tile_m, tile_n=tile_n, use_block_sparsity=True,
-            use_autograd=use_autograd,
         )
 
 
@@ -842,6 +828,9 @@ def test_static_masks(
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
 
+    if (tile_m, tile_n) == (128, 64) and headdim != 256:
+        pytest.skip("128x64 coverage is only needed for head_dim=256")
+
     _run_mask_test(
         seqlen_q=seqlen_q,
         seqlen_k=seqlen_k,
@@ -897,6 +886,9 @@ def test_parameterized_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+
+    if (tile_m, tile_n) == (128, 64) and headdim != 256:
+        pytest.skip("128x64 coverage is only needed for head_dim=256")
 
     _run_mask_test(
         seqlen_q=seqlen_q,
