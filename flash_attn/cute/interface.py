@@ -1906,6 +1906,33 @@ def _get_bwd_inputs(
     return inputs
 
 
+def _bwd_tiny(q, k, v, out, dout, lse, cu, dq, dk, dv, causal):
+    from flash_attn.cute.flash_bwd_tiny import FlashAttentionBackwardTiny
+
+    key = (causal,)
+    cache = _bwd_tiny.compile_cache
+    if key not in cache:
+        total, heads = cute.sym_int(), cute.sym_int()
+
+        def thd():
+            return fake_tensor(cutlass.BFloat16, (total, heads, 128), divisibility=8)
+
+        cache[key] = cute.compile(
+            FlashAttentionBackwardTiny(causal),
+            thd(), thd(), thd(), thd(), thd(),
+            fake_tensor(Float32, (heads, total), divisibility=1),
+            fake_tensor(Int32, (cute.sym_int(),), divisibility=1),
+            thd(), thd(), thd(),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options=_compile_options(),
+        )
+    if not is_fake_mode():
+        cache[key](q, k, v, out, dout, lse, cu, dq, dk, dv)
+
+
+_bwd_tiny.compile_cache = get_jit_cache("bwd_tiny")
+
+
 def _flash_attn_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2042,7 +2069,8 @@ def _flash_attn_bwd(
         has_mask_mod=mask_mod is not None,
         has_learnable_sink=learnable_sink is not None,
     )
-    if config is None:
+    auto_config = config is None
+    if auto_config:
         config = select_bwd_config(inputs)
     else:
         validate_bwd_config(config, inputs)
@@ -2208,6 +2236,32 @@ def _flash_attn_bwd(
     # Keep accumulator allocation, zeroing, and readback aligned with SM90's swapped MMA.
     hdim_multiple_of = 64 if config.dKV_swapAB else 32
     head_dim_rounded = (head_dim + hdim_multiple_of - 1) // hdim_multiple_of * hdim_multiple_of
+
+    # Only explicit host bounds cover every graph replay. The heuristic may
+    # substitute an average, and comparing offset values would synchronize.
+    if (
+        arch == 100 and auto_config and q.dtype == torch.bfloat16
+        and head_dim == head_dim_v == 128 and num_head == num_head_kv
+        and cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
+        and 0 < batch_size <= 65535 and total_q == total_k
+        and type(max_seqlen_q) is int and 0 < max_seqlen_q <= 32
+        and type(max_seqlen_k) is int and 0 < max_seqlen_k <= 32
+        and seqused_q is None and seqused_k is None and not local
+        and dlse is None and learnable_sink is None
+        and score_mod is None and score_mod_bwd is None and mask_mod is None
+        and inputs.requested_tile_n is None and inputs.requested_pack_gqa is None
+        and inputs.requested_head_loop is None and not inputs.disable_2cta
+        and type(softmax_scale) is float and softmax_scale == 1.0 / math.sqrt(128)
+        and cu_seqlens_q.device == lse.device == device
+        and lse.is_contiguous()
+        and all(
+            t.device == device and t.stride()[1:] == (128, 1)
+            and t.stride(0) % 8 == 0 and t.storage_offset() % 8 == 0
+            for t in (q, k, v, out, dout, dq, dk, dv)
+        )
+    ):
+        _bwd_tiny(q, k, v, out, dout, lse, cu_seqlens_q, dq, dk, dv, causal)
+        return dq, dk, dv
 
     # Per-head scratch (dq_accum, dpsum, lse_log2, dQ_semaphore): a pack stores it per scratch
     # head (num_head / pack_factor) with pack_factor rows per token (NOTE [bwd pack_gqa]).
