@@ -1189,6 +1189,10 @@ class FlashAttentionBackwardSm100:
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
             lpt=self.spt,
             head_swizzle=self.deterministic,
+            # Causal non-deterministic backward: launch heads fastest on grid X so concurrent
+            # clusters spread across heads (cutting L2 dQaccum atomic contention) while preserving
+            # LPT KV ordering across grid Y. Dense keeps KV-fastest for L2 Q/dO reuse.
+            head_major=self.is_causal and not self.deterministic and not self.is_varlen_k,
             # the tile's Q / dO / dQaccum footprint covers its packed heads and, with the head
             # loop, every sub-group of the KV head; it sizes the deterministic L2 section
             qhead_fold=self.pack_factor * self.groups_per_tile,
