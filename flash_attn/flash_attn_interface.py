@@ -9,7 +9,17 @@ import warnings
 
 # isort: off
 # We need to import the CUDA kernels after importing torch
-USE_TRITON_ROCM = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
+_TRITON_AMD_ENV = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE")
+USE_TRITON_ROCM = _TRITON_AMD_ENV == "TRUE"
+if _TRITON_AMD_ENV is None and getattr(torch.version, "hip", None) is not None:
+    try:
+        if torch.cuda.is_available():
+            _gcn_arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+            if any(arch in _gcn_arch for arch in ("gfx1200", "gfx1201")):
+                from aiter.ops.triton._triton_kernels.flash_attn_triton_amd import flash_attn_2 as _  # noqa: F401
+                USE_TRITON_ROCM = True
+    except Exception:
+        pass
 if not USE_TRITON_ROCM and getattr(torch.version, 'hip', None) is not None:
     try:
         import flash_attn_2_cuda
