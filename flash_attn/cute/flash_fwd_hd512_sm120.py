@@ -299,14 +299,13 @@ class FlashAttentionForwardHd512Sm120:
         tile_scheduler = TileScheduler.create(tile_sched_params)
         work_tile = tile_scheduler.initial_work_tile_info()
         if work_tile.is_valid_tile:
-
             m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
-            head_idx_kv = head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
+            head_idx_kv = (
+                head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
+            )
 
             seqlen_k_static = (
-                mK.shape[0]
-                if const_expr(mPageTable is None)
-                else mK.shape[0] * mPageTable.shape[1]
+                mK.shape[0] if const_expr(mPageTable is None) else mK.shape[0] * mPageTable.shape[1]
             )
             seqlen = SeqlenInfoQK.create(
                 batch_idx=batch_idx,
@@ -341,7 +340,9 @@ class FlashAttentionForwardHd512Sm120:
             # Transpose view of sKV for PV (B operand of mma_pv is (d_chunk, tile_n, num_stages))
             sKVt = cute.make_tensor(
                 sKV.iterator,
-                cute.make_composed_layout(sKV.layout.inner, 0, cute.select(sKV.layout.outer, mode=[1, 0, 2])),
+                cute.make_composed_layout(
+                    sKV.layout.inner, 0, cute.select(sKV.layout.outer, mode=[1, 0, 2])
+                ),
             )
 
             # Allocate 4 chunk accumulators for O: each is (16x64) per warp = 32 FP32 regs/thread
@@ -410,12 +411,24 @@ class FlashAttentionForwardHd512Sm120:
                 if const_expr(mPageTable is None):
                     load_kv_chunk = partial(
                         self._load_kv_chunk_dense,
-                        gmem_copy_kv, tKgK_all, tVgV_all, tKVsKV, tKVcKV, seqlen.seqlen_k,
+                        gmem_copy_kv,
+                        tKgK_all,
+                        tVgV_all,
+                        tKVsKV,
+                        tKVcKV,
+                        seqlen.seqlen_k,
                     )
                 else:
                     load_kv_chunk = partial(
                         self._load_kv_chunk_paged,
-                        gmem_copy_kv, mK_paged, mV_paged, mPageTable_cur, page_size, tKVsKV, tKVcKV, seqlen.seqlen_k,
+                        gmem_copy_kv,
+                        mK_paged,
+                        mV_paged,
+                        mPageTable_cur,
+                        page_size,
+                        tKVsKV,
+                        tKVcKV,
+                        seqlen.seqlen_k,
                     )
 
                 # 3. SMEM -> RMEM copy atoms (ldmatrix)
@@ -482,9 +495,19 @@ class FlashAttentionForwardHd512Sm120:
                             load_kv_chunk(True, cur_n, 0, st_nxt)
 
                         for kb in cutlass.range_constexpr(cute.size(tSrQ.shape[2])):
-                            cute.copy(smem_copy_Q, tSsQ_chunks[c][None, None, kb], tSrQ_cv[None, None, kb])
-                            cute.copy(smem_copy_K, tSsK[None, None, kb, st_cur], tSrK_cv[None, None, kb])
-                            cute.gemm(tiled_mma_qk, acc_S, tSrQ[None, None, kb], tSrK[None, None, kb], acc_S)
+                            cute.copy(
+                                smem_copy_Q, tSsQ_chunks[c][None, None, kb], tSrQ_cv[None, None, kb]
+                            )
+                            cute.copy(
+                                smem_copy_K, tSsK[None, None, kb, st_cur], tSrK_cv[None, None, kb]
+                            )
+                            cute.gemm(
+                                tiled_mma_qk,
+                                acc_S,
+                                tSrQ[None, None, kb],
+                                tSrK[None, None, kb],
+                                acc_S,
+                            )
 
                         cute.arch.cp_async_wait_group(0)
                         cute.arch.barrier()
@@ -495,33 +518,65 @@ class FlashAttentionForwardHd512Sm120:
                         batch_ssa = utils.scalar_to_ssa(batch_idx, Int32)
                         for r in cutlass.range_constexpr(cute.size(acc_S_mn.shape[0])):
                             g_row = m_block * self.tile_m + tScS_mn[r, 0][0]
-                            q_idx = g_row // self.qhead_per_kvhead if const_expr(self.pack_gqa) else g_row
+                            q_idx = (
+                                g_row // self.qhead_per_kvhead
+                                if const_expr(self.pack_gqa)
+                                else g_row
+                            )
                             h_idx = (
                                 head_idx * self.qhead_per_kvhead + (g_row % self.qhead_per_kvhead)
                                 if const_expr(self.pack_gqa)
                                 else head_idx
                             )
-                            q_safe = cutlass.min(q_idx, seqlen.seqlen_q - 1) if const_expr(aux_data.tensors is not None) else q_idx
+                            q_safe = (
+                                cutlass.min(q_idx, seqlen.seqlen_q - 1)
+                                if const_expr(aux_data.tensors is not None)
+                                else q_idx
+                            )
                             h_ssa = utils.scalar_to_ssa(h_idx, Int32)
                             q_ssa = utils.scalar_to_ssa(q_safe, Int32)
                             for j in cutlass.range_constexpr(cute.size(acc_S_mn.shape[1])):
                                 kv_idx = cur_n * self.tile_n + tScS_mn[r, j][1]
-                                kv_safe = cutlass.min(kv_idx, seqlen.seqlen_k - 1) if const_expr(aux_data.tensors is not None) else kv_idx
+                                kv_safe = (
+                                    cutlass.min(kv_idx, seqlen.seqlen_k - 1)
+                                    if const_expr(aux_data.tensors is not None)
+                                    else kv_idx
+                                )
                                 kv_ssa = utils.scalar_to_ssa(kv_safe, Int32)
                                 keep = cutlass.Boolean(
                                     utils.ssa_to_scalar(
-                                        call_mask_mod(self.mask_mod, batch_ssa, h_ssa, q_ssa, kv_ssa, seqlen, aux_data)
+                                        call_mask_mod(
+                                            self.mask_mod,
+                                            batch_ssa,
+                                            h_ssa,
+                                            q_ssa,
+                                            kv_ssa,
+                                            seqlen,
+                                            aux_data,
+                                        )
                                     )
                                 )
-                                if not keep or kv_idx >= seqlen.seqlen_k or q_idx >= seqlen.seqlen_q:
+                                if (
+                                    not keep
+                                    or kv_idx >= seqlen.seqlen_k
+                                    or q_idx >= seqlen.seqlen_q
+                                ):
                                     acc_S_mn[r, j] = -Float32.inf
                     elif const_expr(self.is_causal):
                         # Only mask diagonal/boundary tiles where cur_n*tile_n + tile_n > min_q_in_tile + causal_offset
-                        tile_q_min = (m_block * self.tile_m) // self.qhead_per_kvhead if const_expr(self.pack_gqa) else m_block * self.tile_m
+                        tile_q_min = (
+                            (m_block * self.tile_m) // self.qhead_per_kvhead
+                            if const_expr(self.pack_gqa)
+                            else m_block * self.tile_m
+                        )
                         if it == 0 or (cur_n + 1) * self.tile_n > tile_q_min + causal_offset:
                             for r in cutlass.range_constexpr(cute.size(acc_S_mn.shape[0])):
                                 g_row = m_block * self.tile_m + tScS_mn[r, 0][0]
-                                q_idx = g_row // self.qhead_per_kvhead if const_expr(self.pack_gqa) else g_row
+                                q_idx = (
+                                    g_row // self.qhead_per_kvhead
+                                    if const_expr(self.pack_gqa)
+                                    else g_row
+                                )
                                 col_lim = cutlass.min(seqlen.seqlen_k, q_idx + 1 + causal_offset)
                                 for j in cutlass.range_constexpr(cute.size(acc_S_mn.shape[1])):
                                     kv_idx = cur_n * self.tile_n + tScS_mn[r, j][1]
@@ -555,12 +610,16 @@ class FlashAttentionForwardHd512Sm120:
 
                     new_max_0 = cutlass.max(row_max_0, gm0)
                     new_max_1 = cutlass.max(row_max_1, gm1)
-                    scale_0 = cute.math.exp2(
-                        (row_max_0 - new_max_0) * softmax_scale_log2, fastmath=True
-                    ) if row_max_0 > -Float32.inf else Float32(0.0)
-                    scale_1 = cute.math.exp2(
-                        (row_max_1 - new_max_1) * softmax_scale_log2, fastmath=True
-                    ) if row_max_1 > -Float32.inf else Float32(0.0)
+                    scale_0 = (
+                        cute.math.exp2((row_max_0 - new_max_0) * softmax_scale_log2, fastmath=True)
+                        if row_max_0 > -Float32.inf
+                        else Float32(0.0)
+                    )
+                    scale_1 = (
+                        cute.math.exp2((row_max_1 - new_max_1) * softmax_scale_log2, fastmath=True)
+                        if row_max_1 > -Float32.inf
+                        else Float32(0.0)
+                    )
                     if new_max_0 == -Float32.inf:
                         scale_0 = Float32(1.0)
                     if new_max_1 == -Float32.inf:
@@ -582,11 +641,23 @@ class FlashAttentionForwardHd512Sm120:
                     # NaN logits still propagate exp2(NaN) = NaN.
                     ls0 = Float32(0.0)
                     ls1 = Float32(0.0)
-                    m0_scaled = Float32(0.0) if row_max_0 == -Float32.inf else row_max_0 * softmax_scale_log2
-                    m1_scaled = Float32(0.0) if row_max_1 == -Float32.inf else row_max_1 * softmax_scale_log2
+                    m0_scaled = (
+                        Float32(0.0)
+                        if row_max_0 == -Float32.inf
+                        else row_max_0 * softmax_scale_log2
+                    )
+                    m1_scaled = (
+                        Float32(0.0)
+                        if row_max_1 == -Float32.inf
+                        else row_max_1 * softmax_scale_log2
+                    )
                     for j in cutlass.range_constexpr(cute.size(acc_S_mn.shape[1])):
-                        p0 = cute.math.exp2(acc_S_mn[0, j] * softmax_scale_log2 - m0_scaled, fastmath=True)
-                        p1 = cute.math.exp2(acc_S_mn[1, j] * softmax_scale_log2 - m1_scaled, fastmath=True)
+                        p0 = cute.math.exp2(
+                            acc_S_mn[0, j] * softmax_scale_log2 - m0_scaled, fastmath=True
+                        )
+                        p1 = cute.math.exp2(
+                            acc_S_mn[1, j] * softmax_scale_log2 - m1_scaled, fastmath=True
+                        )
                         acc_S_mn[0, j] = p0
                         acc_S_mn[1, j] = p1
                         ls0 += p0
@@ -620,7 +691,9 @@ class FlashAttentionForwardHd512Sm120:
 
                         for kb in cutlass.range_constexpr(cute.size(tOrP.shape[2])):
                             cute.copy(smem_copy_P_ld, tOsP[None, None, kb], tOrP_cv[None, None, kb])
-                            cute.copy(smem_copy_V, tOsVt[None, None, kb, st_cur], tOrVt_cv[None, None, kb])
+                            cute.copy(
+                                smem_copy_V, tOsVt[None, None, kb, st_cur], tOrVt_cv[None, None, kb]
+                            )
                             cute.gemm(
                                 tiled_mma_pv,
                                 acc_O_list[c],
@@ -641,8 +714,14 @@ class FlashAttentionForwardHd512Sm120:
             if const_expr(learnable_sink is not None):
                 if not self.is_split_kv or split_idx == 0:
                     if const_expr(self.pack_gqa):
-                        h0 = head_idx * self.qhead_per_kvhead + (m_block * self.tile_m + row0) % self.qhead_per_kvhead
-                        h1 = head_idx * self.qhead_per_kvhead + (m_block * self.tile_m + row1) % self.qhead_per_kvhead
+                        h0 = (
+                            head_idx * self.qhead_per_kvhead
+                            + (m_block * self.tile_m + row0) % self.qhead_per_kvhead
+                        )
+                        h1 = (
+                            head_idx * self.qhead_per_kvhead
+                            + (m_block * self.tile_m + row1) % self.qhead_per_kvhead
+                        )
                         sink0 = Float32(learnable_sink[h0])
                         sink1 = Float32(learnable_sink[h1])
                     else:
@@ -653,9 +732,13 @@ class FlashAttentionForwardHd512Sm120:
                     sink0_l2 = sink0 * Float32(math.log2(math.e))
                     sink1_l2 = sink1 * Float32(math.log2(math.e))
                     if not zero_0:
-                        row_sum_0 += cute.math.exp2(sink0_l2 - row_max_0 * softmax_scale_log2, fastmath=True)
+                        row_sum_0 += cute.math.exp2(
+                            sink0_l2 - row_max_0 * softmax_scale_log2, fastmath=True
+                        )
                     if not zero_1:
-                        row_sum_1 += cute.math.exp2(sink1_l2 - row_max_1 * softmax_scale_log2, fastmath=True)
+                        row_sum_1 += cute.math.exp2(
+                            sink1_l2 - row_max_1 * softmax_scale_log2, fastmath=True
+                        )
 
             inv_sum_0 = Float32(0.0) if zero_0 else Float32(1.0) / row_sum_0
             inv_sum_1 = Float32(0.0) if zero_1 else Float32(1.0) / row_sum_1
@@ -680,7 +763,11 @@ class FlashAttentionForwardHd512Sm120:
             # --- Epilogue: write LSE and O ---
             if const_expr(mLSE is not None):
                 mLSE_b = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2)
-                mLSE_cur = mLSE_b[None, head_idx, split_idx] if const_expr(self.is_split_kv) else mLSE_b[None, head_idx]
+                mLSE_cur = (
+                    mLSE_b[None, head_idx, split_idx]
+                    if const_expr(self.is_split_kv)
+                    else mLSE_b[None, head_idx]
+                )
                 if warp_nd == 0 and lane_idx % 4 == 0:
                     if const_expr(not self.pack_gqa):
                         r0_g = m_block * self.tile_m + row0
@@ -699,7 +786,11 @@ class FlashAttentionForwardHd512Sm120:
                             mLSE_cur[r1_g] = lse1
 
             mO_b = seqlen.offset_batch_Q(mO, batch_idx, dim=3)
-            mO_cur = mO_b[None, None, head_idx, split_idx] if const_expr(self.is_split_kv) else mO_b[None, None, head_idx]
+            mO_cur = (
+                mO_b[None, None, head_idx, split_idx]
+                if const_expr(self.is_split_kv)
+                else mO_b[None, None, head_idx]
+            )
 
             if const_expr(not self.is_split_kv):
                 # Reuse sQ (64x512 BF16/FP16) as sO for coalesced 128-bit vector stores!
@@ -734,7 +825,11 @@ class FlashAttentionForwardHd512Sm120:
                 # Split-KV: store FP32 partial O directly from acc_O registers
                 cO_c = cute.make_identity_tensor((self.tile_m, self.d_chunk))
                 tOcO_c = layout_utils.reshape_acc_to_mn(thr_mma_pv.partition_C(cO_c))
-                lim = seqlen.seqlen_q * self.qhead_per_kvhead if const_expr(self.pack_gqa) else seqlen.seqlen_q
+                lim = (
+                    seqlen.seqlen_q * self.qhead_per_kvhead
+                    if const_expr(self.pack_gqa)
+                    else seqlen.seqlen_q
+                )
                 for ci in cutlass.range_constexpr(self.num_chunks):
                     o_mn = layout_utils.reshape_acc_to_mn(acc_O_list[ci])
                     d_off = ci * self.d_chunk
@@ -747,8 +842,17 @@ class FlashAttentionForwardHd512Sm120:
 
     @cute.jit
     def _load_kv_chunk_dense(
-        self, gmem_copy_kv, tKgK_all, tVgV_all, tKVsKV, tKVcKV, seqlen_k,
-        is_v: cutlass.Constexpr[bool], n_blk: Int32, chunk_idx: cutlass.Constexpr[int], stage: cutlass.Constexpr[int],
+        self,
+        gmem_copy_kv,
+        tKgK_all,
+        tVgV_all,
+        tKVsKV,
+        tKVcKV,
+        seqlen_k,
+        is_v: cutlass.Constexpr[bool],
+        n_blk: Int32,
+        chunk_idx: cutlass.Constexpr[int],
+        stage: cutlass.Constexpr[int],
     ):
         src = tVgV_all if const_expr(is_v) else tKgK_all
         for m in cutlass.range_constexpr(cute.size(tKVcKV.shape[1])):
@@ -767,8 +871,19 @@ class FlashAttentionForwardHd512Sm120:
 
     @cute.jit
     def _load_kv_chunk_paged(
-        self, gmem_copy_kv, mK_paged, mV_paged, mPageTable_cur, page_size, tKVsKV, tKVcKV, seqlen_k,
-        is_v: cutlass.Constexpr[bool], n_blk: Int32, chunk_idx: cutlass.Constexpr[int], stage: cutlass.Constexpr[int],
+        self,
+        gmem_copy_kv,
+        mK_paged,
+        mV_paged,
+        mPageTable_cur,
+        page_size,
+        tKVsKV,
+        tKVcKV,
+        seqlen_k,
+        is_v: cutlass.Constexpr[bool],
+        n_blk: Int32,
+        chunk_idx: cutlass.Constexpr[int],
+        stage: cutlass.Constexpr[int],
     ):
         src_p = mV_paged if const_expr(is_v) else mK_paged
         d_off = chunk_idx * self.d_chunk
@@ -1114,9 +1229,7 @@ class FlashAttentionDecodeHd512Sm120:
                 head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
             )
             seqlen_k_static = (
-                mK.shape[0]
-                if const_expr(mPageTable is None)
-                else mK.shape[0] * mPageTable.shape[1]
+                mK.shape[0] if const_expr(mPageTable is None) else mK.shape[0] * mPageTable.shape[1]
             )
             seqlen = SeqlenInfoQK.create(
                 batch_idx=batch_idx,
@@ -1378,7 +1491,11 @@ class FlashAttentionDecodeHd512Sm120:
                                         )
                                     )
                                 )
-                                if not keep or kv_idx >= seqlen.seqlen_k or q_idx >= seqlen.seqlen_q:
+                                if (
+                                    not keep
+                                    or kv_idx >= seqlen.seqlen_k
+                                    or q_idx >= seqlen.seqlen_q
+                                ):
                                     acc_S_mn[r, j] = -Float32.inf
                     elif const_expr(self.is_causal):
                         tile_q_min = (
@@ -1455,11 +1572,23 @@ class FlashAttentionDecodeHd512Sm120:
 
                     ls0 = Float32(0.0)
                     ls1 = Float32(0.0)
-                    m0_s = Float32(0.0) if row_max_0 == -Float32.inf else row_max_0 * softmax_scale_log2
-                    m1_s = Float32(0.0) if row_max_1 == -Float32.inf else row_max_1 * softmax_scale_log2
+                    m0_s = (
+                        Float32(0.0)
+                        if row_max_0 == -Float32.inf
+                        else row_max_0 * softmax_scale_log2
+                    )
+                    m1_s = (
+                        Float32(0.0)
+                        if row_max_1 == -Float32.inf
+                        else row_max_1 * softmax_scale_log2
+                    )
                     for j in cutlass.range_constexpr(cute.size(acc_S_mn.shape[1])):
-                        p0 = cute.math.exp2(acc_S_mn[0, j] * softmax_scale_log2 - m0_s, fastmath=True)
-                        p1 = cute.math.exp2(acc_S_mn[1, j] * softmax_scale_log2 - m1_s, fastmath=True)
+                        p0 = cute.math.exp2(
+                            acc_S_mn[0, j] * softmax_scale_log2 - m0_s, fastmath=True
+                        )
+                        p1 = cute.math.exp2(
+                            acc_S_mn[1, j] * softmax_scale_log2 - m1_s, fastmath=True
+                        )
                         acc_S_mn[0, j] = p0
                         acc_S_mn[1, j] = p1
                         ls0 += p0
