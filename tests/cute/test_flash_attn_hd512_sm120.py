@@ -678,3 +678,79 @@ def test_sm120_hd512_runs_from_disk_cache(seqlen_q, layout, monkeypatch, tmp_pat
     for (o0, lse0), (o1, lse1) in zip(outputs[0], outputs[1]):
         torch.testing.assert_close(o0, o1, rtol=0, atol=0)
         torch.testing.assert_close(lse0, lse1, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_shared_kv_tensor(varlen):
+    """Passing the same tensor as K and V must match v = k.clone() without MLA rewrite."""
+    torch.manual_seed(0)
+    if not varlen:
+        q = torch.randn(2, 33, 8, 512, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(2, 130, 2, 512, device="cuda", dtype=torch.bfloat16)
+        o_shared, lse_shared = flash_attn_func(q, k, k, causal=True, return_lse=True)
+        o_cloned, lse_cloned = flash_attn_func(q, k, k.clone(), causal=True, return_lse=True)
+    else:
+        q = torch.randn(20, 8, 512, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(150, 2, 512, device="cuda", dtype=torch.bfloat16)
+        cu_q = torch.tensor([0, 7, 20], device="cuda", dtype=torch.int32)
+        cu_k = torch.tensor([0, 60, 150], device="cuda", dtype=torch.int32)
+        o_shared, lse_shared = flash_attn_varlen_func(
+            q, k, k, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, causal=True, return_lse=True
+        )
+        o_cloned, lse_cloned = flash_attn_varlen_func(
+            q, k, k.clone(), cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, causal=True, return_lse=True
+        )
+    if is_fake_mode():
+        return
+    torch.testing.assert_close(o_shared, o_cloned, rtol=0, atol=0)
+    torch.testing.assert_close(lse_shared, lse_cloned, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_wide_gqa_decode_packed_64(heads):
+    """32/64 Q-heads per KV-head decode auto-routes to packed tile_m=64 + split-KV."""
+    lens_q, lens_k = [1] * 4, [512, 1024, 1537, 2048]
+    q, k, v = _peaked_inputs(lens_q, lens_k, heads, 1)
+    results, config = _call(q, k, v, lens_q, lens_k, "seqused", causal=True, num_splits=0)
+    assert (config.tile_m, config.pack_gqa) == (64, True)
+    assert config.num_splits > 1
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal=True)
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_varlen_decode_without_max_seqlen_q():
+    """Varlen decode without max_seqlen_q hint still selects tile_m=16 decode + splits."""
+    lens_q, lens_k = [1] * 8, [2048] * 8
+    q, k, v = _peaked_inputs(lens_q, lens_k, 16, 2)
+    q_pack = torch.cat([q[i, :1] for i in range(8)], dim=0)
+    k_pack = torch.cat([k[i, :2048] for i in range(8)], dim=0)
+    v_pack = torch.cat([v[i, :2048] for i in range(8)], dim=0)
+    cu_q = torch.arange(0, 9, device="cuda", dtype=torch.int32)
+    cu_k = torch.arange(0, 9 * 2048, 2048, device="cuda", dtype=torch.int32)
+    captured = []
+    orig = fa_interface._get_fwd_config
+
+    def spy(*args, **kwargs):
+        cfg, inp = orig(*args, **kwargs)
+        captured.append(cfg)
+        return cfg, inp
+
+    old = fa_interface._get_fwd_config
+    fa_interface._get_fwd_config = spy
+    try:
+        out, lse = flash_attn_varlen_func(
+            q_pack, k_pack, v_pack, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+            causal=True, num_splits=0, return_lse=True,
+        )
+    finally:
+        fa_interface._get_fwd_config = old
+    assert captured and (captured[-1].tile_m, captured[-1].pack_gqa) == (16, True)
+    assert captured[-1].num_splits > 1
+    if is_fake_mode():
+        return
+    results = [(out[i : i + 1], lse[:, i : i + 1]) for i in range(8)]
+    _check(results, q, k, v, lens_q, lens_k, causal=True)

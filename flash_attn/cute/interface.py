@@ -948,7 +948,12 @@ def _flash_attn_fwd(
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     if qv is not None:
-        assert arch // 10 in [10, 11] or (arch // 10 == 12 and head_dim == 128 and head_dim_v == 512), "only support Blackwell arch with qv"
+        assert arch // 10 in [10, 11] or (
+            arch // 10 == 12 and head_dim == 128 and head_dim_v == 512
+        ), (
+            f"qv (MLA) requires SM100/SM110 or SM120 with (head_dim, head_dim_v)=(128, 512), "
+            f"got SM{arch} with ({head_dim}, {head_dim_v})"
+        )
     num_sms = get_num_sms_for_selection(device.index, arch)
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
@@ -3837,7 +3842,7 @@ class FlashAttnFunc(torch.autograd.Function):
         scales: TensorwiseScales | BlockScales | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
-        shared_kv = k is v
+        shared_kv = k is v and _get_device_arch() // 10 != 12
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
             # specialize MLA attention formula
@@ -3997,7 +4002,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         scales: TensorwiseScales | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
-        shared_kv = k is v
+        shared_kv = k is v and _get_device_arch() // 10 != 12
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
             # specialize MLA attention formula

@@ -1317,3 +1317,63 @@ def test_sm120_hd512_tile_mn_validation():
     for tile_m, tile_n in ((16, 64), (32, 32)):
         with pytest.raises(ValueError, match=r"SM120 hd512 requires tile_mn=\(16, 32\)"):
             select_fwd_config(decode._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+
+
+def test_sm120_hd512_wide_gqa_decode_and_varlen_without_hint():
+    # Finding 7: 32/64 Q-heads per KV-head decode uses 64-row packed kernel + split-KV.
+    for h in (32, 64):
+        wide = make_inputs(
+            device_arch=120, num_sms=188, head_dim=512, head_dim_v=512,
+            num_heads=h, num_heads_kv=1, batch_size=8, total_q=8,
+            max_seqlen_q=1, max_seqlen_k=4096, requested_num_splits=None,
+        )
+        cfg = select_fwd_config(wide)
+        assert (cfg.tile_m, cfg.tile_n, cfg.pack_gqa) == (64, 32, True)
+        assert cfg.num_splits > 1
+        # Explicit split request also keeps the 64-row packed kernel.
+        cfg_split = select_fwd_config(wide._replace(requested_num_splits=16))
+        assert (cfg_split.tile_m, cfg_split.pack_gqa, cfg_split.num_splits) == (64, True, 16)
+        # Opting out of pack_gqa falls back to 16-row decode.
+        cfg_unpack = select_fwd_config(wide._replace(pack_gqa=False))
+        assert (cfg_unpack.tile_m, cfg_unpack.pack_gqa) == (16, False)
+
+    # Finding 8: varlen decode without max_seqlen_q hint uses total_q / batch_size.
+    varlen_no_hint = make_inputs(
+        device_arch=120, num_sms=188, head_dim=512, head_dim_v=512,
+        num_heads=16, num_heads_kv=2, batch_size=8, total_q=8,
+        max_seqlen_q=8, max_seqlen_k=8192, has_cu_seqlens_q=True,
+        has_max_seqlen_q_hint=False, requested_num_splits=None,
+    )
+    cfg_vl = select_fwd_config(varlen_no_hint)
+    assert (cfg_vl.tile_m, cfg_vl.tile_n, cfg_vl.pack_gqa) == (16, 32, True)
+    assert cfg_vl.num_splits > 1
+
+
+def test_sm120_hd512_and_mla_strict_config_validation():
+    from flash_attn.cute.config import (
+        MlaFwdHeuristicInputs,
+        select_mla_fwd_config,
+        validate_mla_fwd_config,
+    )
+
+    prefill = make_inputs(device_arch=120, head_dim=512, head_dim_v=512, num_heads=3, num_heads_kv=1)
+    cfg = select_fwd_config(prefill)
+    for bad in (replace(cfg, use_2cta_instrs=True), replace(cfg, q_stage=2), replace(cfg, use_clc_scheduler=True)):
+        with pytest.raises(ValueError, match="SM120 hd512 does not support extra config overrides"):
+            validate_fwd_config(bad, prefill)
+    with pytest.raises(ValueError, match="pack_gqa=True requires 1 < qhead_per_kvhead dividing"):
+        select_fwd_config(prefill._replace(pack_gqa=True))
+
+    mla_fwd = make_inputs(
+        device_arch=120, head_dim=128, head_dim_v=512, num_heads=3, num_heads_kv=1,
+        max_seqlen_q=1, total_q=1, requested_num_splits=None,
+    )
+    mla_in = MlaFwdHeuristicInputs(fwd=mla_fwd)
+    mla_cfg = select_mla_fwd_config(mla_in)
+    with pytest.raises(ValueError, match="pack_gqa=True requires 1 < qhead_per_kvhead dividing"):
+        select_mla_fwd_config(MlaFwdHeuristicInputs(fwd=mla_fwd._replace(pack_gqa=True)))
+    with pytest.raises(ValueError, match=r"num_splits must be in \[1, 256\]"):
+        validate_mla_fwd_config(replace(mla_cfg, num_splits=300), mla_in)
+    for bad_mla in (replace(mla_cfg, kernel="2cta"), replace(mla_cfg, q_stage=2)):
+        with pytest.raises(ValueError, match="SM120 \\(128, 512\\) MLA does not support extra config overrides"):
+            validate_mla_fwd_config(bad_mla, mla_in)
