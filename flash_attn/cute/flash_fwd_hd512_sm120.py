@@ -375,7 +375,14 @@ class FlashAttentionForwardHd512Sm120:
             row0 = warp_m * 16 + lane_idx // 4
             row1 = row0 + 8
 
-            if n_block_min < n_block_max:
+            # With seqused_q, the padded scheduler also launches tiles past the end of a sequence.
+            # They own no rows, and an empty sequence has no valid q index to give to mask_mod.
+            num_rows = (
+                seqlen.seqlen_q * self.qhead_per_kvhead
+                if const_expr(self.pack_gqa)
+                else seqlen.seqlen_q
+            )
+            if m_block * self.tile_m < num_rows and n_block_min < n_block_max:
                 # 1. Load Q into sQ (64x512) once per CTA
                 mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
                 if const_expr(not self.pack_gqa):
@@ -1292,7 +1299,14 @@ class FlashAttentionDecodeHd512Sm120:
             row_sum_0 = Float32(0.0)
             row_sum_1 = Float32(0.0)
 
-            if n_block_min < n_block_max:
+            # With seqused_q, the padded scheduler also launches tiles past the end of a sequence.
+            # They own no rows, and an empty sequence has no valid q index to give to mask_mod.
+            num_rows = (
+                seqlen.seqlen_q * self.qhead_per_kvhead
+                if const_expr(self.pack_gqa)
+                else seqlen.seqlen_q
+            )
+            if m_block * self.tile_m < num_rows and n_block_min < n_block_max:
                 gmem_thr = gmem_copy_in.get_slice(tidx)
                 mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
                 if const_expr(not self.pack_gqa):

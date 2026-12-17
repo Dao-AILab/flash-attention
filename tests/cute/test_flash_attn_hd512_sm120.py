@@ -39,7 +39,7 @@ def _peaked_inputs(lens_q, lens_k, heads, heads_kv, dtype=torch.bfloat16):
     return q.to(dtype), k.to(dtype), v.to(dtype)
 
 
-def _ref(q, k, v, causal=False, sink=None):
+def _ref(q, k, v, causal=False, sink=None, allowed=None):
     """(O, LSE) of one sequence, (s_q, h, d) and (h, s_q); rows without a visible key give 0 / -inf."""
     s_q, heads, d = q.shape
     s_k, g = k.shape[0], heads // k.shape[1]
@@ -47,6 +47,8 @@ def _ref(q, k, v, causal=False, sink=None):
     if causal:
         limit = torch.arange(s_q, device=q.device)[:, None] + s_k - s_q
         s = s.masked_fill(torch.arange(s_k, device=q.device)[None] > limit, -math.inf)
+    if allowed is not None:
+        s = s.masked_fill(~allowed, -math.inf)
     if sink is not None:
         s = torch.cat([s, sink.float()[:, None, None].expand(heads, s_q, 1)], -1)
     if s.shape[-1] == 0:
@@ -98,9 +100,11 @@ def _call(q, k, v, lens_q, lens_k, layout, **kw):
     return [(out[a:b], lse[:, a:b]) for a, b in itertools.pairwise(starts)], configs[-1]
 
 
-def _check(results, q, k, v, lens_q, lens_k, causal=False, sink=None):
+def _check(results, q, k, v, lens_q, lens_k, causal=False, sink=None, allowed=None):
     for i, (out, lse) in enumerate(results):
-        o_ref, l_ref = _ref(q[i, : lens_q[i]], k[i, : lens_k[i]], v[i, : lens_k[i]], causal, sink)
+        if lens_q[i] == 0:
+            continue
+        o_ref, l_ref = _ref(q[i, : lens_q[i]], k[i, : lens_k[i]], v[i, : lens_k[i]], causal, sink, None if allowed is None else allowed[i])
         assert not out.isnan().any(), f"sequence {i}: NaN in O"
         err = (out.float() - o_ref).abs().max() / o_ref.abs().max().clamp_min(1e-6)
         assert err.item() < 0.02, f"sequence {i}: O relative error {err.item():.2e}"
@@ -479,6 +483,58 @@ def test_sm120_hd512_vectorized_mask_mod_rejected(seqlen_q):
     mask_mod.__vec_size__ = 32
     with pytest.raises(ValueError, match="vec_size 32"):
         flash_attn_func(q, k, v, mask_mod=mask_mod)
+
+
+def _make_table_mask_mod():
+    """aux[0]: int32 (b, h, s_q, s_k) keep table. aux[1]: flag set on an index outside the sequence."""
+    import cutlass
+    from cutlass import cute
+    from flash_attn.cute import utils
+
+    @cute.jit
+    def mask_mod(b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+        table, flag = aux_tensors
+        b, h, q_idx, kv_idx = [utils.ssa_to_scalar(x) for x in (b, h, q_idx, kv_idx)]
+        if (
+            q_idx < 0
+            or q_idx >= seqlen_info.seqlen_q
+            or kv_idx < 0
+            or kv_idx >= seqlen_info.seqlen_k
+        ):
+            flag[0] = cutlass.Int32(1)
+        keep = table[b, h, cutlass.max(q_idx, 0), cutlass.max(kv_idx, 0)]
+        return utils.scalar_to_ssa(keep != 0, cutlass.Boolean)
+
+    return mask_mod
+
+
+@pytest.mark.parametrize("layout", ["dense", "cu", "seqused"])
+@pytest.mark.parametrize(
+    "seqlen_q,num_splits,pack_gqa",
+    [(130, 1, False), (130, 1, True), (130, 3, None), (1, 1, None), (1, 3, None)],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_mask_mod_table(seqlen_q, num_splits, pack_gqa, layout):
+    """Batch, query head, q and kv seen by mask_mod, incl. rows without keys and an empty sequence."""
+    lens_q, lens_k = [seqlen_q] * 3, [300] * 3
+    if layout != "dense":
+        lens_q[1], lens_k = 0, [300, 100, 33]
+    q, k, v = _peaked_inputs(lens_q, lens_k, 8, 2)
+    table = torch.zeros(3, 8, seqlen_q, 300, dtype=torch.int32, device="cuda")
+    if not is_fake_mode():
+        table = (torch.rand(table.shape, device="cuda") < 0.15).int()
+        table[:, ::3, ::5] = 0
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    results, config = _call(
+        q, k, v, lens_q, lens_k, layout, num_splits=num_splits, pack_gqa=pack_gqa,
+        mask_mod=_make_table_mask_mod(), aux_tensors=[table, flag],
+    )
+    assert config.tile_m == (64 if seqlen_q == 130 and num_splits == 1 else 16)
+    if is_fake_mode():
+        return
+    assert flag.item() == 0, "mask_mod called with an index outside the sequence"
+    allowed = [table[i, :, :n, :m] != 0 for i, (n, m) in enumerate(zip(lens_q, lens_k))]
+    _check(results, q, k, v, lens_q, lens_k, allowed=allowed)
 
 
 @pytest.mark.skipif(
