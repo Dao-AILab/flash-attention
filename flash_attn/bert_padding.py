@@ -84,7 +84,8 @@ class IndexFirstAxisResidual(torch.autograd.Function):
         assert grad_output.ndim >= 2
         other_shape = grad_output.shape[1:]
         assert grad_residual.shape[1:] == other_shape
-        grad_input = grad_residual
+        # The incoming gradient may be shared or expanded by a reduction.
+        grad_input = grad_residual.clone()
         # grad_input[indices] += grad_output
         indices = indices.reshape(indices.shape[0], *((1,) * (grad_output.ndim - 1)))
         indices = indices.expand_as(grad_output)
