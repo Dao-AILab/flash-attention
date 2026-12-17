@@ -1392,3 +1392,46 @@ def test_sm120_hd512_and_mla_strict_config_validation():
     for bad_mla in (replace(mla_cfg, kernel="2cta"), replace(mla_cfg, q_stage=2)):
         with pytest.raises(ValueError, match="SM120 \\(128, 512\\) MLA does not support extra config overrides"):
             validate_mla_fwd_config(bad_mla, mla_in)
+
+
+def test_splitkv_caps_partial_output_memory_on_long_varlen_prefill():
+    # High-SM GPU + large varlen prefill with head_dim=256: 1 split already needs 1 GiB
+    # for FP32 out_partial (32768 * 32 * 256 * 4 bytes); unbounded splits would OOM (~105 GiB).
+    inputs = make_inputs(
+        device_arch=100,
+        num_sms=200,
+        head_dim=256,
+        head_dim_v=256,
+        num_heads=32,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=32768,
+        total_k=32768,
+        max_seqlen_q=32768,
+        max_seqlen_k=32768,
+        requested_num_splits=None,
+        requested_use_swapab=None,
+        has_cu_seqlens_q=True,
+        has_cu_seqlens_k=True,
+    )
+    cfg = select_fwd_config(inputs)
+    partial_bytes = cfg.num_splits * inputs.total_q * inputs.num_heads * inputs.head_dim_v * 4
+    assert partial_bytes <= 2 << 30
+
+
+def test_splitkv_memory_cap_leaves_decode_unconstrained():
+    decode = make_inputs(
+        **{
+            **_DECODE,
+            "num_sms": 200,
+            "head_dim": 256,
+            "head_dim_v": 256,
+            "num_heads": 16,
+            "num_heads_kv": 1,
+            "total_q": 64,
+            "total_k": 65536,
+            "max_seqlen_k": 65536,
+        }
+    )
+    cfg = select_fwd_config(decode)
+    assert cfg.num_splits > 16
