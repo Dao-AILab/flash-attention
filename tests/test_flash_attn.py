@@ -2648,6 +2648,47 @@ def test_flash_attn_kvcache_paged_block_table_bounds(append_knew, paged_kv_block
 
 
 @pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
+def test_flash_attn_varlen_paged_block_table_bounds():
+    # Regression test for issue #3246. A paged varlen call must not fall back to the
+    # unpaged kernel when block_table has zero columns, and cu_seqlens_k must not
+    # address more tokens than block_table can map.
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, nheads, d, page_block_size = 2, 1, 64, 256
+
+    q = torch.randn(batch_size, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(4, page_block_size, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    cu_seqlens_q = torch.tensor([0, 1, 2], device=device, dtype=torch.int32)
+
+    # A 0-column block_table has a null data pointer and would be mistaken for unpaged KV.
+    cu_seqlens_k = torch.tensor([0, 256, 512], device=device, dtype=torch.int32)
+    empty_block_table = torch.empty((batch_size, 0), device=device, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="block_table"):
+        flash_attn_varlen_func(
+            q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, 256,
+            block_table=empty_block_table,
+        )
+
+    # One page per sequence gives capacity 256, but cu_seqlens_k asks for 512 keys.
+    cu_seqlens_k = torch.tensor([0, 512, 1024], device=device, dtype=torch.int32)
+    block_table = torch.zeros((batch_size, 1), device=device, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="block_table"):
+        flash_attn_varlen_func(
+            q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, 512,
+            block_table=block_table,
+        )
+
+    # Positive control: exactly at capacity must still work.
+    cu_seqlens_k = torch.tensor([0, 256, 512], device=device, dtype=torch.int32)
+    out = flash_attn_varlen_func(
+        q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, 256,
+        block_table=block_table,
+    )
+    assert out.shape == q.shape
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
 def test_flash_attn_kvcache_cache_batch_idx_length():
     # Regression test for issue #3097. The split-KV kernel reads cache_batch_idx[b] for every
     # b < batch_size, so mha_fwd_kvcache must reject a cache_batch_idx whose length is not

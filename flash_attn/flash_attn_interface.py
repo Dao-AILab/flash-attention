@@ -58,6 +58,33 @@ def round_multiple(x, m):
     return (x + m - 1) // m * m
 
 
+def _check_varlen_paged_kv_bounds(cu_seqlens_k, block_table, page_block_size):
+    """Reject paged-varlen shapes that would read block_table out of bounds."""
+    if block_table is None:
+        return
+    max_num_blocks_per_seq = block_table.size(1)
+    if max_num_blocks_per_seq <= 0:
+        raise RuntimeError(
+            "flash_attn_varlen_func: block_table must have at least one column when paged KV is used; "
+            "a 0-column table has no addressable pages and cannot be treated as paged KV."
+        )
+    # .max().item() would synchronize with the host, so skip during CUDA graph capture.
+    # Callers must keep sequence lengths within capacity on every replay.
+    if getattr(torch.cuda, "is_current_stream_capturing", lambda: False)():
+        return
+    cu_seqlens_k_cpu = cu_seqlens_k.to(device="cpu", dtype=torch.int64)
+    seqlens_k = cu_seqlens_k_cpu[1:] - cu_seqlens_k_cpu[:-1]
+    max_seqlen_k = int(seqlens_k.max().item())
+    capacity = max_num_blocks_per_seq * page_block_size
+    if max_seqlen_k > capacity:
+        raise RuntimeError(
+            f"flash_attn_varlen_func: max(seqlens_k) (= {max_seqlen_k}) exceeds the capacity "
+            f"addressable by block_table (max_num_blocks_per_seq * page_block_size = {capacity}). "
+            "Allocate more columns in block_table, otherwise the kernel would index block_table "
+            "out of bounds."
+        )
+
+
 # torch.compile() support is only enabled for pytorch >= 2.4
 # The reason for this is that we are using the new custom_op and register_fake
 # APIs, which support inplace modification of inputs in the function itself
@@ -1452,6 +1479,9 @@ def flash_attn_varlen_func(
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
+        block_table: (batch_size, max_num_blocks_per_seq), dtype torch.int32. If provided, k and v
+           use the paged layout (num_blocks, page_block_size, nheads_k, headdim), and every
+           sequence length in cu_seqlens_k must fit within max_num_blocks_per_seq * page_block_size.
     Return:
         out: (total, nheads, headdim).
         softmax_lse [optional, if return_attn_probs=True]: (nheads, total_q_seqlen). The
@@ -1461,6 +1491,8 @@ def flash_attn_varlen_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    if block_table is not None:
+        _check_varlen_paged_kv_bounds(cu_seqlens_k, block_table, k.size(1))
     return FlashAttnVarlenFunc.apply(
         q,
         k,
