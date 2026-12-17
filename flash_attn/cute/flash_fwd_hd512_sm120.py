@@ -10,7 +10,7 @@
 # Key design choices for zero register spills and high Tensor Core utilization:
 #   - tile_m=64, tile_n=32, d_chunk=128 (4 chunks across head_dim=512), 256 threads (8 warps = 4x2)
 #   - SMEM = sQ (64x512 = 64 KB) + 2-stage sKV (2x32x128 = 16 KB) + sP (64x32 = 4 KB)
-#            + sRed (64x2 fp32 = 0.5 KB) = 84.5 KB <= 99 KB
+#            + sRed (64x4 fp32 = 1 KB) = 85 KB <= 99 KB
 #   - QK uses (4 in M) x (2 in N) warps -> 8 regs/thread for acc_S, 1x FLOPs
 #   - PV uses (4 in M) x (2 in D) warps on each 32x128 V chunk -> 32 regs/chunk x 4 = 128 regs/thread
 #     for acc_O (zero local-memory spills)
@@ -600,7 +600,7 @@ class FlashAttentionForwardHd512Sm120:
                     lm1 = cutlass.max(lm1, cute.arch.shuffle_sync_bfly(lm1, offset=1))
                     lm1 = cutlass.max(lm1, cute.arch.shuffle_sync_bfly(lm1, offset=2))
 
-                    # Cross-warp reduction across warp_nd in {0, 1} via sRed[64, 2]
+                    # Cross-warp reduction across warp_nd in {0, 1}: sRed columns 0-1 hold row maxima, 2-3 row sums
                     if lane_idx % 4 == 0:
                         sRed[row0, warp_nd] = lm0
                         sRed[row1, warp_nd] = lm1
@@ -673,11 +673,12 @@ class FlashAttentionForwardHd512Sm120:
                     rP.store(acc_S.load().to(self.dtype))
                     cute.copy(st_p, smem_copy_P_st.retile(rP), taccPsP)
                     if lane_idx % 4 == 0:
-                        sRed[row0, warp_nd] = ls0
-                        sRed[row1, warp_nd] = ls1
+                        # Not the row-max columns: the other warp may not have read those yet.
+                        sRed[row0, 2 + warp_nd] = ls0
+                        sRed[row1, 2 + warp_nd] = ls1
                     cute.arch.barrier()
-                    row_sum_0 += sRed[row0, 0] + sRed[row0, 1]
-                    row_sum_1 += sRed[row1, 0] + sRed[row1, 1]
+                    row_sum_0 += sRed[row0, 2] + sRed[row0, 3]
+                    row_sum_1 += sRed[row1, 2] + sRed[row1, 3]
 
                     # --- PV across 4 chunks of 128 (V_chunk0 is already in stage 0!) ---
                     for c in cutlass.range_constexpr(self.num_chunks):
