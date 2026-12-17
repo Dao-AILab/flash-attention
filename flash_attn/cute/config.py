@@ -1902,9 +1902,7 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     return config
 
 
-def _sm120_hd512_config(
-    tile_m: int, tile_n: int, num_splits: int, pack_gqa: bool
-) -> FwdConfig:
+def _sm120_hd512_config(tile_m: int, tile_n: int, num_splits: int, pack_gqa: bool) -> FwdConfig:
     return FwdConfig(
         device_capacity=12,
         tile_m=tile_m,
@@ -2049,9 +2047,7 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
                 num_splits = _hd512_num_splits_heuristic(
                     total_mblocks, inputs.num_sms, num_n_blocks, 32
                 )
-        if (
-            inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m
-        ) or (
+        if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
             inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
         ):
             raise ValueError(
@@ -2999,9 +2995,7 @@ def validate_mla_fwd_config(config: MlaFwdConfig, inputs: MlaFwdHeuristicInputs)
             raise ValueError(
                 f"pack_gqa={fwd.pack_gqa} disagrees with config.pack_gqa={config.pack_gqa}"
             )
-        if config.pack_gqa and not (
-            inputs.nheads_per_kv > 1 and 16 % inputs.nheads_per_kv == 0
-        ):
+        if config.pack_gqa and not (inputs.nheads_per_kv > 1 and 16 % inputs.nheads_per_kv == 0):
             raise ValueError(
                 f"SM120 (128, 512) MLA pack_gqa=True requires 1 < qhead_per_kvhead dividing "
                 f"tile_m=16, got {inputs.nheads_per_kv}"
