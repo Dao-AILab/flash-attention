@@ -831,6 +831,28 @@ def validate_registers(config: "FwdConfig") -> None:
 # Per-CTA opt-in limit for the SM80-style forward on these architectures.
 _SM80_FWD_99KIB_ARCHS = (86, 89, 120, 121)
 _SM80_FWD_99KIB_SMEM_BYTES = 99 * 1024
+# sm_80 and sm_87 allow 163 KiB per CTA.
+_SM80_FWD_163KIB_ARCHS = (80, 87)
+_SM80_FWD_163KIB_SMEM_BYTES = 163 * 1024
+# The SM80 forward keeps the O accumulator of its warp (16 rows x its columns of head_dim_v, fp32)
+# in registers: tile_m * head_dim_v / num_threads values per thread. Beyond 128 it spills to local
+# memory (head_dim 256 at 128x64 runs at about half the speed of 64x64 on A100).
+SM80_MAX_ACC_O_PER_THREAD = 128
+# The warps form a column (4 warps x 16 rows; the MMA repeats over tile_m), so head_dim_v above
+# 256 cannot keep O in registers at any tile.
+SM80_FWD_NUM_THREADS = 128
+SM80_MAX_HEAD_DIM_V = 256
+
+
+def sm80_fwd_smem_capacity(device_arch: int) -> int:
+    """Per-CTA shared memory of the SM80-style forward (SM8x and SM12x)."""
+    if device_arch in _SM80_FWD_163KIB_ARCHS:
+        return _SM80_FWD_163KIB_SMEM_BYTES
+    return _SM80_FWD_99KIB_SMEM_BYTES
+
+
+def sm80_acc_o_fits_registers(tile_m: int, head_dim_v: int) -> bool:
+    return tile_m * round_up(head_dim_v, 16) <= SM80_MAX_ACC_O_PER_THREAD * SM80_FWD_NUM_THREADS
 
 
 def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> int:
@@ -846,12 +868,42 @@ def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int)
     return max(qkv_bytes, tile_m * vo_row_bytes)
 
 
+def select_sm80_tile(inputs: FwdHeuristicInputs) -> tuple[int, int]:
+    """Largest SM8x tile that fits shared memory and the O accumulator's register budget.
+
+    128x64 where it fits, else the first smaller tile that does (e.g. 64x64 at head_dim 256 on
+    A100).
+    """
+    capacity = sm80_fwd_smem_capacity(inputs.device_arch)
+    candidates = ((128, 64), (64, 64), (64, 48), (64, 32), (64, 16))
+    fits_smem = [
+        t for t in candidates if sm80_fwd_smem_bytes(inputs, tile_m=t[0], tile_n=t[1]) <= capacity
+    ]
+    fits_regs = [t for t in fits_smem if sm80_acc_o_fits_registers(t[0], inputs.head_dim_v)]
+    # No fitting tile: return the first candidate and let validate_fwd_config report why.
+    return (fits_regs or fits_smem or candidates)[0]
+
+
+def validate_sm80_fwd(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
+    """Reject SM8x forward configs that the kernel cannot run."""
+    if inputs.head_dim_v_padded > SM80_MAX_HEAD_DIM_V:
+        raise ValueError(
+            f"SM80 forward supports head_dim_v <= {SM80_MAX_HEAD_DIM_V}, got {inputs.head_dim_v}"
+        )
+    if config.tile_m % 64 != 0:
+        raise ValueError(
+            f"SM80 forward requires tile_m to be a multiple of 64, got {config.tile_m}"
+        )
+
+
 def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool, bool]:
     """Resolve tile and SM90-specific flags before shape-dependent policies."""
     tile_m, tile_n, mma_pv_is_rs, intra_wg_overlap = 128, 128, False, False
     match inputs.device_capacity:
         case 8:
             tile_n = 64
+            if not inputs.use_block_sparsity:
+                tile_m, tile_n = select_sm80_tile(inputs)
         case 9:
             tile_m, tile_n, mma_pv_is_rs, intra_wg_overlap = select_sm90_tile(
                 inputs.head_dim,
@@ -2350,12 +2402,15 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     ):
         raise ValueError(f"SM{capacity} forward does not expose SM90 MMA flags")
     if capacity not in (10, 11):
-        if inputs.device_arch in _SM80_FWD_99KIB_ARCHS:
+        if capacity == 8:
+            validate_sm80_fwd(config, inputs)
+        if capacity in (8, 12):
             smem_bytes = sm80_fwd_smem_bytes(inputs, tile_m=config.tile_m, tile_n=config.tile_n)
-            if smem_bytes > _SM80_FWD_99KIB_SMEM_BYTES:
+            smem_capacity = sm80_fwd_smem_capacity(inputs.device_arch)
+            if smem_bytes > smem_capacity:
                 raise ValueError(
                     f"SM{inputs.device_arch} forward needs {smem_bytes} bytes of shared memory; "
-                    f"SM{inputs.device_arch} provides {_SM80_FWD_99KIB_SMEM_BYTES}"
+                    f"SM{inputs.device_arch} provides {smem_capacity}"
                 )
         if capacity in (8, 12) and inputs.page_size is not None:
             if inputs.head_dim % 8 or inputs.head_dim_v % 8:

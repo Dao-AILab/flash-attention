@@ -1300,3 +1300,47 @@ def test_sm100_hd512_tile_mn_validation():
     for tile_m, tile_n in ((64, 128), (64, 64)):
         with pytest.raises(ValueError, match=r"SM100 hd512 2CTA requires tile_mn=\(128, 128\)"):
             select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+
+
+# SM80 forward: tile selection by shared memory and by the O accumulator's register budget.
+_SM80 = dict(device_arch=80, num_sms=108, causal=True)
+
+
+@pytest.mark.parametrize(
+    ("device_arch", "head_dim", "head_dim_v", "expected"),
+    [
+        (80, 64, 64, (128, 64)),
+        (80, 128, 128, (128, 64)),
+        (80, 192, 128, (128, 64)),
+        # 128 rows x 192 or 256 columns over 128 threads would spill the O accumulator.
+        (80, 192, 192, (64, 64)),
+        (80, 256, 256, (64, 64)),
+        (86, 128, 128, (128, 64)),
+        (86, 256, 256, (64, 64)),
+    ],
+)
+def test_sm80_tile_selection(device_arch, head_dim, head_dim_v, expected):
+    inputs = make_inputs(**{**_SM80, "device_arch": device_arch}, head_dim=head_dim,
+                         head_dim_v=head_dim_v)
+    config = select_fwd_config(inputs)
+
+    assert (config.tile_m, config.tile_n) == expected
+    assert config.num_splits == 1
+    validate_fwd_config(config, inputs)
+    assert config_module.sm80_acc_o_fits_registers(config.tile_m, head_dim_v)
+
+
+@pytest.mark.parametrize(
+    ("changes", "config_changes", "match"),
+    [
+        ({"head_dim": 512, "head_dim_v": 512}, {}, "head_dim_v <= 256"),
+        ({**_HD256}, dict(tile_m=128, tile_n=128), "bytes of shared"),
+        ({**_HD128}, dict(tile_m=96), "multiple of 64"),
+        ({**_HD128}, dict(num_splits=4), "SM100-only options"),
+        ({**_HD256, "page_size": 16}, {}, None),
+    ],
+)
+def test_sm80_validation(changes, config_changes, match):
+    inputs = make_inputs(**{**_SM80, **changes})
+    with pytest.raises(ValueError, match=match) if match else nullcontext():
+        validate_fwd_config(replace(select_fwd_config(inputs), **config_changes), inputs)
