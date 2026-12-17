@@ -1208,12 +1208,18 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                         )
                         smem_pipe_read = self.advance_pipeline(smem_pipe_read)
                         smem_pipe_write = self.advance_pipeline(smem_pipe_write)
-                # The remaining iterations have no seqlen masking
+                # The remaining iterations have no seqlen masking. With plain causal attention they
+                # are entirely left of the causal boundary of every row of the tile: no mask at all.
+                no_mask_needed = const_expr(
+                    self.is_causal and not self.is_local and self.mask_mod is None
+                )
                 for n_tile in cutlass.range(n_block - n_block_min, unroll=1):
                     compute_one_n_block(
                         n_block - n_tile - 1, smem_pipe_read, smem_pipe_write,
                         seqlen=seqlen, is_first_n_block=False,
-                        mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False)
+                        mask_fn=None
+                        if const_expr(no_mask_needed)
+                        else partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False),
                     )
                     smem_pipe_read = self.advance_pipeline(smem_pipe_read)
                     smem_pipe_write = self.advance_pipeline(smem_pipe_write)
