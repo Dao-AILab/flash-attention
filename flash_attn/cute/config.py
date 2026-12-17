@@ -1939,7 +1939,8 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         )
         wants_split = inputs.requested_num_splits is not None and inputs.requested_num_splits > 1
         if prefer_64_pack_decode:
-            is_decode = est_seqlen_q == 1 or est_seqlen_q * h <= 64
+            # Up to 16 query tokens, the limit these ratios had on the 16-row kernel.
+            is_decode = est_seqlen_q <= 16
         else:
             packed_q_16 = est_seqlen_q * (h if can_pack_16 else 1)
             is_decode = est_seqlen_q == 1 or packed_q_16 <= 16

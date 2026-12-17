@@ -721,6 +721,20 @@ def test_sm120_hd512_wide_gqa_decode_packed_64(heads):
     _check(results, q, k, v, lens_q, lens_k, causal=True)
 
 
+@pytest.mark.parametrize("heads,seqlen_q", [(32, 3), (64, 2), (32, 16)])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_wide_gqa_few_tokens_packed_64(heads, seqlen_q):
+    """A few query tokens at 32/64 Q-heads per KV-head also use packed tile_m=64 + split-KV."""
+    lens_q, lens_k = [seqlen_q] * 3, [512, 1024, 1537]
+    q, k, v = _peaked_inputs(lens_q, lens_k, heads, 1)
+    results, config = _call(q, k, v, lens_q, lens_k, "seqused", causal=True, num_splits=0)
+    assert (config.tile_m, config.pack_gqa) == (64, True)
+    assert config.num_splits > 1
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal=True)
+
+
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_sm120_hd512_varlen_decode_without_max_seqlen_q():
     """Varlen decode without max_seqlen_q hint still selects tile_m=16 decode + splits."""

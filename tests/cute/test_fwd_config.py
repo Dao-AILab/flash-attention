@@ -1349,6 +1349,21 @@ def test_sm120_hd512_wide_gqa_decode_and_varlen_without_hint():
     assert cfg_vl.num_splits > 1
 
 
+def test_sm120_hd512_wide_gqa_few_query_tokens():
+    # 32/64 Q-heads per KV-head keep the packed 64-row split-KV path up to 16 query tokens.
+    for h, seqlen_q in ((32, 2), (32, 3), (32, 16), (64, 2), (64, 16)):
+        few = make_inputs(
+            device_arch=120, num_sms=188, head_dim=512, head_dim_v=512,
+            num_heads=h, num_heads_kv=1, batch_size=1, total_q=seqlen_q,
+            max_seqlen_q=seqlen_q, max_seqlen_k=4096, requested_num_splits=None,
+        )
+        cfg = select_fwd_config(few)
+        assert (cfg.tile_m, cfg.pack_gqa) == (64, True)
+        assert cfg.num_splits > 1
+        prefill = select_fwd_config(few._replace(total_q=17, max_seqlen_q=17))
+        assert (prefill.tile_m, prefill.pack_gqa, prefill.num_splits) == (64, False, 1)
+
+
 def test_sm120_hd512_and_mla_strict_config_validation():
     from flash_attn.cute.config import (
         MlaFwdHeuristicInputs,
