@@ -231,8 +231,26 @@ __forceinline__ __device__ auto convert_type(Tensor<Engine, Layout> const &tenso
     constexpr int numel = decltype(size(tensor))::value;
     cutlass::NumericArrayConverter<To_type, From_type, numel> convert_op;
     // HACK: this requires tensor to be "contiguous"
-    auto frag = convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
-    return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
+    // Return a tensor that owns its register storage: a view of a local array would dangle once we return.
+    Tensor out = make_tensor<To_type>(tensor.layout());
+    *reinterpret_cast<cutlass::Array<To_type, numel> *>(out.data()) =
+        convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
+    return out;
+}
+
+// Converts tensor into out, a register tensor the caller allocated with the same number of elements.
+template <typename Engine, typename Layout, typename TensorOut>
+__forceinline__ __device__ void convert_type_out(Tensor<Engine, Layout> const &tensor, TensorOut &&out) {
+    using From_type = typename Engine::value_type;
+    using To_type = typename cute::remove_cvref_t<TensorOut>::value_type;
+    constexpr int FragmentSize = sizeof(From_type) > sizeof(To_type) ? sizeof(From_type) / sizeof(To_type) : sizeof(To_type) / sizeof(From_type);
+    static_assert(decltype(size(tensor))::value % FragmentSize == 0, "Fragment size does not vectorize properly");
+    Tensor frag = recast<cutlass::Array<From_type, FragmentSize> const>(tensor);
+    Tensor out_frg = recast<cutlass::Array<To_type, FragmentSize>>(out);
+    static_assert(decltype(size(frag))::value == decltype(size(out_frg))::value);
+    cutlass::NumericArrayConverter<To_type, From_type, FragmentSize> convert_op;
+    #pragma unroll
+    for (int i = 0; i < size(frag); ++i) { out_frg(i) = convert_op(frag(i)); }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -263,12 +281,12 @@ __forceinline__ __device__ auto convert_type_relu(Tensor<Engine, Layout> const &
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     // HACK: this requires tensor to be "contiguous"
     Tensor tensor_float2 = recast<float2>(tensor);
-    Tensor out_uint32 = make_tensor<uint32_t>(tensor_float2.layout());
+    Tensor out = make_tensor<To_type>(tensor.layout());  // owns its register storage
+    Tensor out_uint32 = recast<uint32_t>(out);           // view of `out`, valid while `out` lives
     #pragma unroll
     for (int i = 0; i < size(out_uint32); ++i) {
         out_uint32(i) = convert_relu2<To_type>(tensor_float2(i));
     }
-    Tensor out = make_tensor(make_rmem_ptr<To_type>(out_uint32.data()), tensor.layout());
 #else
     Tensor out = FLASH_NAMESPACE::convert_type<To_type>(tensor);
     FLASH_NAMESPACE::relu_(out);
