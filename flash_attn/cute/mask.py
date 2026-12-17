@@ -98,14 +98,17 @@ def mask_r2p_lambda(
 
 
 @cute.jit
-def sm90_col_to_r2p_idx(col_limit: Int32) -> Int32:
+def sm90_col_to_r2p_idx(col_limit: Int32, col_period: cutlass.Constexpr[int] = 8) -> Int32:
     """Transform SM90 MMA column coordinate to R2P element index.
 
     SM90 MMA accumulator column indices are non-contiguous: 0, 1, 8, 9, 16, 17, ...
     Element indices are contiguous: 0, 1, 2, 3, 4, 5, ...
     This converts a column-space threshold to element-space for r2p_bitmask_below/above.
+
+    col_period is the column distance between consecutive MMA atoms of one thread: 8 when a warp
+    owns all the columns, 8 * n when n warps take turns on groups of 8 columns (SM80 wide kernel).
     """
-    return col_limit // 8 * 2 + min(col_limit % 8, 2)
+    return col_limit // col_period * 2 + min(col_limit % col_period, 2)
 
 
 @cute.jit
@@ -161,6 +164,8 @@ class AttentionMask:
     window_size_right: Optional[Int32] = None
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1  # only pass in if we're doing PackGQA
     swap_AB: cutlass.Constexpr[bool] = False
+    # see sm90_col_to_r2p_idx
+    mma_col_period: cutlass.Constexpr[int] = 8
 
     @property
     def seqlen_q(self) -> Int32:
@@ -214,7 +219,9 @@ class AttentionMask:
                         for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
                             acc_S_mn[r, c] = -Float32.inf if oob else acc_S_mn[r, c]
                 else:
-                    seqlenk_col_limit_r2p = sm90_col_to_r2p_idx(seqlenk_col_limit)
+                    seqlenk_col_limit_r2p = sm90_col_to_r2p_idx(
+                        seqlenk_col_limit, self.mma_col_period
+                    )
                     mask_r2p_lambda(acc_S_mn, lambda s: r2p_bitmask_below(seqlenk_col_limit_r2p, s))
 
         elif const_expr(
@@ -303,7 +310,9 @@ class AttentionMask:
                                     else acc_S_mn[r, c]
                                 )
                         else:
-                            col_limit_r2p = sm90_col_to_r2p_idx(col_limit_right)
+                            col_limit_r2p = sm90_col_to_r2p_idx(
+                                col_limit_right, self.mma_col_period
+                            )
                             mask_r2p_lambda(
                                 acc_S_mn[r, None],
                                 lambda s: r2p_bitmask_below(col_limit_r2p, s),
@@ -346,8 +355,12 @@ class AttentionMask:
                                 if col_idx >= col_limit_right or col_idx < col_limit_left:
                                     acc_S_mn[r, c] = -Float32.inf
                         else:
-                            col_limit_right_r2p = sm90_col_to_r2p_idx(col_limit_right)
-                            col_limit_left_r2p = sm90_col_to_r2p_idx(col_limit_left)
+                            col_limit_right_r2p = sm90_col_to_r2p_idx(
+                                col_limit_right, self.mma_col_period
+                            )
+                            col_limit_left_r2p = sm90_col_to_r2p_idx(
+                                col_limit_left, self.mma_col_period
+                            )
 
                             def mask_gen_fn(s: int) -> Uint32:
                                 return r2p_bitmask_below(

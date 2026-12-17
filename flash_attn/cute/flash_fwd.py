@@ -6,6 +6,7 @@
 # Built on Cute-DSL example: https://github.com/NVIDIA/cutlass/blob/main/examples/python/CuTeDSL/ampere/flash_attention_v2.py
 
 import math
+import operator
 from types import SimpleNamespace
 from typing import Type, Callable, Optional
 from functools import partial
@@ -119,6 +120,8 @@ class FlashAttentionForwardBase:
                 f"mask_mod vec_size {self.mask_vec_size} not supported on Sm80/90/120 "
                 "due to accumulator thread ownership pattern."
             )
+        # SplitKV writes fp32 partial O / LSE per split (FlashAttentionForwardSm80 only).
+        self.is_split_kv = False
         self.arch = BaseDSL._get_dsl().get_arch_enum()
 
     @staticmethod
@@ -190,9 +193,15 @@ class FlashAttentionForwardBase:
         mCuSeqlensK_type: Type[cutlass.Numeric] | None,
         mSeqUsedQ_type: Type[cutlass.Numeric] | None,
         mSeqUsedK_type: Type[cutlass.Numeric] | None,
+        is_split_kv: bool = False,
     ):
         # Get the data type and check if it is fp16 or bf16
-        if const_expr(not (mQ_type == mK_type == mV_type == mO_type)):
+        if const_expr(is_split_kv):
+            if const_expr(not (mQ_type == mK_type == mV_type)):
+                raise TypeError("Q, K, V tensors must have the same data type")
+            if const_expr(mO_type != Float32):
+                raise TypeError("O tensor must be Float32 for SplitKV")
+        elif const_expr(not (mQ_type == mK_type == mV_type == mO_type)):
             raise TypeError("All tensors must have the same data type")
         if const_expr(mQ_type not in [cutlass.Float16, cutlass.BFloat16]):
             raise TypeError("Only Float16 or BFloat16 is supported")
@@ -582,24 +591,49 @@ class FlashAttentionForwardBase:
 
 
 class FlashAttentionForwardSm80(FlashAttentionForwardBase):
+    def __init__(self, *args, mma_n_warps: int = 1, is_split_kv: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        # mma_n_warps > 1 (wide kernel): the warps form a (num_warps / mma_n_warps) x mma_n_warps
+        # grid. Warp (m, n) owns 16 rows of the Q tile and every mma_n_warps-th group of 8 columns
+        # of both S = QK^T (K rows) and O (head_dim_v columns). The O accumulator per thread is then
+        # tile_m * head_dim_v / num_threads fp32 values, so head_dim_v 512 fits in registers with
+        # 8 warps and S / softmax are computed once for all of V. The warps of one row group
+        # exchange the row max and row sum of S and P itself through shared memory.
+        assert mma_n_warps in (1, 2), "mma_n_warps must be 1 or 2"
+        assert (self.num_threads // 32) % mma_n_warps == 0
+        self.mma_n_warps = mma_n_warps
+        self.P_in_smem = mma_n_warps > 1
+        if self.P_in_smem:
+            assert self.num_stages == 1 and not self.Q_in_regs
+            assert self.tile_m == (self.num_threads // 32 // mma_n_warps) * 16
+            assert self.tile_n % (16 * mma_n_warps) == 0
+            assert self.tile_hdimv % (16 * mma_n_warps) == 0
+        # SplitKV: grid y is the split index. Each CTA handles a contiguous slice of the K/V blocks
+        # of its (m_block, head, batch) tile and writes an fp32 partial O / LSE to mO[split] /
+        # mLSE[split]; FlashAttentionForwardCombine folds the splits afterwards.
+        self.is_split_kv = is_split_kv
+
     def _get_smem_layout_atom(self):
         sQ_layout_atom = sm80_utils.get_smem_layout_atom(self.dtype, self.tile_hdim)
         sK_layout_atom = sQ_layout_atom
         sV_layout_atom = sm80_utils.get_smem_layout_atom(self.dtype, self.tile_hdimv)
         sO_layout_atom = sV_layout_atom
-        sP_layout_atom = None
+        sP_layout_atom = (
+            sm80_utils.get_smem_layout_atom(self.dtype, self.tile_n) if self.P_in_smem else None
+        )
         return sQ_layout_atom, sK_layout_atom, sV_layout_atom, sO_layout_atom, sP_layout_atom
 
     def _get_tiled_mma(self):
+        warps_m = self.num_threads // 32 // self.mma_n_warps
         tiled_mma_qk = cute.make_tiled_mma(
             warp.MmaF16BF16Op(self.dtype, Float32, (16, 8, 16)),
-            (self.num_threads // 32, 1, 1),
-            permutation_mnk=(self.num_threads // 32 * 16, 16, 16),
+            (warps_m, self.mma_n_warps, 1),
+            permutation_mnk=(warps_m * 16, self.mma_n_warps * 16, 16),
         )
         tiled_mma_pv = cute.make_tiled_mma(
             warp.MmaF16BF16Op(self.dtype, Float32, (16, 8, 16)),
-            (self.num_threads // 32, 1, 1),
-            permutation_mnk=(self.num_threads // 32 * 16, 16, 16),
+            (warps_m, self.mma_n_warps, 1),
+            permutation_mnk=(warps_m * 16, self.mma_n_warps * 16, 16),
         )
         return tiled_mma_qk, tiled_mma_pv
 
@@ -622,6 +656,24 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             sQ: sQV_struct
             sK: sK_struct
 
+        if const_expr(self.P_in_smem):
+            sP_struct = cute.struct.Align[
+                cute.struct.MemRange[self.dtype, cute.cosize(self.sP_layout)], 1024
+            ]
+            # per-row exchange slots between the warps of a row group: (mma_n_warps, tile_m)
+            sRow_struct = cute.struct.Align[
+                cute.struct.MemRange[Float32, self.mma_n_warps * self.tile_m], 128
+            ]
+
+            @cute.struct
+            class SharedStorageQKVP:
+                sV: sV_struct
+                sQ: sQ_struct
+                sK: sK_struct
+                sP: sP_struct
+                sRow: sRow_struct
+
+            return SharedStorageQKVP
         return SharedStorageQKV if const_expr(not self.Q_in_regs) else SharedStorageSharedQV
 
     @cute.jit
@@ -658,8 +710,11 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         row_sum += exp(sink[head] - row_max). None reproduces the previous behavior exactly.
         """
         self._check_type(
-            *(t.element_type if t is not None else None for t in (mQ, mK, mV, mO, mLSE, mCuSeqlensQ, mCuSeqlensK, mSeqUsedQ, mSeqUsedK))
+            *(t.element_type if t is not None else None for t in (mQ, mK, mV, mO, mLSE, mCuSeqlensQ, mCuSeqlensK, mSeqUsedQ, mSeqUsedK)),
+            is_split_kv=self.is_split_kv,
         )
+        if const_expr(self.is_split_kv):
+            assert mLSE is not None, "SplitKV needs the partial LSE tensor"
         tiled_mma_qk, tiled_mma_pv = self._get_tiled_mma()
         self.num_mma_threads = tiled_mma_pv.size
         self.num_producer_threads = self.num_threads
@@ -672,16 +727,22 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         # Layout permutation: 4D non-varlen vs 3D varlen
         QO_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
         KV_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensK is None) else [0, 2, 1]
-        mQ, mO = [
-            cute.make_tensor(t.iterator, cute.select(t.layout, mode=QO_layout_transpose))
-            for t in (mQ, mO)
-        ]
+        num_splits = Int32(1)
+        O_layout_transpose = QO_layout_transpose
+        LSE_layout_transpose = [2, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 0]
+        if const_expr(self.is_split_kv):
+            # mO is (num_splits, [batch,] seqlen_q, num_head, head_dim_v) and mLSE
+            # (num_splits, [batch,] num_head, seqlen_q): the split mode goes last.
+            O_layout_transpose = [2, 4, 3, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 3, 2, 0]
+            LSE_layout_transpose = [3, 2, 1, 0] if const_expr(mCuSeqlensQ is None) else [2, 1, 0]
+            num_splits = mO.shape[0]
+        mQ = cute.make_tensor(mQ.iterator, cute.select(mQ.layout, mode=QO_layout_transpose))
+        mO = cute.make_tensor(mO.iterator, cute.select(mO.layout, mode=O_layout_transpose))
         mK, mV = [
             cute.make_tensor(t.iterator, cute.select(t.layout, mode=KV_layout_transpose))
             for t in (mK, mV)
         ]
         if const_expr(mLSE is not None):
-            LSE_layout_transpose = [2, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 0]
             mLSE = cute.make_tensor(mLSE.iterator, cute.select(mLSE.layout, mode=LSE_layout_transpose))
         if const_expr(self.pack_gqa):
             nheads_kv = mK.shape[2]
@@ -703,7 +764,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             num_block=cute.ceil_div(cute.size(mQ.shape[0]), self.tile_m),
             num_head=cute.size(mQ.shape[2]),
             num_batch=num_batch,
-            num_splits=1,
+            num_splits=num_splits,
             seqlen_k=0,
             headdim=mQ.shape[1],
             headdim_v=mV.shape[1],
@@ -716,6 +777,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             mSeqUsedQ=mSeqUsedQ,
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
             cu_total_splits_m_blocks_ptr=mCuTotalSplitsMBlocks,
+            is_split_kv=self.is_split_kv,
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
@@ -752,6 +814,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             TileScheduler,
             blocksparse_tensors,
             aux_data,
+            num_splits,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -793,6 +856,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         TileScheduler: cutlass.Constexpr[Callable],
         blocksparse_tensors: Optional[BlockSparseTensors],
         aux_data: AuxData = AuxData(),
+        num_splits: Int32 = Int32(1),
     ):
         # Thread index, block index
         tidx, _, _ = cute.arch.thread_idx()
@@ -801,17 +865,18 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
         work_tile = tile_scheduler.initial_work_tile_info()
 
         if work_tile.is_valid_tile:
-            m_block, num_head, batch_size, _ = work_tile.tile_idx
+            m_block, num_head, batch_size, split_idx = work_tile.tile_idx
 
             block_info = BlockInfo(
                 self.tile_m,
                 self.tile_n,
                 self.is_causal,
                 self.is_local,
-                False,  # is_split_kv
+                self.is_split_kv,
                 window_size_left,
                 window_size_right,
                 qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+                num_splits=num_splits,
             )
             seqlen = SeqlenInfoQK.create(
                 batch_idx=batch_size,
@@ -830,7 +895,9 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                 tile_m=self.tile_m,
                 tile_n=self.tile_n,
             )
-            n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
+            n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block, split_idx)
+            # SplitKV: a split past the end of a short sequence owns no block at all.
+            is_empty_split = n_block_min >= n_block_max
             # For varlen, wasted grid tiles (where batch_idx >= num_batch) will have
             # seqlen_q=seqlen_k=0 and n_block_max=0.  Clamp to 0 so we don't use a
             # negative block index for K/V loads; the load/store predicates already
@@ -878,6 +945,9 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                 sV = cute.make_tensor(cute.recast_ptr(sQ.iterator, dtype=self.dtype), sV_layout)
             # Transpose view of V to tensor with layout (head_dim_v, tile_n) for tiled mma
             sVt = layout_utils.transpose_view(sV)
+            if const_expr(self.P_in_smem):
+                sP = storage.sP.get_tensor(sP_layout)
+                sRow = storage.sRow.get_tensor(cute.make_layout((self.mma_n_warps, self.tile_m)))
 
             gmem_thr_copy_K = gmem_tiled_copy_K.get_slice(tidx)
             gmem_thr_copy_V = gmem_tiled_copy_V.get_slice(tidx)
@@ -969,6 +1039,30 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                 tSsK=tSsK,
                 tOsVt=tOsVt,
             )
+            if const_expr(self.P_in_smem):
+                # P = softmax(S) goes registers (C layout of the QK mma) -> smem -> registers
+                # (A layout of the PV mma, ldmatrix): every warp of a row group needs all the P
+                # columns but computed only its own share of them.
+                smem_copy_atom_P_store = utils.get_smem_store_atom(
+                    self.arch.major * 10 + self.arch.minor, self.dtype
+                )
+                smem_thr_copy_P_store = cute.make_tiled_copy_C(
+                    smem_copy_atom_P_store, tiled_mma_qk
+                ).get_slice(tidx)
+                smem_thr_copy_P = utils.make_tiled_copy_A(smem_copy_atom_QK, tiled_mma_pv).get_slice(tidx)
+                cS_rows = cute.make_identity_tensor((self.tile_m, self.tile_n))
+                tScS_rows = layout_utils.reshape_acc_to_mn(thr_mma_qk.partition_C(cS_rows))
+                mma_params.tOrP = thr_mma_pv.make_fragment_A(thr_mma_pv.partition_A(sP))
+                smem_copy_params.smem_copy_atom_P_store = smem_copy_atom_P_store
+                smem_copy_params.smem_thr_copy_P_store = smem_thr_copy_P_store
+                smem_copy_params.smem_thr_copy_P = smem_thr_copy_P
+                smem_copy_params.tPsP = smem_thr_copy_P_store.partition_D(sP)
+                smem_copy_params.tOsP = smem_thr_copy_P.partition_S(sP)
+                smem_copy_params.sRow = sRow
+                smem_copy_params.tScS_mn = tScS_rows
+                # The column share (0 .. mma_n_warps - 1) of this thread's warp: with the MMA atom
+                # (16, 8, 16) the warps of a row group take turns on groups of 8 columns.
+                smem_copy_params.warp_n = (tScS_rows[0][1] // 8) % self.mma_n_warps
             if const_expr(mPageTable is not None):
                 load_K = partial(self.load_paged_KV, paged_kv_manager, sK, K_or_V="K")
                 load_V = partial(self.load_paged_KV, paged_kv_manager, sV, K_or_V="V")
@@ -1056,6 +1150,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                 window_size_left,
                 window_size_right,
                 self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+                mma_col_period=8 * self.mma_n_warps,
             )
             mask_fn = partial(
                 mask.apply_mask,
@@ -1113,12 +1208,18 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                         )
                         smem_pipe_read = self.advance_pipeline(smem_pipe_read)
                         smem_pipe_write = self.advance_pipeline(smem_pipe_write)
-                # The remaining iterations have no seqlen masking
+                # The remaining iterations have no seqlen masking. With plain causal attention they
+                # are entirely left of the causal boundary of every row of the tile: no mask at all.
+                no_mask_needed = const_expr(
+                    self.is_causal and not self.is_local and self.mask_mod is None
+                )
                 for n_tile in cutlass.range(n_block - n_block_min, unroll=1):
                     compute_one_n_block(
                         n_block - n_tile - 1, smem_pipe_read, smem_pipe_write,
                         seqlen=seqlen, is_first_n_block=False,
-                        mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False)
+                        mask_fn=None
+                        if const_expr(no_mask_needed)
+                        else partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False),
                     )
                     smem_pipe_read = self.advance_pipeline(smem_pipe_read)
                     smem_pipe_write = self.advance_pipeline(smem_pipe_write)
@@ -1139,28 +1240,125 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                         row = m_block * self.tile_m + tScS_mn[r][0]
                         q_head_idx = row % self.qhead_per_kvhead + num_head * self.qhead_per_kvhead
                         sink_val[r] = Float32(learnable_sink[q_head_idx])
+                if const_expr(self.is_split_kv):
+                    # Only split 0 owns the sink column; the combine adds the splits' exp(LSE).
+                    if split_idx > 0:
+                        if const_expr(not self.pack_gqa):
+                            sink_val = -Float32.inf
+                        else:
+                            sink_val.fill(-Float32.inf)
+            if const_expr(self.is_split_kv):
+                # An empty split still ran its (clamped) first block: drop that state, so that
+                # only the sink (split 0, if any) is left in its LSE.
+                if is_empty_split:
+                    softmax.reset()
+            if const_expr(self.P_in_smem):
+                # Each warp summed only its own columns of P: add up the warps of the row group.
+                # finalize() then does a quad reduction (sum over the 4 lanes holding one row), so
+                # leave total / 4 in every lane.
+                row_sum = softmax.row_sum
+                row_sum.store(utils.warp_reduce(row_sum.load(), operator.add, width=4))
+                warp_n = smem_copy_params.warp_n
+                tScS_rows = smem_copy_params.tScS_mn
+                for r in cutlass.range_constexpr(cute.size(row_sum)):
+                    sRow[warp_n, tScS_rows[r, 0][0]] = row_sum[r]
+                cute.arch.barrier()
+                for r in cutlass.range_constexpr(cute.size(row_sum)):
+                    row_sum[r] = (row_sum[r] + sRow[1 - warp_n, tScS_rows[r, 0][0]]) * 0.25
             row_scale = softmax.finalize(sink_val=sink_val)
             softmax.rescale_O(acc_O, row_scale)
+            if const_expr(self.is_split_kv):
+                if is_empty_split:
+                    # O = 0; LSE = -inf (zero weight in the combine), or the sink on split 0.
+                    acc_O.fill(0.0)
 
             # ///////////////////////////////////////////////////////////////////////////////
             # Epilogue
             # ///////////////////////////////////////////////////////////////////////////////
-            # V starts at byte zero in both storage layouts (it aliases Q when Q is in registers).
-            sO = cute.make_tensor(sV.iterator, sO_layout)
-            self.epilogue(
-                acc_O,
-                softmax.row_sum,
-                mO,
-                mLSE,
-                sO,
-                seqlen,
-                gmem_tiled_copy_O,
-                None,
-                tiled_mma_pv,
-                tidx,
-                m_block,
-                num_head,
-                batch_size,
+            if const_expr(self.is_split_kv):
+                self.epilogue_split_kv(
+                    acc_O, softmax.row_sum, mO, mLSE, seqlen, tiled_mma_pv, tidx, m_block,
+                    num_head, batch_size, split_idx,
+                )
+            else:
+                # V starts at byte zero in both storage layouts (it aliases Q when Q is in registers).
+                sO = cute.make_tensor(sV.iterator, sO_layout)
+                self.epilogue(
+                    acc_O,
+                    softmax.row_sum,
+                    mO,
+                    mLSE,
+                    sO,
+                    seqlen,
+                    gmem_tiled_copy_O,
+                    None,
+                    tiled_mma_pv,
+                    tidx,
+                    m_block,
+                    num_head,
+                    batch_size,
+                )
+
+    @cute.jit
+    def epilogue_split_kv(
+        self,
+        acc_O: cute.Tensor,
+        lse: cute.Tensor,
+        mO: cute.Tensor,
+        mLSE: cute.Tensor,
+        seqlen: SeqlenInfoQK,
+        tiled_mma: cute.TiledMma,
+        tidx: Int32,
+        m_block: Int32,
+        head_idx: Int32,
+        batch_idx: Int32,
+        split_idx: Int32,
+    ):
+        """Write the fp32 partial O and the LSE of one split straight from registers.
+
+        mO is (seqlen_q, head_dim_v, num_head, [batch,] num_splits), mLSE (seqlen_q, num_head,
+        [batch,] num_splits); with pack_gqa the seqlen mode is (qhead_per_kvhead, seqlen_q).
+        """
+        cO = cute.make_identity_tensor((self.tile_m, self.tile_hdimv))
+        pack_gqa = PackGQA(
+            self.tile_m, self.tile_hdimv, self.check_hdim_v_oob, self.qhead_per_kvhead
+        )
+        thr_mma = tiled_mma.get_slice(tidx)
+        taccOcO = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(cO))
+        mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2)[None, head_idx, split_idx]
+        if const_expr(not self.pack_gqa):
+            gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (m_block,))
+            gLSE_expanded = cute.make_tensor(
+                gLSE.iterator,
+                cute.append(gLSE.layout, cute.make_layout((self.tile_hdimv,), stride=(0,))),
+            )
+            taccOgLSE = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(gLSE_expanded))
+            seqlen_q_limit = seqlen.seqlen_q - m_block * self.tile_m
+            # Only the thread holding column 0 writes the LSE.
+            if taccOcO[0][1] == 0:
+                for m in cutlass.range_constexpr(cute.size(taccOgLSE.shape[0])):
+                    if taccOcO[m, 0][0] < seqlen_q_limit:
+                        taccOgLSE[m, 0] = lse[m]
+            mO_cur = seqlen.offset_batch_Q(mO, batch_idx, dim=3)[None, None, head_idx, split_idx]
+            gO = cute.local_tile(mO_cur, (self.tile_m, self.tile_hdimv), (m_block, 0))
+            taccOgO = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(gO))
+            taccOrO = layout_utils.reshape_acc_to_mn(acc_O)
+            for m in cutlass.range_constexpr(cute.size(taccOrO.shape[0])):
+                if taccOcO[m, 0][0] < seqlen_q_limit:
+                    for n in cutlass.range_constexpr(cute.size(taccOrO.shape[1])):
+                        if const_expr(not self.check_hdim_v_oob) or taccOcO[m, n][1] < mO.shape[1]:
+                            taccOgO[m, n] = taccOrO[m, n]
+        else:
+            pack_gqa.store_LSE(mLSE_cur, lse, tiled_mma, tidx, m_block, seqlen.seqlen_q)
+            # mO_gqa is ((qhead_per_kvhead, seqlen_q), head_dim_v, num_head_kv)
+            if const_expr(not seqlen.has_cu_seqlens_q):
+                mO_gqa = mO[None, None, None, batch_idx, split_idx]
+            else:
+                mO_gqa = cute.domain_offset(
+                    ((0, seqlen.offset_q), 0, 0), mO[None, None, None, split_idx]
+                )
+            pack_gqa.store_O_splitkv(
+                mO_gqa, acc_O, tiled_mma, tidx, m_block, seqlen.seqlen_q, head_idx
             )
 
     @cute.jit
@@ -1288,33 +1486,135 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
                 load_K(block, smem_pipe_write, need_predicates=next_k_block is not None)
             cute.arch.cp_async_commit_group()
 
-        # wait for smem tile V for O
-        if const_expr(stages == 1):
-            sync()
-            load_K_next()
+        if const_expr(self.P_in_smem):
+            self.softmax_and_pv_wide(
+                acc_S, n_block, mma_params, smem_copy_params, softmax, sync, load_K_next,
+                mask_fn, is_first_n_block, check_inf,
+            )
+        else:
+            # wait for smem tile V for O
+            if const_expr(stages == 1):
+                sync()
+                load_K_next()
+            if const_expr(mask_fn is not None):
+                mask_fn(acc_S, n_block=n_block)
+            row_scale = softmax.online_softmax(acc_S, is_first=is_first_n_block, check_inf=check_inf)
+            softmax.rescale_O(mma_params.acc_O, row_scale)
+            rP = cute.make_fragment_like(acc_S, self.dtype)
+            rP.store(acc_S.load().to(self.dtype))
+            tOrP = layout_utils.reshape_acc_to_frgA(rP)
+            if const_expr(stages > 1):
+                sync()
+                load_K_next()
+            sm80_utils.gemm_rs(
+                mma_params.thr_mma_pv,
+                mma_params.acc_O,
+                tOrP,
+                mma_params.tOrVt,
+                smem_copy_params.tOsVt[
+                    None, None, None, smem_pipe_read if const_expr(self.num_stages > 1) else 0
+                ],
+                smem_copy_params.smem_thr_copy_V,
+                # hook_fn=load_K_next,
+            )
+            # if const_expr(self.num_stages > 1):
+            #     load_K_next()
+
+    @cute.jit
+    def softmax_and_pv_wide(
+        self,
+        acc_S: cute.Tensor,
+        n_block: Int32,
+        mma_params: SimpleNamespace,
+        smem_copy_params: SimpleNamespace,
+        softmax: Softmax,
+        sync: Callable,
+        load_K_next: Callable,
+        mask_fn: Optional[Callable],
+        is_first_n_block: cutlass.Constexpr = False,
+        check_inf: cutlass.Constexpr = True,
+    ):
+        """Second half of compute_one_n_block for mma_n_warps > 1 (see __init__).
+
+        Same math as Softmax.online_softmax + gemm_rs, except that the row max is combined
+        across the warps of a row group through sRow, and P is handed over through sP.
+        """
+        sRow = smem_copy_params.sRow
+        tScS_mn = smem_copy_params.tScS_mn
+        warp_n = smem_copy_params.warp_n
+        row_max = softmax.row_max
+        row_sum = softmax.row_sum
+        scale_log2 = softmax.scale_log2
+        num_rows = const_expr(cute.size(row_max))
+
         if const_expr(mask_fn is not None):
             mask_fn(acc_S, n_block=n_block)
-        row_scale = softmax.online_softmax(acc_S, is_first=is_first_n_block, check_inf=check_inf)
-        softmax.rescale_O(mma_params.acc_O, row_scale)
+        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
+        row_max_new = cute.make_fragment_like(row_max, Float32)
+        row_scale = cute.make_fragment_like(row_max, Float32)
+        # 1. row max over this warp's columns (and the running max), published to the row group
+        for r in cutlass.range_constexpr(num_rows):
+            row_max_cur = utils.fmax_reduce(
+                acc_S_mn[r, None].load(),
+                init_val=row_max[r] if const_expr(not is_first_n_block) else None,
+                arch=80,
+            )
+            row_max_cur = cute.arch.warp_reduction_max(row_max_cur, threads_in_group=4)
+            row_max_new[r] = row_max_cur
+            sRow[warp_n, tScS_mn[r, 0][0]] = row_max_cur
+        # wait for smem tile V; all warps are done reading sK and sP and writing sRow
+        sync()
+        load_K_next()
+        # 2. online softmax with the row max of the whole row
+        for r in cutlass.range_constexpr(num_rows):
+            row_max_cur = utils.fmax(row_max_new[r], sRow[1 - warp_n, tScS_mn[r, 0][0]])
+            row_max_prev = row_max[r]
+            row_max[r] = row_max_cur
+            if const_expr(check_inf):
+                row_max_cur = 0.0 if row_max_cur == -Float32.inf else row_max_cur
+            acc_S_row = acc_S_mn[r, None].load()
+            acc_S_row_exp = cute.math.exp2(
+                acc_S_row * scale_log2 - row_max_cur * scale_log2, fastmath=True
+            )
+            if const_expr(is_first_n_block):
+                row_scale[r] = 1.0
+                row_sum[r] = utils.fadd_reduce(acc_S_row_exp, init_val=None, arch=80)
+            else:
+                row_scale[r] = cute.math.exp2(
+                    (row_max_prev - row_max_cur) * scale_log2, fastmath=True
+                )
+                row_sum[r] = utils.fadd_reduce(
+                    acc_S_row_exp, init_val=row_sum[r] * row_scale[r], arch=80
+                )
+            acc_S_mn[r, None].store(acc_S_row_exp)
+        if const_expr(not is_first_n_block):
+            # The row max rarely moves after the first few n-blocks: skip the multiply by 1.0
+            # of the whole O accumulator unless one of this thread's rows changed.
+            rescale = row_scale[0] != 1.0
+            for r in cutlass.range_constexpr(1, num_rows):
+                rescale = rescale or row_scale[r] != 1.0
+            if rescale:
+                softmax.rescale_O(mma_params.acc_O, row_scale)
+        # 3. P: registers -> smem (the previous PV gemm finished reading sP before sync())
         rP = cute.make_fragment_like(acc_S, self.dtype)
         rP.store(acc_S.load().to(self.dtype))
-        tOrP = layout_utils.reshape_acc_to_frgA(rP)
-        if const_expr(stages > 1):
-            sync()
-            load_K_next()
-        sm80_utils.gemm_rs(
+        cute.copy(
+            smem_copy_params.smem_copy_atom_P_store,
+            smem_copy_params.smem_thr_copy_P_store.retile(rP),
+            smem_copy_params.tPsP,
+        )
+        cute.arch.barrier()
+        # 4. O += P @ V with P from smem
+        sm80_utils.gemm(
             mma_params.thr_mma_pv,
             mma_params.acc_O,
-            tOrP,
+            mma_params.tOrP,
             mma_params.tOrVt,
-            smem_copy_params.tOsVt[
-                None, None, None, smem_pipe_read if const_expr(self.num_stages > 1) else 0
-            ],
+            smem_copy_params.tOsP,
+            smem_copy_params.tOsVt[None, None, None, 0],
+            smem_copy_params.smem_thr_copy_P,
             smem_copy_params.smem_thr_copy_V,
-            # hook_fn=load_K_next,
         )
-        # if const_expr(self.num_stages > 1):
-        #     load_K_next()
     @cute.jit
     def apply_score_mod(
         self,

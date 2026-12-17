@@ -1300,3 +1300,110 @@ def test_sm100_hd512_tile_mn_validation():
     for tile_m, tile_n in ((64, 128), (64, 64)):
         with pytest.raises(ValueError, match=r"SM100 hd512 2CTA requires tile_mn=\(128, 128\)"):
             select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+
+
+# SM80 forward: tile selection by shared memory and by the O accumulator's register budget, the
+# wide (head_dim_v > 256) kernel, the decode tile and its SplitKV heuristic.
+_SM80 = dict(device_arch=80, num_sms=108, causal=True)
+_SM80_DECODE = dict(**_SM80, max_seqlen_q=1, total_q=1, batch_size=1, num_heads=32,
+                    num_heads_kv=4, requested_num_splits=None, page_size=32)
+
+
+@pytest.mark.parametrize(
+    ("device_arch", "head_dim", "head_dim_v", "expected"),
+    [
+        (80, 64, 64, (128, 64)),
+        (80, 128, 128, (128, 64)),
+        (80, 192, 128, (128, 64)),
+        # 128 rows x 192 or 256 columns over 128 threads would spill the O accumulator.
+        (80, 192, 192, (64, 64)),
+        (80, 256, 256, (64, 64)),
+        # Wide kernel (8 warps): Q, K, V and P of 64x64 fit 163 KiB up to head_dim 256.
+        (80, 256, 512, (64, 64)),
+        (80, 512, 512, (64, 32)),
+        (86, 128, 128, (128, 64)),
+        (86, 256, 256, (64, 64)),
+        (86, 256, 512, (64, 32)),
+    ],
+)
+def test_sm80_tile_selection(device_arch, head_dim, head_dim_v, expected):
+    inputs = make_inputs(**{**_SM80, "device_arch": device_arch}, head_dim=head_dim,
+                         head_dim_v=head_dim_v)
+    config = select_fwd_config(inputs)
+
+    assert (config.tile_m, config.tile_n) == expected
+    assert config.num_splits == 1
+    validate_fwd_config(config, inputs)
+    assert config_module.sm80_fwd_mma_n_warps(head_dim_v) == (2 if head_dim_v > 256 else 1)
+    assert config_module.sm80_acc_o_fits_registers(config.tile_m, head_dim_v)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_tile", "expected_splits"),
+    [
+        # One token x 8 packed query heads: 16-row tile; 2K keys are not worth a split.
+        ({"max_seqlen_k": 1024}, (16, 32), 1),
+        ({"max_seqlen_k": 2016}, (16, 32), 1),
+        ({"max_seqlen_k": 2048}, (16, 32), 4),
+        # 8K keys = 256 blocks: at least 16 blocks per split.
+        ({"max_seqlen_k": 8192}, (16, 32), 16),
+        # Long context: capped at num_sms // 4 splits.
+        ({"max_seqlen_k": 120000}, (16, 32), 27),
+        # 16 sequences x 4 KV heads: 4 CTAs per SM leave 6 splits.
+        ({"max_seqlen_k": 32768, "batch_size": 16, "total_q": 16}, (16, 32), 6),
+        ({"max_seqlen_k": 32768, "batch_size": 128, "total_q": 128}, (16, 32), 1),
+        # A causal sliding window bounds the keys a decode step loads.
+        ({"max_seqlen_k": 120000, "local": True, "window_size_left": 1023,
+          "window_size_right": 0, **_HD256}, (16, 32), 1),
+        ({"max_seqlen_k": 8192, **_HD128}, (16, 64), 8),
+        # Two tokens x 8 heads still fit the tile; three do not, and prefill never splits.
+        ({"max_seqlen_k": 8192, "max_seqlen_q": 2, "total_q": 2}, (16, 32), 16),
+        ({"max_seqlen_k": 8192, "max_seqlen_q": 3, "total_q": 3}, (64, 32), 1),
+        # Unpacked: 32 CTAs per split.
+        ({"max_seqlen_k": 8192, "pack_gqa": False}, (16, 32), 13),
+        # An explicit split count is honoured, also by the prefill tile.
+        ({"max_seqlen_k": 8192, "requested_num_splits": 3}, (16, 32), 3),
+        ({"max_seqlen_k": 8192, "max_seqlen_q": 300, "total_q": 300,
+          "requested_num_splits": 3}, (64, 32), 3),
+        # Caller-built scheduler metadata keeps the forward unsplit.
+        ({"max_seqlen_k": 8192, "has_cu_seqlens_q": True,
+          "has_caller_scheduler_metadata": True}, (16, 32), 1),
+    ],
+)
+def test_sm80_decode_tile_and_splits(changes, expected_tile, expected_splits):
+    changes = {"head_dim": 512, "head_dim_v": 512, **_SM80_DECODE, **changes}
+    inputs = make_inputs(**changes)
+    config = select_fwd_config(inputs)
+
+    assert (config.tile_m, config.tile_n) == expected_tile
+    assert config.num_splits == expected_splits
+    validate_fwd_config(config, inputs)
+    assert not config_module.needs_split_metadata(config, inputs)
+    assert config_module.sm80_fwd_num_threads(config.tile_m, inputs.head_dim_v) == (
+        32 * min(4, config.tile_m // 16) * (2 if inputs.head_dim_v > 256 else 1)
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "config_changes", "match"),
+    [
+        ({"head_dim": 528, "head_dim_v": 528}, {}, "head_dim_v <= 512"),
+        # sm_86 / sm_89 have 99 KiB of shared memory per CTA.
+        ({"device_arch": 86, "head_dim": 512, "head_dim_v": 512}, {}, "bytes of shared"),
+        ({**_HD256}, dict(tile_m=128, tile_n=128), "bytes of shared"),
+        ({**_HD128}, dict(tile_m=96), "tile_m 16, 32 or a multiple of 64"),
+        ({"head_dim": 512, "head_dim_v": 512}, dict(tile_m=128), "requires tile_m"),
+        ({"head_dim": 512, "head_dim_v": 512}, dict(tile_n=48), "requires tile_m"),
+        ({"head_dim": 512, "head_dim_v": 512, "has_score_mod": True}, {}, "score_mod"),
+        ({**_HD128, "seqlen_k_per_split": 1024}, dict(num_splits=4), "seqlen_k_per_split"),
+        ({**_HD128, "has_cu_seqlens_q": True, "has_caller_scheduler_metadata": True},
+         dict(num_splits=4), "scheduler_metadata"),
+        ({**_HD128}, dict(num_splits=4), None),
+        ({**_HD256, "page_size": 16}, {}, None),
+        ({"head_dim": 512, "head_dim_v": 512, "page_size": 32}, {}, None),
+    ],
+)
+def test_sm80_validation(changes, config_changes, match):
+    inputs = make_inputs(**{**_SM80, **changes})
+    with pytest.raises(ValueError, match=match) if match else nullcontext():
+        validate_fwd_config(replace(select_fwd_config(inputs), **config_changes), inputs)
