@@ -39,11 +39,14 @@ def _peaked_inputs(lens_q, lens_k, heads, heads_kv, dtype=torch.bfloat16):
     return q.to(dtype), k.to(dtype), v.to(dtype)
 
 
-def _ref(q, k, v, causal=False, sink=None, allowed=None):
+def _ref(q, k, v, causal=False, sink=None, allowed=None, qv=None):
     """(O, LSE) of one sequence, (s_q, h, d) and (h, s_q); rows without a visible key give 0 / -inf."""
     s_q, heads, d = q.shape
     s_k, g = k.shape[0], heads // k.shape[1]
-    s = torch.einsum("qhd,khd->hqk", q.float(), k.float().repeat_interleave(g, 1)) * d**-0.5
+    s = torch.einsum("qhd,khd->hqk", q.float(), k.float().repeat_interleave(g, 1))
+    if qv is not None:
+        s, d = s + torch.einsum("qhd,khd->hqk", qv.float(), v.float().repeat_interleave(g, 1)), d + 512
+    s = s * d**-0.5
     if causal:
         limit = torch.arange(s_q, device=q.device)[:, None] + s_k - s_q
         s = s.masked_fill(torch.arange(s_k, device=q.device)[None] > limit, -math.inf)
@@ -52,14 +55,14 @@ def _ref(q, k, v, causal=False, sink=None, allowed=None):
     if sink is not None:
         s = torch.cat([s, sink.float()[:, None, None].expand(heads, s_q, 1)], -1)
     if s.shape[-1] == 0:
-        return torch.zeros_like(q, dtype=torch.float32), torch.full(
+        return torch.zeros(s_q, heads, 512, device=q.device), torch.full(
             (heads, s_q), -math.inf, device=q.device
         )
     p = torch.softmax(s, -1).nan_to_num(0.0)[..., :s_k]
     return torch.einsum("hqk,khd->qhd", p, v.float().repeat_interleave(g, 1)), torch.logsumexp(s, -1)
 
 
-def _call(q, k, v, lens_q, lens_k, layout, **kw):
+def _call(q, k, v, lens_q, lens_k, layout, qv=None, page_size=None, **kw):
     """Run one layout. Returns per-sequence [(O, LSE)] (None in fake mode) and the chosen config."""
     configs, select = [], fa_interface._get_fwd_config
 
@@ -69,6 +72,8 @@ def _call(q, k, v, lens_q, lens_k, layout, **kw):
         return result
 
     cat = lambda x, lens: torch.cat([x[i, :n] for i, n in enumerate(lens)])
+    if qv is not None:
+        kw["qv"] = qv if layout in ("dense", "seqused") else cat(qv, lens_q)
     fa_interface._get_fwd_config = spy
     try:
         if layout == "dense":
@@ -80,6 +85,16 @@ def _call(q, k, v, lens_q, lens_k, layout, **kw):
             elif layout == "cu":
                 args = (cat(q, lens_q), cat(k, lens_k), cat(v, lens_k))
                 hints.update(cu_seqlens_q=_cu(lens_q), cu_seqlens_k=_cu(lens_k))
+            elif layout == "paged":  # packed Q; the pages of K/V are shuffled
+                num_pages = k.shape[0] * k.shape[1] // page_size
+                order = torch.arange(num_pages, device="cuda", dtype=torch.int32).flip(0)
+                pages = lambda x: x.reshape(num_pages, page_size, *x.shape[2:]).flip(0)
+                args = (cat(q, lens_q), pages(k), pages(v))
+                hints.update(
+                    cu_seqlens_q=_cu(lens_q),
+                    seqused_k=_i32(lens_k),
+                    page_table=order.view(k.shape[0], -1),
+                )
             else:  # packed Q; K/V sequences own k.shape[1] rows each and use lens_k of them
                 args = (cat(q, lens_q), k.flatten(0, 1), v.flatten(0, 1))
                 hints.update(
@@ -92,6 +107,8 @@ def _call(q, k, v, lens_q, lens_k, layout, **kw):
         fa_interface._get_fwd_config = select
     if is_fake_mode():
         return None, configs[-1]
+    if qv is not None:  # MLA returns LSE as (..., s_q, h)
+        lse = lse.transpose(-1, -2)
     if out.ndim == 4:
         return [(out[i, :n], lse[i, :, :n]) for i, n in enumerate(lens_q)], configs[-1]
     starts = [0]
@@ -100,11 +117,14 @@ def _call(q, k, v, lens_q, lens_k, layout, **kw):
     return [(out[a:b], lse[:, a:b]) for a, b in itertools.pairwise(starts)], configs[-1]
 
 
-def _check(results, q, k, v, lens_q, lens_k, causal=False, sink=None, allowed=None):
+def _check(results, q, k, v, lens_q, lens_k, causal=False, sink=None, allowed=None, qv=None):
     for i, (out, lse) in enumerate(results):
         if lens_q[i] == 0:
             continue
-        o_ref, l_ref = _ref(q[i, : lens_q[i]], k[i, : lens_k[i]], v[i, : lens_k[i]], causal, sink, None if allowed is None else allowed[i])
+        o_ref, l_ref = _ref(
+            q[i, : lens_q[i]], k[i, : lens_k[i]], v[i, : lens_k[i]], causal, sink,
+            None if allowed is None else allowed[i], None if qv is None else qv[i, : lens_q[i]],
+        )
         assert not out.isnan().any(), f"sequence {i}: NaN in O"
         err = (out.float() - o_ref).abs().max() / o_ref.abs().max().clamp_min(1e-6)
         assert err.item() < 0.02, f"sequence {i}: O relative error {err.item():.2e}"
@@ -553,23 +573,103 @@ def test_sm120_hd512_sink_far_above_logits(seqlen_q, num_splits):
     _check(results, q, k, v, lens_q, lens_k, sink=sink)
 
 
+def _mla_inputs(lens_q, lens_k, s_k, heads, heads_kv):
+    """Padded q, k (.., 128) and v, qv (.., 512); half of the query rows aim at the last key."""
+    torch.manual_seed(7)
+    b, s_q = len(lens_q), max(lens_q)
+    q, qv = [torch.randn(b, s_q, heads, d, device="cuda") for d in (128, 512)]
+    k, v = [torch.randn(b, s_k, heads_kv, d, device="cuda") for d in (128, 512)]
+    if not is_fake_mode():
+        kv_head = torch.arange(heads, device="cuda") // (heads // heads_kv)
+        for i, n in enumerate(lens_k):
+            target = torch.randint(0, max(n, 1), (s_q, heads), device="cuda")
+            target[::2] = max(n, 1) - 1
+            q[i] = 0.4 * k[i, target, kv_head] + 0.5 * q[i]
+            qv[i] = 0.4 * v[i, target, kv_head] + 0.5 * qv[i]
+    return [x.to(torch.bfloat16) for x in (q, k, v, qv)]
+
+
+@pytest.mark.parametrize(
+    "layout,lens_q,lens_k,heads,heads_kv,causal,use_sink,num_splits,page_size",
+    [
+        ("dense", [1, 1], [300, 300], 16, 2, False, False, 1, None),
+        ("dense", [4, 4], [200, 200], 16, 1, True, True, 3, None),
+        ("cu", [1, 5, 3, 2], [70, 0, 129, 1], 6, 2, True, False, 1, None),
+        ("seqused", [3, 1, 2], [150, 33, 0], 4, 4, False, True, 4, None),
+        ("packed_q_used_k", [2, 20], [257, 31], 32, 2, False, False, 1, None),
+        ("paged", [1, 1], [640, 17], 32, 1, False, False, 0, 64),
+        ("paged", [3, 1, 2], [45, 16, 100], 8, 1, True, True, 2, 16),
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_mla_vs_reference(
+    layout, lens_q, lens_k, heads, heads_kv, causal, use_sink, num_splits, page_size
+):
+    """(128, 512) MLA over every KV layout, with NaN in the K/V rows no sequence uses."""
+    s_k = max(lens_k) if page_size is None else -(-max(lens_k) // page_size) * page_size
+    q, k, v, qv = _mla_inputs(lens_q, lens_k, s_k, heads, heads_kv)
+    k_bad, v_bad = k.clone(), v.clone()
+    if not is_fake_mode():
+        for i, n in enumerate(lens_k):
+            k_bad[i, n:] = v_bad[i, n:] = math.nan
+    sink = torch.randn(heads, device="cuda") if use_sink else None
+    results, config = _call(
+        q, k_bad, v_bad, lens_q, lens_k, layout, qv=qv, page_size=page_size, causal=causal,
+        num_splits=num_splits, learnable_sink=sink,
+    )
+    assert (config.tile_m, config.pack_gqa) == (16, heads // heads_kv in (2, 4, 8, 16))
+    assert config.num_splits == num_splits or (num_splits == 0 and config.num_splits > 1)
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal=causal, sink=sink, qv=qv)
+
+
+@pytest.mark.parametrize(
+    "layout,lens_q,lens_k,heads,heads_kv,use_sink,page_size",
+    [
+        ("dense", [130, 130], [257, 257], 16, 2, False, None),
+        ("cu", [65, 3, 100], [100, 0, 300], 8, 2, True, None),
+        ("seqused", [70, 20], [129, 64], 16, 1, False, None),
+        ("packed_q_used_k", [40, 7], [99, 300], 32, 1, False, None),
+        ("paged", [64, 17], [200, 64], 4, 2, True, 64),
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_packed_prefill(layout, lens_q, lens_k, heads, heads_kv, use_sink, page_size):
+    """pack_gqa=True on the prefill kernel; the selector does not pack there by default."""
+    q, k, v = _peaked_inputs(lens_q, lens_k if page_size is None else [256] * 2, heads, heads_kv)
+    sink = torch.randn(heads, device="cuda") if use_sink else None
+    results, config = _call(
+        q, k, v, lens_q, lens_k, layout, page_size=page_size, causal=True, num_splits=1,
+        pack_gqa=True, learnable_sink=sink,
+    )
+    assert (config.tile_m, config.pack_gqa) == (64, True)
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, causal=True, sink=sink)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLASH_ATTENTION_TEST_EXPECT_CACHED") == "1",
     reason="Compiles into a fresh tmp_path JITPersistentCache",
 )
-@pytest.mark.parametrize("seqlen_q", [1, 128], ids=["decode", "prefill"])
+@pytest.mark.parametrize("seqlen_q", [1, 128, "mla"], ids=["decode", "prefill", "mla"])
 @pytest.mark.parametrize("layout", ["dense", "seqused"])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_sm120_hd512_runs_from_disk_cache(seqlen_q, layout, monkeypatch, tmp_path):
     """A kernel loaded from the persistent cache must accept the same call as a fresh one."""
-    lens_q, lens_k = [seqlen_q] * 2, [197, 330]
-    q, k, v = _peaked_inputs(lens_q, lens_k, 16, 2)
+    mla = seqlen_q == "mla"
+    lens_q, lens_k = [2 if mla else seqlen_q] * 2, [197, 330]
+    q, k, v, *qv = (
+        _mla_inputs(lens_q, lens_k, 330, 16, 2) if mla else _peaked_inputs(lens_q, lens_k, 16, 2)
+    )
+    qv = qv[0] if mla else None
     outputs = []
     for _ in range(2):
         monkeypatch.setattr(
             fa_interface._flash_attn_fwd, "compile_cache", JITPersistentCache(tmp_path)
         )
-        results, config = _call(q, k, v, lens_q, lens_k, layout, num_splits=1)
+        results, config = _call(q, k, v, lens_q, lens_k, layout, qv=qv, num_splits=1)
         assert config.tile_m == (64 if seqlen_q == 128 else 16)
         outputs.append(results)
     assert len(list(tmp_path.glob("*.o"))) == 1
