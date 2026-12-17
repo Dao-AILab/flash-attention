@@ -167,6 +167,27 @@ def test_explicit_tile_rejects_shared_memory_overflow_from_epilogue():
         validate_fwd_config(replace(config, tile_m=256), inputs)
 
 
+@pytest.mark.parametrize(("d", "default_m"), [(64, 192), (128, 128)])
+@pytest.mark.parametrize(("num_heads_kv", "sq"), [(16, 64), (4, 16)])
+def test_sm90_short_causal_tile(d, default_m, num_heads_kv, sq):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=d, causal=True,
+                         num_heads_kv=num_heads_kv, max_seqlen_q=sq, total_q=2 * sq)
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n) == (64, 128)
+    longer = inputs._replace(max_seqlen_q=sq + 1, total_q=2 * (sq + 1))
+    assert select_fwd_config(longer).tile_m == default_m
+    assert select_fwd_config(inputs._replace(requested_tile_m=128)).tile_m == 128
+
+
+@pytest.mark.parametrize("changes", [
+    dict(causal=False), dict(has_cu_seqlens_q=True), dict(page_size=128),
+    dict(head_dim_v=128), dict(has_score_mod=True),
+])
+def test_sm90_short_query_keeps_default_tile(changes):
+    inputs = make_inputs(device_arch=90, causal=True, max_seqlen_q=1, total_q=2)
+    assert select_fwd_config(inputs._replace(**changes)).tile_m == 192
+
+
 @pytest.mark.parametrize("arch", [120, 121])
 @pytest.mark.parametrize("dtype", ["torch.float16", "torch.bfloat16"])
 @pytest.mark.parametrize(("d", "dv", "causal", "tile"), [
