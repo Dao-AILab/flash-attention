@@ -709,6 +709,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             tensormap_manager = None
             tensormap_V_gmem = None
             v_desc_ptr = None
+            check_local_v_bounds = const_expr(
+                self.ragged_tma_V and self.is_local and not self.use_block_sparsity
+            )
             if const_expr(self.ragged_tma_V):
                 tensormap_manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
                 bidx, bidy, bidz = cute.arch.block_idx()
@@ -723,9 +726,13 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 v_desc_ptr = tensormap_manager.get_tensormap_ptr(
                     tensormap_V_gmem, cute.AddressSpace.generic
                 )
-                tensormap_manager.init_tensormap_from_atom(tma_atom_V, tensormap_V_gmem, 0)
-                tensormap_manager.fence_tensormap_initialization()
-            # The V extent depends on the batch only: rewrite the descriptor when it changes.
+                if const_expr(not check_local_v_bounds):
+                    tensormap_manager.init_tensormap_from_atom(tma_atom_V, tensormap_V_gmem, 0)
+                    tensormap_manager.fence_tensormap_initialization()
+            # SM90 forward currently schedules one tile per CTA. Tracking initialization
+            # and batch changes only matters for a persistent varlen scheduler, where
+            # the CTA can reuse its bounded V descriptor across tiles of the same batch.
+            v_desc_initialized = False
             v_desc_batch_idx = Int32(-1)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -733,7 +740,18 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 # if work_tile.is_valid_tile:
                 m_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
-                if const_expr(self.ragged_tma_V) and batch_idx != v_desc_batch_idx:
+                use_v_bounds = True
+                if const_expr(check_local_v_bounds):
+                    n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
+                    # Empty windows issue no V loads. Only a partial last tile needs bounds.
+                    use_v_bounds = (
+                        n_block_min < n_block_max and n_block_max * self.tile_n > seqlen.seqlen_k
+                    )
+                if const_expr(self.ragged_tma_V) and use_v_bounds and batch_idx != v_desc_batch_idx:
+                    if const_expr(check_local_v_bounds) and not v_desc_initialized:
+                        tensormap_manager.init_tensormap_from_atom(tma_atom_V, tensormap_V_gmem, 0)
+                        tensormap_manager.fence_tensormap_initialization()
+                        v_desc_initialized = True
                     # Shrink the rows extent (mode 0) of V to this sequence's end: packed
                     # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
                     v_desc_batch_idx = batch_idx
@@ -799,9 +817,19 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         cute.make_layout(1),
                         gV,
                         sV,
-                        **({"tma_desc_ptr": v_desc_ptr} if const_expr(self.ragged_tma_V) else {}),
+                        **(
+                            {"tma_desc_ptr": v_desc_ptr}
+                            if const_expr(self.ragged_tma_V and not check_local_v_bounds)
+                            else {}
+                        ),
                     )
                     tma_load_V_fn = copy_utils.tma_producer_copy_fn(tma_load_V_fn, pipeline_v)
+                    if const_expr(check_local_v_bounds):
+                        bounded_V, _, _ = copy_utils.tma_get_copy_fn(
+                            tma_atom_V, 0, cute.make_layout(1), gV, sV, tma_desc_ptr=v_desc_ptr
+                        )
+                        bounded_V = copy_utils.tma_producer_copy_fn(bounded_V, pipeline_v)
+                        tma_load_V_fn = partial(self.load_v, tma_load_V_fn, bounded_V, use_v_bounds)
                 else:
                     # === cp_async path (paged KV with page_size != n_block_size) ===
                     paged_kv_manager = PagedKVManager.create(
@@ -846,7 +874,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         self.tile_m, self.tile_hdim, self.check_hdim_oob, self.qhead_per_kvhead
                     )
 
-                n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
+                if const_expr(not check_local_v_bounds):
+                    n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
                 if const_expr(not self.use_block_sparsity) and n_block_min < n_block_max:
                     n_block = n_block_max - 1
                     page_idx = (
@@ -986,6 +1015,13 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             # need it for Q (no cluster) and K.
             if is_kv_load_warp:
                 pipeline_v.producer_tail(kv_producer_state)
+
+    @cute.jit
+    def load_v(self, load, bounded_load, use_bounds, src_idx, producer_state):
+        if use_bounds:
+            bounded_load(src_idx, producer_state=producer_state)
+        else:
+            load(src_idx, producer_state=producer_state)
 
     @cute.jit
     def load_KV(
