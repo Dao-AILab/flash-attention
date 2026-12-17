@@ -537,6 +537,22 @@ def test_sm120_hd512_mask_mod_table(seqlen_q, num_splits, pack_gqa, layout):
     _check(results, q, k, v, lens_q, lens_k, allowed=allowed)
 
 
+@pytest.mark.parametrize("seqlen_q,num_splits", [(130, 1), (1, 1), (1, 3)])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm120_hd512_sink_far_above_logits(seqlen_q, num_splits):
+    """exp(sink - row max) overflows fp32 here; LSE must still equal the sink."""
+    lens_q, lens_k = [seqlen_q] * 2, [300] * 2
+    q, k, v = _peaked_inputs(lens_q, lens_k, 16, 2)
+    sink = torch.full((16,), 200.0, device="cuda")
+    sink[::2] = 5.0  # close to the row max: both sides of the rebase
+    results, _ = _call(
+        q, k, v, lens_q, lens_k, "dense", num_splits=num_splits, learnable_sink=sink
+    )
+    if is_fake_mode():
+        return
+    _check(results, q, k, v, lens_q, lens_k, sink=sink)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLASH_ATTENTION_TEST_EXPECT_CACHED") == "1",
     reason="Compiles into a fresh tmp_path JITPersistentCache",

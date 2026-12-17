@@ -34,6 +34,7 @@ from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.mask import AuxData, call_mask_mod
 from flash_attn.cute.pack_gqa import PackGQA, pack_gqa_layout
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
+from flash_attn.cute.softmax import apply_learnable_sink
 from flash_attn.cute.tile_scheduler import (
     SingleTileScheduler,
     SingleTileVarlenScheduler,
@@ -727,6 +728,11 @@ class FlashAttentionForwardHd512Sm120:
             zero_1 = row_sum_1 == Float32(0.0)
             lse_empty_0 = Float32(-Float32.inf)
             lse_empty_1 = Float32(-Float32.inf)
+            row_max_0_log2 = row_max_0 * softmax_scale_log2
+            row_max_1_log2 = row_max_1 * softmax_scale_log2
+            # O is scaled by these when the sink exceeds the row max.
+            sink_corr_0 = Float32(1.0)
+            sink_corr_1 = Float32(1.0)
             if const_expr(learnable_sink is not None):
                 if not self.is_split_kv or split_idx == 0:
                     if const_expr(self.pack_gqa):
@@ -745,19 +751,17 @@ class FlashAttentionForwardHd512Sm120:
                         sink1 = sink0
                     lse_empty_0 = sink0
                     lse_empty_1 = sink1
-                    sink0_l2 = sink0 * Float32(math.log2(math.e))
-                    sink1_l2 = sink1 * Float32(math.log2(math.e))
                     if not zero_0:
-                        row_sum_0 += cute.math.exp2(
-                            sink0_l2 - row_max_0 * softmax_scale_log2, fastmath=True
+                        row_max_0_log2, row_sum_0, sink_corr_0 = apply_learnable_sink(
+                            row_max_0_log2, row_sum_0, sink0
                         )
                     if not zero_1:
-                        row_sum_1 += cute.math.exp2(
-                            sink1_l2 - row_max_1 * softmax_scale_log2, fastmath=True
+                        row_max_1_log2, row_sum_1, sink_corr_1 = apply_learnable_sink(
+                            row_max_1_log2, row_sum_1, sink1
                         )
 
-            inv_sum_0 = Float32(0.0) if zero_0 else Float32(1.0) / row_sum_0
-            inv_sum_1 = Float32(0.0) if zero_1 else Float32(1.0) / row_sum_1
+            inv_sum_0 = Float32(0.0) if zero_0 else sink_corr_0 / row_sum_0
+            inv_sum_1 = Float32(0.0) if zero_1 else sink_corr_1 / row_sum_1
             for ci in cutlass.range_constexpr(self.num_chunks):
                 o_mn = layout_utils.reshape_acc_to_mn(acc_O_list[ci])
                 for j in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
@@ -768,12 +772,12 @@ class FlashAttentionForwardHd512Sm120:
             lse0 = (
                 lse_empty_0
                 if zero_0
-                else row_max_0 * softmax_scale_log2 * ln2 + cute.math.log(row_sum_0, fastmath=True)
+                else row_max_0_log2 * ln2 + cute.math.log(row_sum_0, fastmath=True)
             )
             lse1 = (
                 lse_empty_1
                 if zero_1
-                else row_max_1 * softmax_scale_log2 * ln2 + cute.math.log(row_sum_1, fastmath=True)
+                else row_max_1_log2 * ln2 + cute.math.log(row_sum_1, fastmath=True)
             )
 
             # --- Epilogue: write LSE and O ---
@@ -1687,6 +1691,11 @@ class FlashAttentionDecodeHd512Sm120:
             zero_1 = row_sum_1 == Float32(0.0)
             lse_empty_0 = Float32(-Float32.inf)
             lse_empty_1 = Float32(-Float32.inf)
+            row_max_0_log2 = row_max_0 * softmax_scale_log2
+            row_max_1_log2 = row_max_1 * softmax_scale_log2
+            # O is scaled by these when the sink exceeds the row max.
+            sink_corr_0 = Float32(1.0)
+            sink_corr_1 = Float32(1.0)
             if const_expr(learnable_sink is not None):
                 if not self.is_split_kv or split_idx == 0:
                     if const_expr(self.pack_gqa):
@@ -1706,18 +1715,16 @@ class FlashAttentionDecodeHd512Sm120:
                     lse_empty_0 = sink0
                     lse_empty_1 = sink1
                     if not zero_0:
-                        row_sum_0 += cute.math.exp2(
-                            sink0 * Float32(math.log2(math.e)) - row_max_0 * softmax_scale_log2,
-                            fastmath=True,
+                        row_max_0_log2, row_sum_0, sink_corr_0 = apply_learnable_sink(
+                            row_max_0_log2, row_sum_0, sink0
                         )
                     if not zero_1:
-                        row_sum_1 += cute.math.exp2(
-                            sink1 * Float32(math.log2(math.e)) - row_max_1 * softmax_scale_log2,
-                            fastmath=True,
+                        row_max_1_log2, row_sum_1, sink_corr_1 = apply_learnable_sink(
+                            row_max_1_log2, row_sum_1, sink1
                         )
 
-            inv_sum_0 = Float32(0.0) if zero_0 else Float32(1.0) / row_sum_0
-            inv_sum_1 = Float32(0.0) if zero_1 else Float32(1.0) / row_sum_1
+            inv_sum_0 = Float32(0.0) if zero_0 else sink_corr_0 / row_sum_0
+            inv_sum_1 = Float32(0.0) if zero_1 else sink_corr_1 / row_sum_1
             o_mn = layout_utils.reshape_acc_to_mn(acc_O)
             for j in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
                 o_mn[0, j] = Float32(0.0) if zero_0 else o_mn[0, j] * inv_sum_0
@@ -1727,12 +1734,12 @@ class FlashAttentionDecodeHd512Sm120:
             lse0 = (
                 lse_empty_0
                 if zero_0
-                else row_max_0 * softmax_scale_log2 * ln2 + cute.math.log(row_sum_0, fastmath=True)
+                else row_max_0_log2 * ln2 + cute.math.log(row_sum_0, fastmath=True)
             )
             lse1 = (
                 lse_empty_1
                 if zero_1
-                else row_max_1 * softmax_scale_log2 * ln2 + cute.math.log(row_sum_1, fastmath=True)
+                else row_max_1_log2 * ln2 + cute.math.log(row_sum_1, fastmath=True)
             )
 
             if const_expr(mLSE is not None):
