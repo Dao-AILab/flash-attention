@@ -471,6 +471,16 @@ def test_sm120_hd512_unsupported_and_requires_grad_guards():
         flash_attn_func(q_rope, k_rope, v, qv=qv)
 
 
+@pytest.mark.parametrize("seqlen_q", [1, 128], ids=["decode", "prefill"])
+def test_sm120_hd512_vectorized_mask_mod_rejected(seqlen_q):
+    """The kernels evaluate mask_mod per score, so a bit-packed mask must raise, not misread."""
+    q, k, v = _peaked_inputs([seqlen_q], [128], 8, 2)
+    mask_mod = lambda b, h, q_idx, kv_idx, seqlen_info, aux: kv_idx
+    mask_mod.__vec_size__ = 32
+    with pytest.raises(ValueError, match="vec_size 32"):
+        flash_attn_func(q, k, v, mask_mod=mask_mod)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLASH_ATTENTION_TEST_EXPECT_CACHED") == "1",
     reason="Compiles into a fresh tmp_path JITPersistentCache",

@@ -42,6 +42,13 @@ from flash_attn.cute.tile_scheduler import (
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 
 
+def _check_mask_mod(mask_mod: Optional[Callable]) -> None:
+    """These kernels call mask_mod once per score and would misread a bit-packed result."""
+    vec_size = getattr(mask_mod, "__vec_size__", 1)
+    if vec_size > 1:
+        raise ValueError(f"mask_mod vec_size {vec_size} not supported by the SM120 hd512 kernels")
+
+
 class FlashAttentionForwardHd512Sm120:
     def __init__(
         self,
@@ -63,6 +70,7 @@ class FlashAttentionForwardHd512Sm120:
             f"FlashAttentionForwardHd512Sm120 requires (512, 512), got ({head_dim}, {head_dim_v})"
         )
         assert tile_m == 64 and tile_n == 32 and d_chunk == 128 and num_threads == 256
+        _check_mask_mod(mask_mod)
         self.dtype = dtype
         self.head_dim = head_dim
         self.head_dim_v = head_dim_v
@@ -936,6 +944,7 @@ class FlashAttentionDecodeHd512Sm120:
             assert head_dim == 128, f"has_qv=True requires head_dim=128, got {head_dim}"
         else:
             assert head_dim == 512, f"has_qv=False requires head_dim=512, got {head_dim}"
+        _check_mask_mod(mask_mod)
         self.dtype = dtype
         self.head_dim = head_dim
         self.head_dim_v = head_dim_v
