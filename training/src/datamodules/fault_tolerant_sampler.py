@@ -24,7 +24,9 @@ class RandomFaultTolerantSampler(RandomSampler):
         self.restarting = False
 
     def state_dict(self):
-        return {"random_state": self.state, "counter": self.counter}
+        # Only an active, partially consumed epoch needs its pre-permutation RNG state.
+        state = self.state if self.counter and not self.restarting else self.generator.get_state()
+        return {"random_state": state, "counter": self.counter}
 
     def load_state_dict(self, state_dict):
         self.generator.set_state(state_dict.get("random_state"))
