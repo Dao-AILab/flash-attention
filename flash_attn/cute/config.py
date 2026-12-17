@@ -838,10 +838,13 @@ _SM80_FWD_163KIB_SMEM_BYTES = 163 * 1024
 # in registers: tile_m * head_dim_v / num_threads values per thread. Beyond 128 it spills to local
 # memory (head_dim 256 at 128x64 runs at about half the speed of 64x64 on A100).
 SM80_MAX_ACC_O_PER_THREAD = 128
-# The warps form a column (4 warps x 16 rows; the MMA repeats over tile_m), so head_dim_v above
-# 256 cannot keep O in registers at any tile.
-SM80_FWD_NUM_THREADS = 128
+# Up to head_dim_v 256 the warps form a column (4 warps x 16 rows; the MMA repeats over tile_m).
+# Above that the wide kernel uses a 4 x 2 warp grid (mma_n_warps = 2): each warp owns every other
+# group of 8 columns of S = QK^T and of O, so O stays in registers up to head_dim_v 512 and S and
+# the softmax are computed once. The two warps of a row group exchange the row max, the row sum
+# and P through shared memory.
 SM80_MAX_HEAD_DIM_V = 256
+SM80_WIDE_MAX_HEAD_DIM_V = 512
 
 
 def sm80_fwd_smem_capacity(device_arch: int) -> int:
@@ -851,8 +854,20 @@ def sm80_fwd_smem_capacity(device_arch: int) -> int:
     return _SM80_FWD_99KIB_SMEM_BYTES
 
 
+def sm80_fwd_mma_n_warps(head_dim_v: int) -> int:
+    """Warps along the column (N) mode of the SM80 forward MMA grid."""
+    return 2 if round_up(head_dim_v, 16) > SM80_MAX_HEAD_DIM_V else 1
+
+
+def sm80_fwd_num_threads(tile_m: int, head_dim_v: int) -> int:
+    """Threads per CTA of the SM80 forward: 4 row groups of warps (16 rows each; the MMA repeats
+    over larger tiles) times mma_n_warps."""
+    return 128 * sm80_fwd_mma_n_warps(head_dim_v)
+
+
 def sm80_acc_o_fits_registers(tile_m: int, head_dim_v: int) -> bool:
-    return tile_m * round_up(head_dim_v, 16) <= SM80_MAX_ACC_O_PER_THREAD * SM80_FWD_NUM_THREADS
+    num_threads = sm80_fwd_num_threads(tile_m, head_dim_v)
+    return tile_m * round_up(head_dim_v, 16) <= SM80_MAX_ACC_O_PER_THREAD * num_threads
 
 
 def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> int:
@@ -864,6 +879,9 @@ def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int)
         + round_up(tile_n * qk_row_bytes, 1024)
         + round_up(tile_n * vo_row_bytes, 1024)
     )
+    if inputs.device_capacity == 8 and sm80_fwd_mma_n_warps(inputs.head_dim_v) > 1:
+        # The wide kernel adds P (tile_m x tile_n) and the row exchange slots (2 x tile_m fp32).
+        qkv_bytes += round_up(tile_m * tile_n * 2, 1024) + 2 * tile_m * 4
     # The epilogue reuses the allocation, but O can be larger than Q/K/V combined.
     return max(qkv_bytes, tile_m * vo_row_bytes)
 
@@ -872,10 +890,14 @@ def select_sm80_tile(inputs: FwdHeuristicInputs) -> tuple[int, int]:
     """Largest SM8x tile that fits shared memory and the O accumulator's register budget.
 
     128x64 where it fits, else the first smaller tile that does (e.g. 64x64 at head_dim 256 on
-    A100).
+    A100). The wide kernel (head_dim_v > 256) has one MMA row per row group, so tile_m 64, and
+    needs tile_n in multiples of 32.
     """
     capacity = sm80_fwd_smem_capacity(inputs.device_arch)
-    candidates = ((128, 64), (64, 64), (64, 48), (64, 32), (64, 16))
+    if sm80_fwd_mma_n_warps(inputs.head_dim_v) > 1:
+        candidates = ((64, 64), (64, 32))
+    else:
+        candidates = ((128, 64), (64, 64), (64, 48), (64, 32), (64, 16))
     fits_smem = [
         t for t in candidates if sm80_fwd_smem_bytes(inputs, tile_m=t[0], tile_n=t[1]) <= capacity
     ]
@@ -886,11 +908,23 @@ def select_sm80_tile(inputs: FwdHeuristicInputs) -> tuple[int, int]:
 
 def validate_sm80_fwd(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     """Reject SM8x forward configs that the kernel cannot run."""
-    if inputs.head_dim_v_padded > SM80_MAX_HEAD_DIM_V:
+    if inputs.head_dim_v_padded > SM80_WIDE_MAX_HEAD_DIM_V:
         raise ValueError(
-            f"SM80 forward supports head_dim_v <= {SM80_MAX_HEAD_DIM_V}, got {inputs.head_dim_v}"
+            f"SM80 forward supports head_dim_v <= {SM80_WIDE_MAX_HEAD_DIM_V}, "
+            f"got {inputs.head_dim_v}"
         )
-    if config.tile_m % 64 != 0:
+    if sm80_fwd_mma_n_warps(inputs.head_dim_v) > 1:
+        if config.tile_m != 64 or config.tile_n % 32 != 0:
+            raise ValueError(
+                f"SM80 forward with head_dim_v > {SM80_MAX_HEAD_DIM_V} requires tile_m == 64 "
+                f"and tile_n to be a multiple of 32, got {(config.tile_m, config.tile_n)}"
+            )
+        if inputs.has_score_mod or inputs.use_block_sparsity:
+            raise ValueError(
+                f"SM80 forward with head_dim_v > {SM80_MAX_HEAD_DIM_V} does not support "
+                "score_mod / softcap or block sparsity"
+            )
+    elif config.tile_m % 64 != 0:
         raise ValueError(
             f"SM80 forward requires tile_m to be a multiple of 64, got {config.tile_m}"
         )

@@ -1302,7 +1302,8 @@ def test_sm100_hd512_tile_mn_validation():
             select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
 
 
-# SM80 forward: tile selection by shared memory and by the O accumulator's register budget.
+# SM80 forward: tile selection by shared memory and by the O accumulator's register budget, and
+# the wide (head_dim_v > 256) kernel.
 _SM80 = dict(device_arch=80, num_sms=108, causal=True)
 
 
@@ -1315,8 +1316,12 @@ _SM80 = dict(device_arch=80, num_sms=108, causal=True)
         # 128 rows x 192 or 256 columns over 128 threads would spill the O accumulator.
         (80, 192, 192, (64, 64)),
         (80, 256, 256, (64, 64)),
+        # Wide kernel (8 warps): Q, K, V and P of 64x64 fit 163 KiB up to head_dim 256.
+        (80, 256, 512, (64, 64)),
+        (80, 512, 512, (64, 32)),
         (86, 128, 128, (128, 64)),
         (86, 256, 256, (64, 64)),
+        (86, 256, 512, (64, 32)),
     ],
 )
 def test_sm80_tile_selection(device_arch, head_dim, head_dim_v, expected):
@@ -1327,17 +1332,24 @@ def test_sm80_tile_selection(device_arch, head_dim, head_dim_v, expected):
     assert (config.tile_m, config.tile_n) == expected
     assert config.num_splits == 1
     validate_fwd_config(config, inputs)
+    assert config_module.sm80_fwd_mma_n_warps(head_dim_v) == (2 if head_dim_v > 256 else 1)
     assert config_module.sm80_acc_o_fits_registers(config.tile_m, head_dim_v)
 
 
 @pytest.mark.parametrize(
     ("changes", "config_changes", "match"),
     [
-        ({"head_dim": 512, "head_dim_v": 512}, {}, "head_dim_v <= 256"),
+        ({"head_dim": 528, "head_dim_v": 528}, {}, "head_dim_v <= 512"),
+        # sm_86 / sm_89 have 99 KiB of shared memory per CTA.
+        ({"device_arch": 86, "head_dim": 512, "head_dim_v": 512}, {}, "bytes of shared"),
         ({**_HD256}, dict(tile_m=128, tile_n=128), "bytes of shared"),
         ({**_HD128}, dict(tile_m=96), "multiple of 64"),
+        ({"head_dim": 512, "head_dim_v": 512}, dict(tile_m=128), "requires tile_m"),
+        ({"head_dim": 512, "head_dim_v": 512}, dict(tile_n=48), "requires tile_m"),
+        ({"head_dim": 512, "head_dim_v": 512, "has_score_mod": True}, {}, "score_mod"),
         ({**_HD128}, dict(num_splits=4), "SM100-only options"),
         ({**_HD256, "page_size": 16}, {}, None),
+        ({"head_dim": 512, "head_dim_v": 512, "page_size": 32}, {}, None),
     ],
 )
 def test_sm80_validation(changes, config_changes, match):

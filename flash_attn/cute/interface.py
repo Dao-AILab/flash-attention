@@ -34,6 +34,8 @@ from flash_attn.cute.config import (
     select_bwd_config,
     select_fwd_config,
     select_mla_fwd_config,
+    sm80_fwd_mma_n_warps,
+    sm80_fwd_num_threads,
     sparse_mla_qhead_tile,
     SWAPAB,
     needs_split_metadata,
@@ -1454,13 +1456,14 @@ def _flash_attn_fwd(
                 tile_m=config.tile_m,
                 tile_n=config.tile_n,
                 num_stages=1,
-                num_threads=128,
+                num_threads=sm80_fwd_num_threads(config.tile_m, head_dim_v),
                 Q_in_regs=False,
                 score_mod=score_mod,
                 mask_mod=mask_mod,
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 kv_subtile_factor=kv_subtile_factor,
+                mma_n_warps=sm80_fwd_mma_n_warps(head_dim_v),
             )
         elif arch // 10 == 9:
             fa_fwd = FlashAttentionForwardSm90(
