@@ -1464,6 +1464,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 kv_subtile_factor=kv_subtile_factor,
                 mma_n_warps=sm80_fwd_mma_n_warps(head_dim_v),
+                is_split_kv=is_split_kv,
             )
         elif arch // 10 == 9:
             fa_fwd = FlashAttentionForwardSm90(
@@ -4374,6 +4375,7 @@ def _compile_fwd_combine(
         tile_m=tile_m,
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
+        use_griddepcontrol=_arch // 10 >= 9,
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,

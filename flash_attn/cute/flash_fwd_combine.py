@@ -38,6 +38,7 @@ class FlashAttentionForwardCombine:
         log_max_splits: int = 4,
         num_threads: int = 256,
         stages: int = 4,
+        use_griddepcontrol: bool = True,
     ):
         """
         Forward combine kernel for split attention computation.
@@ -63,6 +64,9 @@ class FlashAttentionForwardCombine:
         self.num_threads = num_threads
         self.is_even_k = head_dim % k_block_size == 0
         self.stages = stages
+        # griddepcontrol needs sm_90+. Below that the combine is an ordinary launch that the
+        # stream orders after the forward kernel, so there is nothing to wait for.
+        self.use_griddepcontrol = use_griddepcontrol
 
     @staticmethod
     def can_implement(
@@ -413,7 +417,8 @@ class FlashAttentionForwardCombine:
                 and bidy == cute.arch.grid_dim()[1] - 1
                 and bidz == cute.arch.grid_dim()[2] - 1
             ):
-                cute.arch.griddepcontrol_wait()
+                if const_expr(self.use_griddepcontrol):
+                    cute.arch.griddepcontrol_wait()
                 semaphore_to_reset[0] = 0
 
         if work_tile.is_valid_tile:
@@ -443,7 +448,8 @@ class FlashAttentionForwardCombine:
                 const_expr(not varlen) or m_block * self.tile_m < max_idx
             ):
                 # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
-                cute.arch.griddepcontrol_wait()
+                if const_expr(self.use_griddepcontrol):
+                    cute.arch.griddepcontrol_wait()
 
                 # ===============================
                 # Step 1: Load LSE_partial from gmem to shared memory

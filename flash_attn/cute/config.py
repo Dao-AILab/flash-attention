@@ -845,6 +845,20 @@ SM80_MAX_ACC_O_PER_THREAD = 128
 # and P through shared memory.
 SM80_MAX_HEAD_DIM_V = 256
 SM80_WIDE_MAX_HEAD_DIM_V = 512
+# Decode tile: when no sequence has more than 16 packed Q rows (e.g. one token x up to 16 query
+# heads of a KV head), a 64-row tile is mostly padding. The decode tile has 16 rows and one row
+# group of warps (32 * mma_n_warps threads); one (sequence, KV head) is then one small CTA, so
+# long contexts are split over several CTAs (SplitKV + combine kernel).
+SM80_DECODE_MAX_ROWS = 16
+# SplitKV heuristic of the decode tile, measured on A100 (108 SMs): about 4 CTAs per SM (several
+# decode CTAs fit one SM), at least 16 K/V blocks per split, and at most num_sms // 4 splits (with
+# few sequences the CTA count is then a multiple of the SM count: 1 sequence x 4 KV heads at 120K
+# keys took 729 us with 27 splits and 966 us with 32). A split costs an fp32 partial O plus the
+# combine launch, so contexts below 64 blocks (2K keys at tile_n 32, which includes a 1024-token
+# sliding window) are not split.
+SM80_DECODE_CTAS_PER_SM = 4
+SM80_DECODE_MIN_BLOCKS_PER_SPLIT = 16
+SM80_DECODE_MIN_BLOCKS_TO_SPLIT = 64
 
 
 def sm80_fwd_smem_capacity(device_arch: int) -> int:
@@ -860,9 +874,9 @@ def sm80_fwd_mma_n_warps(head_dim_v: int) -> int:
 
 
 def sm80_fwd_num_threads(tile_m: int, head_dim_v: int) -> int:
-    """Threads per CTA of the SM80 forward: 4 row groups of warps (16 rows each; the MMA repeats
-    over larger tiles) times mma_n_warps."""
-    return 128 * sm80_fwd_mma_n_warps(head_dim_v)
+    """Threads per CTA of the SM80 forward: up to 4 row groups of warps (16 rows each; the MMA
+    repeats over larger tiles) times mma_n_warps."""
+    return 32 * min(4, tile_m // 16) * sm80_fwd_mma_n_warps(head_dim_v)
 
 
 def sm80_acc_o_fits_registers(tile_m: int, head_dim_v: int) -> bool:
@@ -886,15 +900,45 @@ def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int)
     return max(qkv_bytes, tile_m * vo_row_bytes)
 
 
+def sm80_use_decode_tile(inputs: FwdHeuristicInputs) -> bool:
+    """Whether the SM80 forward takes the decode tile; pack_gqa must be resolved."""
+    return (
+        inputs.device_capacity == 8
+        and not inputs.use_block_sparsity
+        and not inputs.has_score_mod
+        and not inputs.has_mask_mod
+        and 0 < inputs.packed_max_seqlen_q <= SM80_DECODE_MAX_ROWS
+    )
+
+
+def sm80_decode_num_splits(total_mblocks: int, num_sms: int, num_n_blocks: int) -> int:
+    """SplitKV count of the SM80 decode tile (see SM80_DECODE_CTAS_PER_SM)."""
+    if total_mblocks <= 0 or num_n_blocks < SM80_DECODE_MIN_BLOCKS_TO_SPLIT:
+        return 1
+    return max(
+        1,
+        min(
+            SM80_DECODE_CTAS_PER_SM * num_sms // total_mblocks,
+            num_n_blocks // SM80_DECODE_MIN_BLOCKS_PER_SPLIT,
+            max(1, num_sms // 4),
+        ),
+    )
+
+
 def select_sm80_tile(inputs: FwdHeuristicInputs) -> tuple[int, int]:
     """Largest SM8x tile that fits shared memory and the O accumulator's register budget.
 
     128x64 where it fits, else the first smaller tile that does (e.g. 64x64 at head_dim 256 on
     A100). The wide kernel (head_dim_v > 256) has one MMA row per row group, so tile_m 64, and
-    needs tile_n in multiples of 32.
+    needs tile_n in multiples of 32. The decode tile has 16 rows; tile_n 32 measured faster than
+    64 and 128 at head_dim 256 and 512 with paged KV.
     """
     capacity = sm80_fwd_smem_capacity(inputs.device_arch)
-    if sm80_fwd_mma_n_warps(inputs.head_dim_v) > 1:
+    if sm80_use_decode_tile(inputs):
+        m = SM80_DECODE_MAX_ROWS
+        wide_heads = max(inputs.head_dim_padded, inputs.head_dim_v_padded) > 128
+        candidates = ((m, 32),) if wide_heads else ((m, 64), (m, 32))
+    elif sm80_fwd_mma_n_warps(inputs.head_dim_v) > 1:
         candidates = ((64, 64), (64, 32))
     else:
         candidates = ((128, 64), (64, 64), (64, 48), (64, 32), (64, 16))
@@ -914,20 +958,30 @@ def validate_sm80_fwd(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
             f"got {inputs.head_dim_v}"
         )
     if sm80_fwd_mma_n_warps(inputs.head_dim_v) > 1:
-        if config.tile_m != 64 or config.tile_n % 32 != 0:
+        if config.tile_m not in (16, 32, 64) or config.tile_n % 32 != 0:
             raise ValueError(
-                f"SM80 forward with head_dim_v > {SM80_MAX_HEAD_DIM_V} requires tile_m == 64 "
-                f"and tile_n to be a multiple of 32, got {(config.tile_m, config.tile_n)}"
+                f"SM80 forward with head_dim_v > {SM80_MAX_HEAD_DIM_V} requires tile_m in "
+                f"(16, 32, 64) and tile_n to be a multiple of 32, got "
+                f"{(config.tile_m, config.tile_n)}"
             )
         if inputs.has_score_mod or inputs.use_block_sparsity:
             raise ValueError(
                 f"SM80 forward with head_dim_v > {SM80_MAX_HEAD_DIM_V} does not support "
                 "score_mod / softcap or block sparsity"
             )
-    elif config.tile_m % 64 != 0:
+    elif config.tile_m not in (16, 32) and config.tile_m % 64 != 0:
         raise ValueError(
-            f"SM80 forward requires tile_m to be a multiple of 64, got {config.tile_m}"
+            f"SM80 forward requires tile_m 16, 32 or a multiple of 64, got {config.tile_m}"
         )
+    if config.num_splits > 1:
+        if inputs.use_block_sparsity:
+            raise ValueError("SM80 SplitKV does not support block sparsity")
+        if inputs.seqlen_k_per_split is not None:
+            raise ValueError("SM80 SplitKV does not support seqlen_k_per_split")
+        if inputs.has_caller_scheduler_metadata:
+            raise ValueError(
+                "SM80 SplitKV runs a fixed split count and takes no scheduler_metadata"
+            )
 
 
 def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool, bool]:
@@ -1852,6 +1906,9 @@ def needs_split_metadata(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
     """
     if inputs.device_capacity in (10, 11) and inputs.is_hdim512:
         return False
+    if inputs.device_capacity == 8:
+        # The SM80 forward runs a fixed split count (no per-sequence counts).
+        return False
     if config.use_swapab:
         return SWAPAB.needs_split_metadata(inputs, config.num_splits)
     return (
@@ -2078,8 +2135,18 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif (
+        device_capacity == 8
+        and tile_m == SM80_DECODE_MAX_ROWS
+        and sm80_use_decode_tile(inputs)
+        and not inputs.has_caller_scheduler_metadata
+        and inputs.seqlen_k_per_split is None
+    ):
+        # SM80 splits automatically only with the decode tile; an explicit split count is
+        # honoured by every SM80 forward.
+        num_splits = sm80_decode_num_splits(total_mblocks, inputs.num_sms, num_n_blocks)
     elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
+        # Only SM100/SM110 (and the SM80 decode tile) split automatically; MXFP8 is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
@@ -2466,6 +2533,9 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                     f"memory; SM90 provides {SM90_SMEM_BYTES}"
                 )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
+        if capacity == 8:
+            # SM80 implements SplitKV with a fixed split count.
+            neutral = {k: v for k, v in neutral.items() if k != "num_splits"}
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
             raise ValueError(
