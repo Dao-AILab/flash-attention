@@ -113,6 +113,11 @@ class PvNormalizer(enum.Enum):
     FP32 = "fp32"  # the FP32 exponential sum before rounding P
 
 
+# Default cap on automatic SplitKV FP32 out_partial scratch
+# (total_q * num_heads * head_dim_v * 4 B/split).
+DEFAULT_MAX_SPLITKV_PARTIAL_BYTES: int = 2 << 30
+
+
 class FwdHeuristicInputs(NamedTuple):
     """Host metadata for config selection and validation.
 
@@ -174,6 +179,10 @@ class FwdHeuristicInputs(NamedTuple):
     mxfp8_path: str | None = None
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
+    # FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES: max FP32 out_partial bytes for automatic
+    # SplitKV selection; None disables the cap. Explicit requested_num_splits and
+    # seqlen_k_per_split can still exceed it (except SM100 diff-head long-KV re-selection).
+    max_splitkv_partial_bytes: int | None = DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
 
     @property
     def device_capacity(self) -> int:
@@ -217,18 +226,37 @@ class FwdHeuristicInputs(NamedTuple):
         return self.head_dim == 512 and self.head_dim_v == 512
 
 
-# Cap automatic SplitKV partial-output scratch (total_q * num_heads * head_dim_v * 4 bytes/split)
-# to 2 GiB so high-SM GPUs do not OOM on long varlen prefills while decode remains unconstrained.
-_MAX_SPLITKV_PARTIAL_BYTES = 2 << 30
+def _validate_max_splitkv_partial_bytes(max_bytes: int | None) -> None:
+    """Reject non-integer, bool, or non-positive ``max_splitkv_partial_bytes`` values."""
+    if max_bytes is None:
+        return
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(
+            f"max_splitkv_partial_bytes must be a positive int or None, got {max_bytes!r}"
+        )
 
 
-def _max_splits_for_partial_mem(
-    inputs: FwdHeuristicInputs,
-    max_bytes: int = _MAX_SPLITKV_PARTIAL_BYTES,
-) -> int:
-    """Return the largest split count whose FP32 partial output fits in ``max_bytes``."""
-    bytes_per_split = max(1, inputs.total_q) * inputs.num_heads * inputs.head_dim_v * 4
-    return max(1, max_bytes // bytes_per_split)
+def _cap_splits_for_partial_mem(max_splits: int, inputs: FwdHeuristicInputs) -> int:
+    """Clamp ``max_splits`` so FP32 partial outputs fit in ``inputs.max_splitkv_partial_bytes``.
+
+    Example:
+        total_q=32768, num_heads=32, head_dim_v=256 (1 GiB/split), cap=2 GiB -> min(max_splits, 2)
+        max_splitkv_partial_bytes=None                                       -> max_splits unchanged
+    """
+    max_bytes = inputs.max_splitkv_partial_bytes
+    if max_bytes is None:
+        return max_splits
+    # get_scheduler_metadata builds inputs without the real total_q (using
+    # batch_size * max_seqlen_q), so match that token count whenever caller-built
+    # scheduler metadata is supplied (which means padded caller-metadata calls
+    # size the cap from batch_size * max_seqlen_q rather than q.shape[0]).
+    token_count = (
+        inputs.batch_size * inputs.max_seqlen_q
+        if inputs.has_caller_scheduler_metadata
+        else inputs.total_q
+    )
+    bytes_per_split = max(1, token_count) * inputs.num_heads * inputs.head_dim_v * 4
+    return min(max_splits, max(1, max_bytes // bytes_per_split))
 
 
 def num_splits_heuristic(
@@ -1690,7 +1718,7 @@ class SwapABPolicy:
         # An empty batch has no tiles to split, as in num_splits_heuristic.
         if bh == 0:
             return 1
-        mem_cap = _max_splits_for_partial_mem(inputs)
+        max_splits = _cap_splits_for_partial_mem(self.max_splits, inputs)
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
             left = self.short_window_left(inputs)
@@ -1699,15 +1727,9 @@ class SwapABPolicy:
                 if unsplit_ctas >= self.static_target_ctas(inputs):
                     return 1
                 grid_splits = min(grid_splits, ceil_div(left + self.tile_n, self.tile_n))
-            return max(
-                1,
-                min(self.max_splits, mem_cap, ceil_div(seqlen_k, self.tile_n), grid_splits),
-            )
+            return max(1, min(max_splits, ceil_div(seqlen_k, self.tile_n), grid_splits))
         pow2_splits = 1 << (max(1, self.static_target_ctas(inputs) // bh).bit_length() - 1)
-        return max(
-            1,
-            min(pow2_splits, self.max_splits, mem_cap, max(1, seqlen_k // self.min_tokens_per_split)),
-        )
+        return min(pow2_splits, max_splits, max(1, seqlen_k // self.min_tokens_per_split))
 
     def split_policy(self, head_dim: int) -> dict:
         """Split-rule options of prepare_scheduler.num_splits_for_sequence for SwapAB decode.
@@ -1948,6 +1970,7 @@ def _sm120_hd512_config(tile_m: int, tile_n: int, num_splits: int, pack_gqa: boo
 
 
 def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
+    _validate_max_splitkv_partial_bytes(inputs.max_splitkv_partial_bytes)
     if inputs.device_capacity == 12 and inputs.head_dim == 512 and inputs.head_dim_v == 512:
         h = inputs.qhead_per_kvhead
         can_pack_16 = h > 1 and 16 % h == 0
@@ -2013,7 +2036,10 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         if inputs.requested_num_splits is not None:
             num_splits = max(1, inputs.requested_num_splits)
         elif use_decode_splits:
-            num_splits = _sm120_hd512_num_splits(total_mblocks, inputs.num_sms, num_n_blocks)
+            max_splits = _cap_splits_for_partial_mem(32, inputs)
+            num_splits = _sm120_hd512_num_splits(
+                total_mblocks, inputs.num_sms, num_n_blocks, max_splits
+            )
         else:
             num_splits = 1
         config = _sm120_hd512_config(tile_m, tile_n, num_splits, pack_gqa)
@@ -2066,8 +2092,9 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             if inputs.requested_num_splits is not None:
                 num_splits = max(1, inputs.requested_num_splits)
             else:
+                max_splits = _cap_splits_for_partial_mem(32, inputs)
                 num_splits = _hd512_num_splits_heuristic(
-                    total_mblocks, inputs.num_sms, num_n_blocks, 32
+                    total_mblocks, inputs.num_sms, num_n_blocks, max_splits
                 )
         if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
             inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
@@ -2125,7 +2152,7 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         # Only SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
-        max_splits = min(128, _max_splits_for_partial_mem(inputs))
+        max_splits = _cap_splits_for_partial_mem(128, inputs)
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, max_splits)
 
     # Diff-head SplitKV needs extra SMEM for fp32 partial O: use tile_n=64 for long KV,
@@ -2134,7 +2161,7 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         if num_n_blocks >= 64 and inputs.head_dim_v != 512:
             tile_n = 64
             num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
-            max_splits = min(128, _max_splits_for_partial_mem(inputs))
+            max_splits = _cap_splits_for_partial_mem(128, inputs)
             num_splits = num_splits_heuristic(
                 total_mblocks, inputs.num_sms, num_n_blocks, max_splits
             )
@@ -2879,9 +2906,10 @@ def select_mla_tiles(
         ceil_div(fwd.total_q * rows_per_token, m_rows) + partial_tiles,
     )
     if fwd.head_dim == 128 and fwd.head_dim_v == 512:
-        num_splits = _hd512_num_splits_heuristic(num_tiles, fwd.num_sms, num_n_blocks, 32)
+        max_splits = _cap_splits_for_partial_mem(32, fwd)
+        num_splits = _hd512_num_splits_heuristic(num_tiles, fwd.num_sms, num_n_blocks, max_splits)
     else:
-        max_splits = min(128, max(1, num_n_blocks // min_blocks))
+        max_splits = _cap_splits_for_partial_mem(min(128, max(1, num_n_blocks // min_blocks)), fwd)
         num_splits = num_splits_heuristic(num_tiles, fwd.num_sms, num_n_blocks, max_splits)
     return tile_m, tile_n, q_stage, num_splits
 
@@ -2890,6 +2918,7 @@ def select_mla_tiles(
 def select_mla_fwd_config(inputs: MlaFwdHeuristicInputs) -> MlaFwdConfig:
     """Select one fully resolved MLA forward config from host-visible metadata."""
     fwd = inputs.fwd
+    _validate_max_splitkv_partial_bytes(fwd.max_splitkv_partial_bytes)
     if fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512:
         if inputs.is_fp8 or inputs.has_descale or inputs.is_topk_gather:
             raise ValueError("SM120 (128, 512) MLA decode supports BF16/FP16 dense/paged only")
@@ -2912,7 +2941,9 @@ def select_mla_fwd_config(inputs: MlaFwdHeuristicInputs) -> MlaFwdConfig:
         num_tiles = fwd.batch_size * fwd.num_heads_kv * heads_per_m_block * num_m_blocks
         num_n_blocks = ceil_div(fwd.max_seqlen_k, tile_n)
         num_splits = (
-            _sm120_hd512_num_splits(num_tiles, fwd.num_sms, num_n_blocks)
+            _sm120_hd512_num_splits(
+                num_tiles, fwd.num_sms, num_n_blocks, _cap_splits_for_partial_mem(32, fwd)
+            )
             if inputs.auto_split
             else max(1, fwd.requested_num_splits)
         )

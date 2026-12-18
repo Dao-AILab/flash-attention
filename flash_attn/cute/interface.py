@@ -23,6 +23,7 @@ from flash_attn.cute.testing import is_fake_mode
 from flash_attn.cute.config import (
     BwdConfig,
     BwdHeuristicInputs,
+    DEFAULT_MAX_SPLITKV_PARTIAL_BYTES,
     FwdConfig,
     FwdHeuristicInputs,
     MlaFwdConfig,
@@ -186,7 +187,8 @@ def _get_fwd_inputs(
     """Build FwdHeuristicInputs; shared by _get_fwd_config and get_scheduler_metadata.
 
     Derived here: the dtype string, the tile_mn / num_splits requests (num_splits < 1 means
-    automatic), and the 2CTA / S ping-pong / SM100 backend environment knobs. MLA has no SwapAB
+    automatic), and the 2CTA / S ping-pong / SM100 backend / SplitKV partial-memory cap
+    environment knobs. MLA has no SwapAB
     kernel, so it passes read_sm100_backend=False and never parses FLASH_ATTENTION_SM100_BACKEND.
     Callers pass every other FwdHeuristicInputs field in **fields as host values: device_arch,
     num_sms, head dims and counts, batch and token totals, host sequence bounds, and feature bits.
@@ -200,6 +202,9 @@ def _get_fwd_inputs(
         disable_2cta=utils._get_disable_2cta_default(is_fwd=True),
         disable_s_ping_pong=utils._get_disable_s_ping_pong_default(),
         requested_use_swapab=utils._get_sm100_backend_override() if read_sm100_backend else None,
+        max_splitkv_partial_bytes=utils._get_max_splitkv_partial_bytes_override(
+            DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
+        ),
     )
 
 
