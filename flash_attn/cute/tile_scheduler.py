@@ -273,6 +273,7 @@ class TileSchedulerArguments(ParamsBase):
     # their L2 sections using the combined Q, dO, and dQaccum memory footprint of all
     # qhead_fold query heads; the backward passes seqlen_k as unpacked Q rows for that.
     qhead_fold: cutlass.Constexpr[int] = 1
+    mixed_group: cutlass.Constexpr[int] = 0
 
 
 class SingleTileScheduler:
@@ -1305,6 +1306,7 @@ class SingleTileVarlenScheduler:
         total_q: Int32
         scheduling_mode: cutlass.Constexpr[SchedulingMode]
         decoder: VarlenDecoder
+        mixed_group: cutlass.Constexpr[int] = 0
 
         @staticmethod
         @cute.jit
@@ -1335,6 +1337,7 @@ class SingleTileVarlenScheduler:
                 total_q=args.total_q,
                 scheduling_mode=scheduling_mode,
                 decoder=decoder,
+                mixed_group=args.mixed_group,
             )
 
     def __init__(
@@ -1405,6 +1408,11 @@ class SingleTileVarlenScheduler:
         ip=None,
     ) -> Tuple[Int32, Int32, Int32]:
         d = params.decoder
+        if params.mixed_group == 1:
+            return (d.num_batch, d.num_head, Int32(1))
+        if params.mixed_group == 2:
+            # For L > 128, ceil(L / 256) <= floor(L / 128).
+            return (2 * (params.total_q // 128) * d.num_head, Int32(1), Int32(1))
         total_blocks_max = (
             params.total_q + d.num_batch * (d.cluster_shape_m * d.tile_shape_mn[0] - 1)
         ) // d.tile_shape_mn[0]
@@ -1416,6 +1424,12 @@ class SingleTileVarlenScheduler:
     def _decode_work_tile(self) -> WorkTileInfo:
         """Map self._tile_idx to (block, head, batch, split) via warp-level prefix sums."""
         d = self.params.decoder
+        if const_expr(self.params.mixed_group == 1):
+            batch = self._tile_idx
+            valid = d.mSeqUsedQ[batch] > 0
+            return WorkTileInfo(
+                (Int32(0), self._split_idx, batch, Int32(0)), valid and self._is_first_block
+            )
         next_tile_idx = self._tile_idx // d.cluster_shape_m
         block, head_idx, batch_idx, _, _, _, is_valid = d.decode(next_tile_idx, Int32(0), Int32(0))
         is_valid = is_valid and self._is_first_block

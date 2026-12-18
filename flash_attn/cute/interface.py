@@ -1951,6 +1951,7 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    _mixed_group: int = 0,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
 
@@ -2042,6 +2043,37 @@ def _flash_attn_bwd(
         has_mask_mod=mask_mod is not None,
         has_learnable_sink=learnable_sink is not None,
     )
+    if (
+        config is None and utils._mixed_varlen_bwd_enabled()
+        and arch // 10 == 10 and causal and deterministic and not local
+        and q.dtype == torch.bfloat16 and head_dim == head_dim_v == 128
+        and num_head == num_head_kv and 4 <= num_head <= 65535
+        and cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
+        and seqused_q is None and seqused_k is None
+        and type(max_seqlen_q) is int and type(max_seqlen_k) is int
+        and 128 < max_seqlen_q == max_seqlen_k <= 1024
+        and 4096 <= total_q == total_k <= 128 * batch_size
+        and mask_mod is None and score_mod is None and score_mod_bwd is None
+        and not softcap and learnable_sink is None and dlse is None
+        and block_sparse_tensors is None and not aux_tensors and not aux_scalars
+        and not inputs.disable_2cta and inputs.requested_tile_n is None
+        and inputs.requested_pack_gqa is None and inputs.requested_head_loop is None
+    ):
+        # Both passes index the original packed tensors. Zero used length removes
+        # the other group's work, including its dQ conversion and gradient stores.
+        # Keep multi-tile dQ reductions on their original 2CTA math path.
+        lengths = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+        short = torch.where(lengths <= 128, lengths, 0)
+        for group, used in ((1, short), (2, lengths - short)):
+            cfg = select_bwd_config(inputs._replace(disable_2cta=group == 1))
+            dq, dk, dv = _flash_attn_bwd(
+                q, k, v, out, dout, lse, softmax_scale, causal=True, deterministic=True,
+                cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+                seqused_q=used, seqused_k=used, dq=dq, dk=dk, dv=dv,
+                config=cfg, _mixed_group=group,
+            )
+        return dq, dk, dv
     if config is None:
         config = select_bwd_config(inputs)
     else:
@@ -2382,6 +2414,7 @@ def _flash_attn_bwd(
                 )
     # Everything that selects codegen comes from the config or the problem facts below.
     compile_key = (
+        _mixed_group,
         arch,
         dtype,
         head_dim,
@@ -2576,6 +2609,8 @@ def _flash_attn_bwd(
                     fold_LSE_dPsum=config.fold_LSE_dPsum,
                 )
 
+        if _mixed_group:
+            fa_bwd_obj.mixed_group = _mixed_group
         # Block sparse tensors for backward use Q-direction indexing (transposed from forward).
         sparse_tensors_compile = None
         if normalized_block_sparse_tensors is not None:
