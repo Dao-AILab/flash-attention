@@ -2145,6 +2145,7 @@ def _compile_bwd_preprocess(
     has_cu_total_m_blocks,
     hdim_multiple_of,
     has_o_lo=False,
+    has_do_scale=False,
 ):
     """Compile bwd preprocess kernel using cute fake tensors (no real GPU tensors needed)."""
     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = make_fake_bwd_tensors(
@@ -2171,6 +2172,17 @@ def _compile_bwd_preprocess(
     softmax_scale = Float32(1.0)
     mCuTotalMBlocks = fake_tensor(Int32, (batchp1,), divisibility=1) if has_cu_total_m_blocks else None
     mOlo = fake_tensor(dtype, mO.shape, divisibility=128 // dtype.width) if has_o_lo else None
+    # one scale per m block, in dPsum's row order
+    mdOScale = (
+        fake_tensor(Float32, (*mPdPsum.shape[:-1], cute.sym_int()), divisibility=1)
+        if has_do_scale
+        else None
+    )
+    mdOScaled = (
+        fake_tensor(cutlass.Float16, mdO.shape, divisibility=128 // cutlass.Float16.width)
+        if has_do_scale
+        else None
+    )
     fa_bwd_pre = FlashAttentionBackwardPreprocess(
         dtype, head_dim, head_dim_v, m_block_size,
         use_padded_offsets=use_padded_offsets,
@@ -2182,7 +2194,7 @@ def _compile_bwd_preprocess(
     )
     return cute.compile(
         fa_bwd_pre, mO, mdO, mPdPsum, mLSE, mLSElog2, mdQaccum, mCuSeqlensQ, mSequsedQ, mdLSE,
-        mRowMax, mScaleP, softmax_scale, mCuTotalMBlocks, mOlo,
+        mRowMax, mScaleP, softmax_scale, mCuTotalMBlocks, mOlo, mdOScale, mdOScaled,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -2203,13 +2215,20 @@ def _bwd_preprocess(
     cu_total_m_blocks=None,
     hdim_multiple_of=32,
     o_lo=None,
+    do_scale=None,
+    dout_scaled=None,
     *,
     fake_mode,
 ):
     """Backward preprocess: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
 
     If o_lo (the bf16 rounding residual of out) is given, dpsum is formed from out + o_lo.
+
+    If do_scale and dout_scaled are given (the fp16-accumulate backward), the kernel writes each
+    m block's max |dout| (and |dlse|) to do_scale and dout divided by it, in fp16, to
+    dout_scaled; dpsum is in the same units.
     """
+    assert (do_scale is None) == (dout_scaled is None)
     if row_max is not None:
         assert scale_p is not None
         # scale_p (load-p) mode and lse_log2 (recompute-P) mode are mutually
@@ -2245,13 +2264,14 @@ def _bwd_preprocess(
         cu_total_m_blocks is not None,
         hdim_multiple_of,
         o_lo is not None,
+        do_scale is not None,
     )
     if compile_key not in _bwd_preprocess.compile_cache:
         _bwd_preprocess.compile_cache[compile_key] = _compile_bwd_preprocess(*compile_key)
     if not fake_mode:
         _bwd_preprocess.compile_cache[compile_key](
             out, dout, dpsum, lse, lse_log2, dq_accum, cu_seqlens_q, seqused_q, dlse,
-            row_max, scale_p, softmax_scale, cu_total_m_blocks, o_lo,
+            row_max, scale_p, softmax_scale, cu_total_m_blocks, o_lo, do_scale, dout_scaled,
         )
 
 
@@ -2392,6 +2412,7 @@ def _get_bwd_inputs(
         requested_pack_gqa=utils._get_bwd_pack_gqa_override(),
         requested_head_loop=utils._get_bwd_head_loop_override(),
         disable_2cta=utils._get_disable_2cta_default(),
+        requested_fp16_acc=utils._get_bwd_fp16_acc_override(),
     )
     if bwd_selection_reads_num_sms(inputs):
         inputs = inputs._replace(num_sms=get_num_sms_for_selection(device_index, arch))
@@ -2759,6 +2780,7 @@ def _flash_attn_bwd(
             )
 
     dtype = torch2cute_dtype_map[q.dtype]
+    compute_dtype = cutlass.Float16 if config.fp16_acc else dtype
 
     if deterministic:
         # one slot per (scratch head, m block of scratch rows)
@@ -2801,6 +2823,22 @@ def _flash_attn_bwd(
 
     dsink = torch.empty_like(learnable_sink) if learnable_sink is not None else None
 
+    if config.fp16_acc:
+        # The preprocess writes dout / do_scale in fp16 and one do_scale per m block of tile_m
+        # query rows (dpsum's row order); the main kernel multiplies it back.
+        do_scale = torch.empty(
+            *scratch_shape[:-1], scratch_shape[-1] // tile_m, dtype=torch.float32, device=device
+        )
+        dout_scaled = torch.empty(dout.shape, dtype=torch.float16, device=device)
+        q_bwd = q.to(torch.float16) if q.dtype != torch.float16 else q
+        k_bwd = k.to(torch.float16) if k.dtype != torch.float16 else k
+        v_bwd = v.to(torch.float16) if v.dtype != torch.float16 else v
+        dout_bwd = dout_scaled
+    else:
+        do_scale = None
+        dout_scaled = None
+        q_bwd, k_bwd, v_bwd, dout_bwd = q, k, v, dout
+
     # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
     _bwd_preprocess(
         out, dout, dpsum, lse, lse_log2, dq_accum,
@@ -2814,6 +2852,8 @@ def _flash_attn_bwd(
         cu_total_m_blocks=cu_total_m_blocks_q,
         fake_mode=fake_mode,
         hdim_multiple_of=hdim_multiple_of,
+        do_scale=do_scale,
+        dout_scaled=dout_scaled,
     )
     # Backward kernel: compute dk, dv, dq_accum.
     score_mod_hash = utils.hash_callable(score_mod) if score_mod else False
@@ -2882,10 +2922,10 @@ def _flash_attn_bwd(
         cu_seqlens_k is None,
         seqused_q is None,
         seqused_k is None,
-        get_broadcast_dims(q),
-        get_broadcast_dims(k),
-        get_broadcast_dims(v),
-        get_broadcast_dims(dout),
+        get_broadcast_dims(q_bwd),
+        get_broadcast_dims(k_bwd),
+        get_broadcast_dims(v_bwd),
+        get_broadcast_dims(dout_bwd),
         # Prevent TVM stride poisoning when only one block is present.
         single_q_block,
         single_k_block,
@@ -2925,7 +2965,7 @@ def _flash_attn_bwd(
             else None
         )
         q_tensor, k_tensor, v_tensor, do_tensor, dk_tensor, dv_tensor = [
-            to_cute_tensor(t) for t in (q, k, v, dout, dk, dv)
+            to_cute_tensor(t) for t in (q_bwd, k_bwd, v_bwd, dout_bwd, dk, dv)
         ]
         lse_log2_tensor, dpsum_tensor, dq_accum_tensor = [
             to_cute_tensor(t) for t in (lse_log2, dpsum, dq_accum)
@@ -2946,7 +2986,7 @@ def _flash_attn_bwd(
         if arch // 10 in [8, 12]:
             flash_bwd_obj_cls = FlashAttentionBackwardSm120 if arch // 10 == 12 else FlashAttentionBackwardSm80
             fa_bwd_obj = flash_bwd_obj_cls(
-                dtype,
+                compute_dtype,
                 head_dim,
                 head_dim_v,
                 qhead_per_kvhead,
@@ -2967,6 +3007,8 @@ def _flash_attn_bwd(
                 V_in_regs=config.V_in_regs,
                 score_mod=score_mod,
                 score_mod_bwd=score_mod_bwd,
+                out_dtype=dtype,
+                fp16_acc=config.fp16_acc,
             )
         elif arch // 10 == 9:
             fa_bwd_obj = FlashAttentionBackwardSm90(
@@ -3057,6 +3099,12 @@ def _flash_attn_bwd(
             sparse_tensors_compile,
             cu_total_m_blocks_k_tensor,
         ]
+        if arch // 10 in [8, 12]:
+            compile_args.append(
+                to_cute_tensor(do_scale, assumed_align=4)
+                if do_scale is not None
+                else None
+            )
         if arch // 10 in [9, 10, 11]:
             compile_args.append(
                 to_cute_tensor(bwd_tensormap_workspace, assumed_align=128, leading_dim=2)
@@ -3070,10 +3118,10 @@ def _flash_attn_bwd(
         _flash_attn_bwd.compile_cache[compile_key] = compiled_bwd
     if not fake_mode:
         call_args = [
-            q.detach(),
-            k.detach(),
-            v.detach(),
-            dout,
+            q_bwd.detach(),
+            k_bwd.detach(),
+            v_bwd.detach(),
+            dout_bwd,
             lse_log2,
             dpsum,
             dq_accum,
@@ -3104,6 +3152,8 @@ def _flash_attn_bwd(
             else None,
             cu_total_m_blocks_k,
         ]
+        if arch // 10 in [8, 12]:
+            call_args.append(do_scale)
         if arch // 10 in [9, 10, 11]:
             call_args.append(bwd_tensormap_workspace)
         compiled_bwd(*call_args)

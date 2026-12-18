@@ -52,6 +52,8 @@ class FlashAttentionBackwardSm80:
         V_in_regs: bool = False,
         score_mod: cutlass.Constexpr | None = None,
         score_mod_bwd: cutlass.Constexpr | None = None,
+        out_dtype: Optional[Type[cutlass.Numeric]] = None,
+        fp16_acc: bool = False,
     ):
         """Initializes the configuration for a flash attention v2 kernel.
 
@@ -100,6 +102,10 @@ class FlashAttentionBackwardSm80:
         self.share_QV_smem = V_in_regs
         self.score_mod = score_mod
         self.score_mod_bwd = score_mod_bwd
+        self.out_dtype = out_dtype if out_dtype is not None else dtype
+        self.fp16_acc = fp16_acc
+        if self.fp16_acc:
+            assert self.dtype == cutlass.Float16, "fp16_acc requires Float16 compute dtype"
 
     @staticmethod
     def can_implement(
@@ -163,12 +169,15 @@ class FlashAttentionBackwardSm80:
         mCuSeqlensK_type: Type[cutlass.Numeric] | None,
         mSeqUsedQ_type: Type[cutlass.Numeric] | None,
         mSeqUsedK_type: Type[cutlass.Numeric] | None,
+        mdO_scale_type: Type[cutlass.Numeric] | None = None,
     ):
         if cutlass.const_expr(not (mQ_type == mK_type == mV_type == mdO_type)):
             raise TypeError("All tensors must have the same data type")
         if cutlass.const_expr(self.qhead_per_kvhead == 1):
-            if cutlass.const_expr(not (mdK_type == mdV_type == mQ_type)):
-                raise TypeError("mdK and mdV tensors must have the same data type as mQ")
+            if cutlass.const_expr(not (mdK_type == mdV_type == self.out_dtype)):
+                raise TypeError("mdK and mdV tensors must have the same data type as out_dtype")
+            if cutlass.const_expr(mdK_type not in [cutlass.Float16, cutlass.BFloat16]):
+                raise TypeError("mdK and mdV tensors must be Float16 or BFloat16")
         else:
             if cutlass.const_expr(not (mdK_type == mdV_type == cutlass.Float32)):
                 raise TypeError("mdKaccum and mdVaccum tensors must have the data type Float32")
@@ -188,6 +197,8 @@ class FlashAttentionBackwardSm80:
             raise TypeError("SeqUsedQ tensor must be Int32")
         if cutlass.const_expr(mSeqUsedK_type not in [None, cutlass.Int32]):
             raise TypeError("SeqUsedK tensor must be Int32")
+        if cutlass.const_expr(self.fp16_acc and mdO_scale_type not in [cutlass.Float32]):
+            raise TypeError("dO_scale tensor must be Float32 when fp16_acc is enabled")
         assert mQ_type == self.dtype
 
     def _setup_attributes(self):
@@ -243,9 +254,9 @@ class FlashAttentionBackwardSm80:
             self.dtype,
             num_bits_per_copy=universal_copy_bits,
         )
-        # atom_universal_copy: universal copy atom for O store
+        # atom_universal_copy: universal copy atom for dK/dV store
         atom_universal_copy = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=universal_copy_bits,
+            cute.nvgpu.CopyUniversalOp(), self.out_dtype, num_bits_per_copy=universal_copy_bits,
         )
         # tQK_layout: thread layout for QK load
         tQK_shape_dim_1 = sQ_layout_atom.outer.shape[1] // async_copy_elems
@@ -309,25 +320,35 @@ class FlashAttentionBackwardSm80:
 
     def _get_tiled_mma(self):
         num_mma_warps = self.num_threads // 32
+        acc_dtype = cutlass.Float16 if cutlass.const_expr(self.fp16_acc) else cutlass.Float32
         AtomLayoutSdP = (self.AtomLayoutMSdP, num_mma_warps // self.AtomLayoutMSdP, 1) if cutlass.const_expr(not self.SdP_swapAB) else (num_mma_warps // self.AtomLayoutMSdP, self.AtomLayoutMSdP, 1)
         tiled_mma_sdp = cute.make_tiled_mma(
             warp.MmaF16BF16Op(self.dtype, cutlass.Float32, (16, 8, 16)),
             AtomLayoutSdP,
             permutation_mnk=(AtomLayoutSdP[0] * 16, AtomLayoutSdP[1] * 16, 16),
         )
+        tiled_mma_sdp_acc = (
+            cute.make_tiled_mma(
+                warp.MmaF16BF16Op(self.dtype, cutlass.Float16, (16, 8, 16)),
+                AtomLayoutSdP,
+                permutation_mnk=(AtomLayoutSdP[0] * 16, AtomLayoutSdP[1] * 16, 16),
+            )
+            if cutlass.const_expr(self.fp16_acc)
+            else tiled_mma_sdp
+        )
         AtomLayoutdKV = (self.AtomLayoutNdKV, num_mma_warps // self.AtomLayoutNdKV, 1) if cutlass.const_expr(not self.dKV_swapAB) else (num_mma_warps // self.AtomLayoutNdKV, self.AtomLayoutNdKV, 1)
         tiled_mma_dkv = cute.make_tiled_mma(
-            warp.MmaF16BF16Op(self.dtype, cutlass.Float32, (16, 8, 16)),
+            warp.MmaF16BF16Op(self.dtype, acc_dtype, (16, 8, 16)),
             AtomLayoutdKV,
             permutation_mnk=(AtomLayoutdKV[0] * 16, AtomLayoutdKV[1] * 16, 16),
         )
         AtomLayoutdQ = (self.AtomLayoutMdQ, num_mma_warps // self.AtomLayoutMdQ, 1) if cutlass.const_expr(not self.dQ_swapAB) else (num_mma_warps // self.AtomLayoutMdQ, self.AtomLayoutMdQ, 1)
         tiled_mma_dq = cute.make_tiled_mma(
-            warp.MmaF16BF16Op(self.dtype, cutlass.Float32, (16, 8, 16)),
+            warp.MmaF16BF16Op(self.dtype, acc_dtype, (16, 8, 16)),
             AtomLayoutdQ,
             permutation_mnk=(AtomLayoutdQ[0] * 16, AtomLayoutdQ[1] * 16, 16),
         )
-        return tiled_mma_sdp, tiled_mma_dkv, tiled_mma_dq
+        return tiled_mma_sdp, tiled_mma_sdp_acc, tiled_mma_dkv, tiled_mma_dq
 
     def _get_shared_storage_cls(self):
         sQ_struct, sK_struct, sV_struct, sdO_struct = [
@@ -395,6 +416,7 @@ class FlashAttentionBackwardSm80:
         aux_data: AuxData = AuxData(),
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
+        mdO_scale: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -403,14 +425,14 @@ class FlashAttentionBackwardSm80:
         )
         # Get the data type and check if it is fp16 or bf16
         self._check_type(*(t.element_type if t is not None else None
-                           for t in (mQ, mK, mV, mdO, mLSE, mdPsum, mdQaccum, mdK, mdV, mCuSeqlensQ, mCuSeqlensK, mSeqUsedQ, mSeqUsedK)))
+                           for t in (mQ, mK, mV, mdO, mLSE, mdPsum, mdQaccum, mdK, mdV, mCuSeqlensQ, mCuSeqlensK, mSeqUsedQ, mSeqUsedK, mdO_scale)))
         mQ, mK, mV, mdO, mLSE, mdPsum, mdQaccum, mdK, mdV = [
             assume_tensor_aligned(t) for t in (mQ, mK, mV, mdO, mLSE, mdPsum, mdQaccum, mdK, mdV)
         ]
         self.varlen_q = (mCuSeqlensQ is not None)
         self._setup_attributes()
         SharedStorage = self._get_shared_storage_cls()
-        tiled_mma_sdp, tiled_mma_dkv, tiled_mma_dq = self._get_tiled_mma()
+        tiled_mma_sdp, tiled_mma_sdp_acc, tiled_mma_dkv, tiled_mma_dq = self._get_tiled_mma()
 
         num_head = mQ.shape[1] if cutlass.const_expr(mCuSeqlensQ is not None) else mQ.shape[2]
 
@@ -476,12 +498,14 @@ class FlashAttentionBackwardSm80:
             self.gmem_tiled_copy_LSE,
             self.gmem_tiled_copy_dQaccum,
             tiled_mma_sdp,
+            tiled_mma_sdp_acc,
             tiled_mma_dkv,
             tiled_mma_dq,
             SharedStorage,
             tile_sched_params,
             TileScheduler,
             aux_data,
+            mdO_scale,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -523,12 +547,14 @@ class FlashAttentionBackwardSm80:
         gmem_tiled_copy_LSE: cute.TiledCopy,
         gmem_tiled_copy_dQaccum: cute.TiledCopy,
         tiled_mma_sdp: cute.TiledMma,
+        tiled_mma_sdp_acc: cute.TiledMma,
         tiled_mma_dkv: cute.TiledMma,
         tiled_mma_dq: cute.TiledMma,
         SharedStorage: cutlass.Constexpr,
         tile_sched_params: ParamsBase,
         TileScheduler: cutlass.Constexpr[Callable],
         aux_data: AuxData = AuxData(),
+        mdO_scale: Optional[cute.Tensor] = None,
     ):
         # Thread index, block index
         tidx, _, _ = cute.arch.thread_idx()
@@ -584,6 +610,15 @@ class FlashAttentionBackwardSm80:
                 mdO_cur = cute.domain_offset((seqlen.offset_q, 0), mdO[None, head_idx, None])
                 mdPsum_cur = cute.domain_offset((padded_offset_q,), mdPsum[head_idx, None])
                 mdQaccum_cur = cute.domain_offset((padded_offset_q * self.head_dim_padded,), mdQaccum[head_idx, None])
+            # fp16_acc: the preprocess divided dO by one scale per m block (dPsum's row order)
+            mdO_scale_cur = None
+            if cutlass.const_expr(self.fp16_acc):
+                if cutlass.const_expr(not seqlen.has_cu_seqlens_q):
+                    mdO_scale_cur = mdO_scale[batch_idx, head_idx, None]
+                else:
+                    mdO_scale_cur = cute.domain_offset(
+                        (seqlen.padded_offset_q // self.m_block_size,), mdO_scale[head_idx, None]
+                    )
             head_idx_kv = head_idx // self.qhead_per_kvhead if cutlass.const_expr(not self.pack_gqa) else head_idx
 
             if cutlass.const_expr(not seqlen.has_cu_seqlens_k):
@@ -651,6 +686,7 @@ class FlashAttentionBackwardSm80:
             # Tile MMA compute thread partitions and allocate accumulators
             # ///////////////////////////////////////////////////////////////////////////////
             thr_mma_sdp = tiled_mma_sdp.get_slice(tidx)
+            thr_mma_sdp_acc = tiled_mma_sdp_acc.get_slice(tidx)
             thr_mma_dkv = tiled_mma_dkv.get_slice(tidx)
             thr_mma_dq = tiled_mma_dq.get_slice(tidx)
             acc_shape_dK = thr_mma_dkv.partition_shape_C((self.n_block_size, self.head_dim_padded))
@@ -757,7 +793,8 @@ class FlashAttentionBackwardSm80:
 
             # group parameters for compute_one_m_block
             mma_params = SimpleNamespace(
-                thr_mma_sdp=thr_mma_sdp, thr_mma_dkv=thr_mma_dkv, thr_mma_dq=thr_mma_dq,
+                thr_mma_sdp=thr_mma_sdp, thr_mma_sdp_acc=thr_mma_sdp_acc,
+                thr_mma_dkv=thr_mma_dkv, thr_mma_dq=thr_mma_dq,
                 tSrQ=tSrQ, tSrK=tSrK, tdPrdO=tdPrdO, tdPrV=tdPrV,
                 tdVrP=tdVrP, tdVrdO=tdVrdO, tdKrdS=tdKrdS, tdKrQ=tdKrQ,
                 tdQrdS=tdQrdS, tdQrK=tdQrK,
@@ -797,6 +834,7 @@ class FlashAttentionBackwardSm80:
                 m_block_max=m_block_max,
                 softmax_scale=softmax_scale,
                 softmax_scale_log2=softmax_scale_log2,
+                mdO_scale=mdO_scale_cur,
                 aux_data=aux_data,
             )
 
@@ -870,8 +908,8 @@ class FlashAttentionBackwardSm80:
             if cutlass.const_expr(self.qhead_per_kvhead == 1):
                 acc_dK.store(acc_dK.load() * softmax_scale)
             # reuse sK and sV data iterator
-            sdK = cute.make_tensor(sK.iterator, sK_layout)
-            sdV = cute.make_tensor(sV.iterator, sV_layout)
+            sdK = cute.make_tensor(cute.recast_ptr(sK.iterator, dtype=self.out_dtype), sK_layout)
+            sdV = cute.make_tensor(cute.recast_ptr(sV.iterator, dtype=self.out_dtype), sV_layout)
             self.epilogue(
                 acc_dK, acc_dV, mdK, mdV, sdK, sdV,
                 gmem_tiled_copy_dK, gmem_tiled_copy_dV, tiled_mma_dkv,
@@ -894,9 +932,17 @@ class FlashAttentionBackwardSm80:
         m_block_max: cutlass.Int32,
         softmax_scale: cutlass.Float32,
         softmax_scale_log2: cutlass.Float32,
+        mdO_scale: Optional[cute.Tensor] = None,
         aux_data: AuxData = AuxData(),
         mask_fn: Optional[Callable] = None,
     ):
+        # fp16_acc: this m block's dO scale. dQ, and the block's fp16 partials of dK and dV, are
+        # multiplied by it where they are widened to fp32.
+        do_scale = (
+            cutlass.Float32(mdO_scale[m_block])
+            if cutlass.const_expr(self.fp16_acc)
+            else cutlass.Float32(1.0)
+        )
         def load_Q_next():
             m_block_next = m_block + (self.num_stages_Q - 1 if cutlass.const_expr(self.num_stages_Q > 1) else 1)
             if m_block_next < m_block_max:
@@ -956,18 +1002,27 @@ class FlashAttentionBackwardSm80:
         # if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == bidx: cute.print_tensor(acc_S_mn)
 
         # MMA dP
-        acc_dP = cute.make_rmem_tensor(acc_shape_SdP, cutlass.Float32)
-        acc_dP.fill(0.0)
+        acc_dP_gemm = cute.make_rmem_tensor(
+            acc_shape_SdP,
+            cutlass.Float16 if cutlass.const_expr(self.fp16_acc) else cutlass.Float32,
+        )
+        acc_dP_gemm.fill(0.0)
         cute.arch.cp_async_wait_group(1 if cutlass.const_expr(self.num_stages_dO > 1) else 0)
         cute.arch.barrier()
         sm80_utils.gemm(
-            mma_params.thr_mma_sdp, acc_dP, mma_params.tdPrdO, mma_params.tdPrV,
+            mma_params.thr_mma_sdp_acc if cutlass.const_expr(self.fp16_acc) else mma_params.thr_mma_sdp,
+            acc_dP_gemm, mma_params.tdPrdO, mma_params.tdPrV,
             smem_copy_params.tdPsdO[None, None, None, smem_pipe_read_do if cutlass.const_expr(self.num_stages_dO > 1) else 0],
             smem_copy_params.tdPsV,
             smem_copy_params.smem_thr_copy_QdO, smem_copy_params.smem_thr_copy_KV,
             hook_fn=load_Q_next if cutlass.const_expr(self.num_stages_Q > 1) else None,
             swap_AB=self.SdP_swapAB,
         )
+        if cutlass.const_expr(self.fp16_acc):
+            acc_dP = cute.make_rmem_tensor(acc_shape_SdP, cutlass.Float32)
+            acc_dP.store(acc_dP_gemm.load().to(cutlass.Float32))
+        else:
+            acc_dP = acc_dP_gemm
         tLSErdPsum = cute.make_fragment_like(smem_copy_params.tSsdPsumMma[None, 0])
         cute.autovec_copy(
             smem_copy_params.tSsdPsumMma[None, smem_pipe_read_do if cutlass.const_expr(self.num_stages_dO > 1) else 0], tLSErdPsum
@@ -992,7 +1047,8 @@ class FlashAttentionBackwardSm80:
             acc_dP_mn[r, None].store(grad_val)
         # if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == bidx: cute.print_tensor(acc_dP_mn)
         rP = cute.make_fragment_like(acc_S, self.dtype)
-        rP.store(acc_S.load().to(self.dtype))
+        # Scale P by 256 so P @ dO stays above fp16 subnormals on near-uniform attention.
+        rP.store((acc_S.load() * 256.0 if cutlass.const_expr(self.fp16_acc) else acc_S.load()).to(self.dtype))
         if cutlass.const_expr(not self.Mma_dKV_is_RS):
             tPrP = smem_copy_params.r2s_thr_copy_PdS.retile(rP)  # ((Atom,AtomNum), MMA_N, MMA_N)
             cute.copy(smem_copy_params.r2s_thr_copy_PdS, tPrP, smem_copy_params.tPsP)
@@ -1009,14 +1065,29 @@ class FlashAttentionBackwardSm80:
         else:
             tdVrP = mma_params.tdVrP
 
-        # MMA dK
-        sm80_utils.gemm(
-            mma_params.thr_mma_dkv, mma_params.acc_dV, tdVrP, mma_params.tdVrdO,
+        def gemm_dkv(acc_fp32, tA, tB, tCsA, tCsB, scale, hook_fn=None):
+            if cutlass.const_expr(self.fp16_acc):
+                acc_16 = cute.make_rmem_tensor_like(acc_fp32, cutlass.Float16)
+                acc_16.fill(0.0)
+                sm80_utils.gemm(
+                    mma_params.thr_mma_dkv, acc_16, tA, tB, tCsA, tCsB,
+                    smem_copy_params.smem_thr_copy_PdSt, smem_copy_params.smem_thr_copy_QdOt,
+                    A_in_regs=self.Mma_dKV_is_RS, swap_AB=self.dKV_swapAB, hook_fn=hook_fn,
+                )
+                acc_fp32.store(acc_fp32.load() + acc_16.load().to(cutlass.Float32) * scale)
+            else:
+                sm80_utils.gemm(
+                    mma_params.thr_mma_dkv, acc_fp32, tA, tB, tCsA, tCsB,
+                    smem_copy_params.smem_thr_copy_PdSt, smem_copy_params.smem_thr_copy_QdOt,
+                    A_in_regs=self.Mma_dKV_is_RS, swap_AB=self.dKV_swapAB, hook_fn=hook_fn,
+                )
+
+        # MMA dV
+        gemm_dkv(
+            mma_params.acc_dV, tdVrP, mma_params.tdVrdO,
             smem_copy_params.tdVsPt,
             smem_copy_params.tdVsdOt[None, None, None, smem_pipe_read_do if cutlass.const_expr(self.num_stages_dO > 1) else 0],
-            smem_copy_params.smem_thr_copy_PdSt, smem_copy_params.smem_thr_copy_QdOt,
-            A_in_regs=self.Mma_dKV_is_RS,
-            swap_AB=self.dKV_swapAB,
+            do_scale * (1.0 / 256.0),  # P was stored times 256
         )
         # if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == bidx: cute.print_tensor(mma_params.acc_dV)
         cute.arch.barrier()  # Make sure dS is written
@@ -1026,7 +1097,10 @@ class FlashAttentionBackwardSm80:
             acc_shape_dQ = mma_params.thr_mma_dq.partition_shape_C(
                 (self.m_block_size, self.head_dim_padded) if cutlass.const_expr(not self.dQ_swapAB) else (self.head_dim_padded, self.m_block_size)
             )
-            acc_dQ = cute.make_rmem_tensor(acc_shape_dQ, cutlass.Float32)
+            acc_dQ = cute.make_rmem_tensor(
+                acc_shape_dQ,
+                cutlass.Float16 if cutlass.const_expr(self.fp16_acc) else cutlass.Float32,
+            )
             acc_dQ.fill(0.0)
             sm80_utils.gemm(
                 mma_params.thr_mma_dq, acc_dQ, mma_params.tdQrdS, mma_params.tdQrK,
@@ -1035,8 +1109,13 @@ class FlashAttentionBackwardSm80:
                 swap_AB=self.dQ_swapAB,
                 hook_fn=hook_fn
             )
+            if cutlass.const_expr(self.fp16_acc):
+                acc_dQ_f32 = cute.make_rmem_tensor(acc_shape_dQ, cutlass.Float32)
+                acc_dQ_f32.store(acc_dQ.load().to(cutlass.Float32) * do_scale)
+            else:
+                acc_dQ_f32 = acc_dQ
             # ((1, 1), num_elements)
-            acc_dQ_atomic = gmem_copy_params.gmem_thr_copy_dQaccum.retile(acc_dQ)
+            acc_dQ_atomic = gmem_copy_params.gmem_thr_copy_dQaccum.retile(acc_dQ_f32)
             tdQgdQaccum_atomic = gmem_copy_params.tdQgdQaccum[None, None, m_block]
             assert cute.size(acc_dQ_atomic) == cute.size(tdQgdQaccum_atomic)
             for i in cutlass.range(cute.size(acc_dQ_atomic), unroll_full=True):
@@ -1053,13 +1132,11 @@ class FlashAttentionBackwardSm80:
             tdKrdS = layout_utils.reshape_acc_to_frgA(rdS)
         else:
             tdKrdS = mma_params.tdKrdS
-        sm80_utils.gemm(
-            mma_params.thr_mma_dkv, mma_params.acc_dK, tdKrdS, mma_params.tdKrQ,
+        gemm_dkv(
+            mma_params.acc_dK, tdKrdS, mma_params.tdKrQ,
             smem_copy_params.tdKsdSt,
             smem_copy_params.tdKsQt[None, None, None, smem_pipe_read_q if cutlass.const_expr(self.num_stages_Q > 1) else 0],
-            smem_copy_params.smem_thr_copy_PdSt, smem_copy_params.smem_thr_copy_QdOt,
-            A_in_regs=self.Mma_dKV_is_RS,
-            swap_AB=self.dKV_swapAB,
+            do_scale,
             hook_fn=load_dO_next if cutlass.const_expr(self.num_stages_Q == 1) else None,
         )
         # if cute.arch.thread_idx()[0] == 0: cute.print_tensor(mma_params.acc_dK)
@@ -1087,10 +1164,10 @@ class FlashAttentionBackwardSm80:
         d_head: cutlass.Int32,
         d_head_v: cutlass.Int32
     ):
-        rdV = cute.make_fragment_like(acc_dV, self.dtype)
-        rdV.store(acc_dV.load().to(self.dtype))
-        rdK = cute.make_fragment_like(acc_dK, self.dtype)
-        rdK.store(acc_dK.load().to(self.dtype))
+        rdV = cute.make_fragment_like(acc_dV, self.out_dtype)
+        rdV.store(acc_dV.load().to(self.out_dtype))
+        rdK = cute.make_fragment_like(acc_dK, self.out_dtype)
+        rdK.store(acc_dK.load().to(self.out_dtype))
         gmem_thr_copy_dK = gmem_tiled_copy_dK.get_slice(tidx)
         gmem_thr_copy_dV = gmem_tiled_copy_dV.get_slice(tidx)
 
@@ -1103,7 +1180,7 @@ class FlashAttentionBackwardSm80:
             cute.arch.barrier()
             # smem copy atom for dKV
             smem_copy_atom_dKV = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=2 * self.dtype.width
+                cute.nvgpu.CopyUniversalOp(), self.out_dtype, num_bits_per_copy=2 * self.out_dtype.width
             )
             smem_thr_copy_dKV = cute.make_tiled_copy_C(smem_copy_atom_dKV, tiled_mma).get_slice(tidx)
             taccdVrdV = smem_thr_copy_dKV.retile(rdV)
@@ -1128,8 +1205,8 @@ class FlashAttentionBackwardSm80:
             tdKgdK = gmem_thr_copy_dK.partition_D(gdK)
             tdVsdV = gmem_thr_copy_dV.partition_S(sdV)
             tdVgdV = gmem_thr_copy_dV.partition_D(gdV)
-            tdKrdK = cute.make_fragment_like(tdKgdK, self.dtype)
-            tdVrdV = cute.make_fragment_like(tdVgdV, self.dtype)
+            tdKrdK = cute.make_fragment_like(tdKgdK, self.out_dtype)
+            tdVrdV = cute.make_fragment_like(tdVgdV, self.out_dtype)
             # sync before all smem stores are done.
             cute.arch.barrier()
             # load acc dK and dV from smem to rmem for wider vectorization
