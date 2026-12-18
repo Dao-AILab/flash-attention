@@ -4,6 +4,7 @@ import math
 import hashlib
 import inspect
 import os
+import types
 from functools import cache, partial
 from typing import Type, Callable, Optional, Tuple, overload, NamedTuple
 
@@ -151,8 +152,19 @@ def _get_bwd_tile_n_override() -> Optional[int]:
     return tile_n
 
 
-def _compute_base_hash(func: Callable) -> str:
+def _captured_key(value, seen: Tuple[int, ...]) -> str:
+    """Key of one value captured by a callable (a closure cell or a default)."""
+    if isinstance(value, types.FunctionType):
+        return hash_callable(value, set_cute_hash=False, _seen=seen)
+    return repr(value)
+
+
+def _compute_base_hash(func: Callable, seen: Tuple[int, ...] = ()) -> str:
     """Compute a hash from callable code and captured compile-time values."""
+    if id(func) in seen:  # a function that captures itself, directly or through a helper
+        return "<cycle>"
+    seen = (*seen, id(func))
+
     try:
         data = inspect.getsource(func).encode()
     except (OSError, TypeError):
@@ -165,7 +177,7 @@ def _compute_base_hash(func: Callable) -> str:
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
         for cell in func.__closure__:
-            hasher.update(repr(cell.cell_contents).encode())
+            hasher.update(_captured_key(cell.cell_contents, seen).encode())
 
     # Factory-generated score/mask modifiers often capture specialization values
     # as defaults instead of closure cells. Those values affect generated code and
@@ -174,19 +186,33 @@ def _compute_base_hash(func: Callable) -> str:
         values = getattr(func, attr, None)
         if values is not None:
             hasher.update(attr.encode())
-            hasher.update(repr(values).encode())
+            items = ()
+            if isinstance(values, (tuple, dict)):
+                items = list(values.items() if isinstance(values, dict) else enumerate(values))
+            if any(isinstance(value, types.FunctionType) for _, value in items):
+                for name, value in items:
+                    hasher.update(f"{name}={_captured_key(value, seen)},".encode())
+            else:
+                hasher.update(repr(values).encode())
 
     return hasher.hexdigest()
 
 
 def hash_callable(
-    func: Callable, mixer_attrs: Tuple[str] = _MIXER_ATTRS, set_cute_hash: bool = True
+    func: Callable,
+    mixer_attrs: Tuple[str] = _MIXER_ATTRS,
+    set_cute_hash: bool = True,
+    _seen: Tuple[int, ...] = (),
 ) -> str:
     """Hash a callable based on its code and captured compile-time values.
     Fast-path: if the callable (or its __wrapped__ base) has a ``__cute_hash__``
     attribute, that value is returned immediately as the base hash, then
     metadata dunders are mixed in to produce the final dict-key hash.
     set_cute_hash: whether or not to set func.__cute_hash__
+
+    Python functions captured in a closure cell or as a default are keyed by their
+    code, not by their address. Globals and captured non-function objects are not
+    keyed by content: set ``__cute_hash__`` if they change the generated code.
     """
     # Resolve base hash
     if hasattr(func, "__cute_hash__"):
@@ -198,7 +224,7 @@ def hash_callable(
         if hasattr(base_func, "__cute_hash__"):
             base_hash = base_func.__cute_hash__
         else:
-            base_hash = _compute_base_hash(base_func)
+            base_hash = _compute_base_hash(base_func, _seen)
 
             if set_cute_hash:
                 base_func.__cute_hash__ = base_hash
