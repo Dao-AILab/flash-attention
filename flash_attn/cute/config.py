@@ -273,6 +273,21 @@ def _hd512_num_splits_heuristic(
     return best_s
 
 
+def _sm120_hd512_num_splits(
+    total_mblocks: int,
+    num_sms: int,
+    num_n_blocks: int,
+    max_splits: int = 32,
+    min_blocks_per_split: int = 4,
+) -> int:
+    if num_n_blocks <= min_blocks_per_split or total_mblocks == 0:
+        return 1
+    cap = min(max_splits, max(1, num_n_blocks // min_blocks_per_split))
+    if total_mblocks <= num_sms:
+        return max(1, min(num_sms // total_mblocks, cap))
+    return 1
+
+
 def fixed_seqlen_k_num_splits(inputs: FwdHeuristicInputs) -> int:
     """Return the minimum split count required by a fixed KV extent."""
     seqlen_k_per_split = inputs.seqlen_k_per_split
@@ -1887,7 +1902,102 @@ def select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     return config
 
 
+def _sm120_hd512_config(tile_m: int, tile_n: int, num_splits: int, pack_gqa: bool) -> FwdConfig:
+    return FwdConfig(
+        device_capacity=12,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        mma_pv_is_rs=False,
+        intra_wg_overlap=False,
+        q_stage=1,
+        pack_gqa=pack_gqa,
+        use_clc_scheduler=False,
+        is_static_persistent=False,
+        use_tma_o=False,
+        use_s_ping_pong=False,
+        num_splits=num_splits,
+        use_2cta_instrs=False,
+        registers=None,
+        ex2_emu_freq=0,
+        ex2_emu_start_frg=0,
+        overlap_sO_sQ=False,
+        kv_stage=0,
+        sm_stats_cross_stage=False,
+    )
+
+
 def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
+    if inputs.device_capacity == 12 and inputs.head_dim == 512 and inputs.head_dim_v == 512:
+        h = inputs.qhead_per_kvhead
+        can_pack_16 = h > 1 and 16 % h == 0
+        can_pack_64 = h > 1 and 64 % h == 0
+        prefer_64_pack_decode = (not can_pack_16) and can_pack_64  # h in {32, 64}
+        est_seqlen_q = (
+            ceil_div(inputs.total_q, inputs.batch_size)
+            if not inputs.has_max_seqlen_q_hint and inputs.batch_size > 0
+            else inputs.max_seqlen_q
+        )
+        wants_split = inputs.requested_num_splits is not None and inputs.requested_num_splits > 1
+        if prefer_64_pack_decode:
+            # Up to 16 query tokens, the limit these ratios had on the 16-row kernel.
+            is_decode = est_seqlen_q <= 16
+        else:
+            packed_q_16 = est_seqlen_q * (h if can_pack_16 else 1)
+            is_decode = est_seqlen_q == 1 or packed_q_16 <= 16
+
+        if inputs.requested_tile_m == 16:
+            tile_m, tile_n = 16, 32
+            pack_gqa = can_pack_16 if inputs.pack_gqa is None else inputs.pack_gqa
+            use_decode_splits = True
+        elif inputs.requested_tile_m == 64:
+            tile_m, tile_n = 64, 32
+            pack_gqa = (
+                (prefer_64_pack_decode and (is_decode or wants_split))
+                if inputs.pack_gqa is None
+                else inputs.pack_gqa
+            )
+            use_decode_splits = is_decode or wants_split
+        elif prefer_64_pack_decode and (is_decode or wants_split) and inputs.pack_gqa is not False:
+            # 32/64 Q-heads per KV-head don't fit tile_m=16; pack them in the 64-row kernel
+            # with split-KV instead of running unpacked decode (2-9x faster).
+            tile_m, tile_n = 64, 32
+            pack_gqa = True
+            use_decode_splits = True
+        elif is_decode or wants_split:
+            tile_m, tile_n = 16, 32
+            pack_gqa = can_pack_16 if inputs.pack_gqa is None else inputs.pack_gqa
+            use_decode_splits = True
+        else:
+            tile_m, tile_n = 64, 32
+            pack_gqa = False if inputs.pack_gqa is None else inputs.pack_gqa
+            use_decode_splits = False
+
+        if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
+            inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
+        ):
+            raise ValueError(
+                f"SM120 hd512 requires tile_mn=({tile_m}, {tile_n}), "
+                f"got ({inputs.requested_tile_m}, {inputs.requested_tile_n})"
+            )
+        if pack_gqa and not (h > 1 and tile_m % h == 0):
+            raise ValueError(
+                f"SM120 hd512 pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m={tile_m}, got {h}"
+            )
+        packed_seqlen_q = est_seqlen_q * (h if pack_gqa else 1)
+        num_m_blocks = ceil_div(packed_seqlen_q, tile_m)
+        heads_per_m_block = 1 if pack_gqa else h
+        total_mblocks = inputs.batch_size * inputs.num_heads_kv * heads_per_m_block * num_m_blocks
+        num_n_blocks = ceil_div(loaded_seqlen_k(inputs, tile_m), tile_n)
+        if inputs.requested_num_splits is not None:
+            num_splits = max(1, inputs.requested_num_splits)
+        elif use_decode_splits:
+            num_splits = _sm120_hd512_num_splits(total_mblocks, inputs.num_sms, num_n_blocks)
+        else:
+            num_splits = 1
+        config = _sm120_hd512_config(tile_m, tile_n, num_splits, pack_gqa)
+        validate_fwd_config(config, inputs)
+        return config
     # A SwapAB request overrides only the measured-loss rule: vetoed or unsupported calls take
     # the standard kernel.
     if (
@@ -1938,9 +2048,7 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
                 num_splits = _hd512_num_splits_heuristic(
                     total_mblocks, inputs.num_sms, num_n_blocks, 32
                 )
-        if (
-            inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m
-        ) or (
+        if (inputs.requested_tile_m is not None and inputs.requested_tile_m != tile_m) or (
             inputs.requested_tile_n is not None and inputs.requested_tile_n != tile_n
         ):
             raise ValueError(
@@ -2289,6 +2397,34 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
             )
         if inputs.dtype not in ("torch.bfloat16", "torch.float16"):
             raise ValueError(f"SM100 hd512 supports bf16/fp16, got {inputs.dtype}")
+        return
+    if inputs.device_capacity == 12 and inputs.head_dim == 512 and inputs.head_dim_v == 512:
+        if (config.tile_m, config.tile_n) not in ((64, 32), (16, 32)):
+            raise ValueError(
+                f"SM120 hd512 requires tile=(64, 32) or (16, 32), got {(config.tile_m, config.tile_n)}"
+            )
+        if not 1 <= config.num_splits <= 256:
+            raise ValueError(f"num_splits must be in [1, 256], got {config.num_splits}")
+        if config.pack_gqa and not (
+            inputs.qhead_per_kvhead > 1 and config.tile_m % inputs.qhead_per_kvhead == 0
+        ):
+            raise ValueError(
+                f"SM120 hd512 pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m={config.tile_m}, got {inputs.qhead_per_kvhead}"
+            )
+        expected = _sm120_hd512_config(
+            config.tile_m, config.tile_n, config.num_splits, config.pack_gqa
+        )
+        if config != expected:
+            raise ValueError(
+                f"SM120 hd512 does not support extra config overrides: expected {expected}, got {config}"
+            )
+        if inputs.local or inputs.has_score_mod or inputs.use_block_sparsity:
+            raise ValueError(
+                "SM120 hd512 does not yet support local attention, softcap, block sparsity, or score_mod"
+            )
+        if inputs.dtype not in ("torch.bfloat16", "torch.float16"):
+            raise ValueError(f"SM120 hd512 supports bf16/fp16, got {inputs.dtype}")
         return
     if config.use_swapab:
         reason = SWAPAB.rejection(inputs)
@@ -2729,6 +2865,44 @@ def select_mla_tiles(
 def select_mla_fwd_config(inputs: MlaFwdHeuristicInputs) -> MlaFwdConfig:
     """Select one fully resolved MLA forward config from host-visible metadata."""
     fwd = inputs.fwd
+    if fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512:
+        if inputs.is_fp8 or inputs.has_descale or inputs.is_topk_gather:
+            raise ValueError("SM120 (128, 512) MLA decode supports BF16/FP16 dense/paged only")
+        can_pack = inputs.nheads_per_kv > 1 and 16 % inputs.nheads_per_kv == 0
+        if fwd.pack_gqa is True and not can_pack:
+            raise ValueError(
+                f"SM120 (128, 512) MLA pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m=16, got {inputs.nheads_per_kv}"
+            )
+        pack_gqa = can_pack if fwd.pack_gqa is None else fwd.pack_gqa
+        tile_m, tile_n = 16, 32
+        est_seqlen_q = (
+            ceil_div(fwd.total_q, fwd.batch_size)
+            if not fwd.has_max_seqlen_q_hint and fwd.batch_size > 0
+            else fwd.max_seqlen_q
+        )
+        packed_q = est_seqlen_q * (inputs.nheads_per_kv if pack_gqa else 1)
+        num_m_blocks = ceil_div(packed_q, tile_m)
+        heads_per_m_block = 1 if pack_gqa else inputs.nheads_per_kv
+        num_tiles = fwd.batch_size * fwd.num_heads_kv * heads_per_m_block * num_m_blocks
+        num_n_blocks = ceil_div(fwd.max_seqlen_k, tile_n)
+        num_splits = (
+            _sm120_hd512_num_splits(num_tiles, fwd.num_sms, num_n_blocks)
+            if inputs.auto_split
+            else max(1, fwd.requested_num_splits)
+        )
+        config = MlaFwdConfig(
+            kernel="1cta",
+            tile_m=tile_m,
+            tile_n=tile_n,
+            q_stage=1,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            use_clc_scheduler=False,
+            s_ahead=False,
+        )
+        validate_mla_fwd_config(config, inputs)
+        return config
     use_1cta = mla_1cta_route(inputs, split_kv=inputs.auto_split)
     kernel: MlaKernel = (
         "2cta" if not use_1cta else "1cta_kb64" if can_use_mla_kb64(inputs) else "1cta"
@@ -2811,8 +2985,44 @@ def select_mla_fwd_config(inputs: MlaFwdHeuristicInputs) -> MlaFwdConfig:
 def validate_mla_fwd_config(config: MlaFwdConfig, inputs: MlaFwdHeuristicInputs) -> None:
     """Reject MLA configs the kernels do not support."""
     fwd = inputs.fwd
-    if fwd.device_capacity not in (10, 11):
+    if fwd.device_capacity not in (10, 11) and not (
+        fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512
+    ):
         raise ValueError(f"MLA (qv) forward requires SM100/SM110, got SM{fwd.device_capacity}")
+    if fwd.device_capacity == 12 and fwd.head_dim == 128 and fwd.head_dim_v == 512:
+        if inputs.is_fp8 or inputs.has_descale or inputs.is_topk_gather:
+            raise ValueError("SM120 (128, 512) MLA decode supports BF16/FP16 dense/paged only")
+        if fwd.pack_gqa is not None and fwd.pack_gqa != config.pack_gqa:
+            raise ValueError(
+                f"pack_gqa={fwd.pack_gqa} disagrees with config.pack_gqa={config.pack_gqa}"
+            )
+        if config.pack_gqa and not (inputs.nheads_per_kv > 1 and 16 % inputs.nheads_per_kv == 0):
+            raise ValueError(
+                f"SM120 (128, 512) MLA pack_gqa=True requires 1 < qhead_per_kvhead dividing "
+                f"tile_m=16, got {inputs.nheads_per_kv}"
+            )
+        if (config.tile_m, config.tile_n) != (16, 32):
+            raise ValueError(
+                f"SM120 (128, 512) MLA requires tile=(16, 32), got {(config.tile_m, config.tile_n)}"
+            )
+        if not 1 <= config.num_splits <= 256:
+            raise ValueError(f"num_splits must be in [1, 256], got {config.num_splits}")
+        expected = MlaFwdConfig(
+            kernel="1cta",
+            tile_m=16,
+            tile_n=32,
+            q_stage=1,
+            num_splits=config.num_splits,
+            pack_gqa=config.pack_gqa,
+            use_clc_scheduler=False,
+            s_ahead=False,
+        )
+        if config != expected:
+            raise ValueError(
+                f"SM120 (128, 512) MLA does not support extra config overrides: "
+                f"expected {expected}, got {config}"
+            )
+        return
     kernel = config.kernel
     if kernel not in ("2cta", "1cta", "1cta_kb64"):
         raise ValueError(f"Unknown MLA kernel {kernel!r}")
