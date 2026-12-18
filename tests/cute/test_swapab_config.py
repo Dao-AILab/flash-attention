@@ -395,3 +395,17 @@ def test_explicit_swapab_config_validation(changes, config_changes, match):
 
     with pytest.raises(ValueError, match=match):
         validate_fwd_config(swapab, decode(**changes))
+
+
+def test_swapab_honors_max_splitkv_partial_bytes():
+    """SwapAB automatic split selection respects FwdHeuristicInputs.max_splitkv_partial_bytes."""
+    inputs = decode(
+        batch_size=16, total_q=16, num_heads=32, num_heads_kv=2,
+        head_dim=256, head_dim_v=256, max_seqlen_k=16384,
+    )
+    default_cfg = select_fwd_config(inputs)
+    assert default_cfg.use_swapab and default_cfg.num_splits >= 2
+
+    # 1 split uses 16 * 32 * 256 * 4 = 512 KiB; capping at 512 KiB forces num_splits = 1.
+    tight_cfg = select_fwd_config(inputs._replace(max_splitkv_partial_bytes=512 << 10))
+    assert tight_cfg.use_swapab and tight_cfg.num_splits == 1
