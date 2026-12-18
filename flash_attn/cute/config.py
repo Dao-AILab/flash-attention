@@ -3227,6 +3227,8 @@ class BwdHeuristicInputs(NamedTuple):
     total_q: int = 1
     total_k: int = 1
     has_cu_seqlens: bool = False  # cu_seqlens_q or cu_seqlens_k
+    # Both packed offsets and explicit integer bounds, without score or mask modifiers.
+    bounded_plain_bf16_varlen: bool = False
     causal: bool = False
     local: bool = False
     deterministic: bool = False
@@ -3851,6 +3853,22 @@ def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
     }
 
 
+def prefer_single_cta_varlen(inputs: BwdHeuristicInputs, tile_n: int) -> bool:
+    # 2CTA pairs adjacent KV tiles. With one KV tile per sequence the second
+    # CTA has no valid keys, even when the packed batch contains many tokens.
+    return (
+        inputs.device_capacity == 10
+        and inputs.bounded_plain_bf16_varlen
+        and inputs.requested_tile_n is None
+        and inputs.head_dim == inputs.head_dim_v == 128
+        and inputs.num_heads == inputs.num_heads_kv
+        and inputs.max_seqlen_q <= SM100_BWD_TILE_M
+        and inputs.max_seqlen_k <= tile_n
+        and not inputs.local
+        and not inputs.use_block_sparsity
+    )
+
+
 @lru_cache(maxsize=1024)
 def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     """Select one fully resolved backward config from host-visible metadata."""
@@ -3888,6 +3906,8 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
             # flash_bwd_sm100.py); the 2CTA decision sees that tile.
             tile_n = 64 if inputs.is_hdim256 else 128
             use_2cta_instrs = not inputs.disable_2cta and can_use_bwd_2cta(inputs, tile_n=tile_n)
+            if prefer_single_cta_varlen(inputs, tile_n):
+                use_2cta_instrs = False
             if (
                 inputs.requested_tile_n == 64
                 and not inputs.is_hdim256

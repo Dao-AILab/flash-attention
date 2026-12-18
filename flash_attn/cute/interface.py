@@ -31,6 +31,7 @@ from flash_attn.cute.config import (
     bwd_q_subtile_factor,
     bwd_selection_reads_num_sms,
     config_kv_subtile_factor,
+    prefer_single_cta_varlen,
     select_bwd_config,
     select_fwd_config,
     select_mla_fwd_config,
@@ -2398,6 +2399,22 @@ def _get_bwd_inputs(
     return inputs
 
 
+def _direct_packed_bwd(inputs: BwdHeuristicInputs, config: BwdConfig, seqused_q, seqused_k) -> bool:
+    # Keep single-sequence launches on the existing path. Direct indexing
+    # requires a hard KV bound even if the 1CTA heuristic changes later.
+    # The grid's y coordinate indexes heads and its x coordinate indexes sequences.
+    return (
+        config.cluster_size == 1
+        and inputs.batch_size > 1
+        and inputs.bounded_plain_bf16_varlen
+        and 0 < inputs.max_seqlen_k <= config.tile_n
+        and seqused_q is None
+        and seqused_k is None
+        and inputs.num_heads <= 65535
+        and prefer_single_cta_varlen(inputs, config.tile_n)
+    )
+
+
 def _flash_attn_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2532,6 +2549,13 @@ def _flash_attn_bwd(
             seqlen_k, total_k, cu_seqlens_k is None or max_seqlen_k is not None
         ),
         has_cu_seqlens=cu_seqlens_q is not None or cu_seqlens_k is not None,
+        # A mean length cannot prove that every sequence fits in a single tile.
+        bounded_plain_bf16_varlen=(
+            cu_seqlens_q is not None and cu_seqlens_k is not None
+            and type(max_seqlen_q) is int and type(max_seqlen_k) is int
+            and q.dtype == torch.bfloat16 and mask_mod is None and score_mod is None
+            and score_mod_bwd is None and softcap == 0.0 and learnable_sink is None
+        ),
         block_sparse_tensors=block_sparse_tensors, V_in_regs=V_in_regs,
         # The user's score_mod: softcap becomes a score_mod only below and still packs.
         has_score_mod=score_mod is not None, has_score_mod_bwd=score_mod_bwd is not None,
@@ -2857,6 +2881,7 @@ def _flash_attn_bwd(
                     "to match dq_write_order direction"
                 )
     # Everything that selects codegen comes from the config or the problem facts below.
+    direct_packed = _direct_packed_bwd(inputs, config, seqused_q, seqused_k)
     compile_key = (
         arch,
         dtype,
@@ -2889,6 +2914,7 @@ def _flash_attn_bwd(
         # Prevent TVM stride poisoning when only one block is present.
         single_q_block,
         single_k_block,
+        direct_packed,
         cu_total_m_blocks_k is not None,
     )
 
@@ -2907,7 +2933,7 @@ def _flash_attn_bwd(
         # (c * tile_n - 1)) // tile_n <= rows // tile_n + 2 * batch for c <= 2; the 2-CTA kernels
         # launch two CTAs per tile.
         n_blocks_bound = total_k // tile_n + 2 * batch_size + 1
-        n_ctas = (
+        n_ctas = batch_size * num_head if direct_packed else (
             max(n_blocks_bound * num_head * 2, 2 * get_num_sms_for_selection(device.index, arch)) + 8
         )
         n_desc = 2 if arch // 10 == 9 else (
@@ -3026,6 +3052,9 @@ def _flash_attn_bwd(
                 dO_stage=config.num_stages_dO,
                 fold_LSE_dPsum=config.fold_LSE_dPsum,
             )
+
+        if direct_packed:
+            fa_bwd_obj.direct_packed = True
 
         # Block sparse tensors for backward use Q-direction indexing (transposed from forward).
         sparse_tensors_compile = None
