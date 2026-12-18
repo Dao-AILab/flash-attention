@@ -730,7 +730,7 @@ def produce_block_sparse_loads_sm100(
 
     q_phase_flipped = False
 
-    if mask_empty:
+    if const_expr(curr_full_block_idx is not None) and mask_empty:
         # No masked blocks: process full list with Q loading
         kv_producer_state = load_block_list_sm100(
             curr_full_block_idx,
@@ -746,7 +746,7 @@ def produce_block_sparse_loads_sm100(
             kv_subtile_factor=kv_subtile_factor,
         )
         q_phase_flipped = not full_empty
-    else:
+    elif not mask_empty:
         # Process masked blocks with Q loading
         kv_producer_state = load_block_list_sm100(
             curr_mask_block_idx,
@@ -763,7 +763,7 @@ def produce_block_sparse_loads_sm100(
         )
         q_phase_flipped = True
 
-        if not full_empty:
+        if const_expr(curr_full_block_idx is not None) and not full_empty:
             # Process full blocks without Q loading
             kv_producer_state = load_block_list_sm100(
                 curr_full_block_idx,
@@ -1112,7 +1112,7 @@ def softmax_block_sparse_sm100(
                 False,
             )
 
-        if split_full_block_cnt > 0:
+        if const_expr(curr_full_block_idx is not None) and split_full_block_cnt > 0:
             (
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
