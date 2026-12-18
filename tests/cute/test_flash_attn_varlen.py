@@ -331,6 +331,98 @@ def test_varlen_dynamic_scheduler_metadata_reuse(lengths, capacity, heads, num_s
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="SM100 tiny MHA backward",
+)
+@pytest.mark.parametrize("causal", [False, True])
+def test_tiny_varlen_backward(causal):
+    torch.manual_seed(0)
+    cu = torch.tensor([0, 1, 1, 16, 48], device="cuda", dtype=torch.int32)
+    qkv = torch.randn(48, 3, 4, 128, device="cuda", dtype=torch.bfloat16)
+    do = torch.randn(48, 4, 256, device="cuda", dtype=torch.bfloat16)[:, :, ::2]
+
+    def backward():
+        tensors = [t.detach().requires_grad_() for t in qkv.unbind(1)]
+        y, _ = flash_attn_varlen_func(
+            *tensors, cu_seqlens_q=cu, cu_seqlens_k=cu,
+            max_seqlen_q=32, max_seqlen_k=32, causal=causal, deterministic=True,
+        )
+        return torch.autograd.grad(y, tensors, do)
+
+    from flash_attn.cute.testing import is_fake_mode
+
+    actual = backward()
+    if is_fake_mode():
+        return
+    # FP32 per-document reference, independent of both CuTe backward paths.
+    ref = [t.float().requires_grad_() for t in qkv.unbind(1)]
+    outputs = []
+    for lo, hi in [(0, 1), (1, 16), (16, 48)]:
+        q, k, v = [t[lo:hi].transpose(0, 1) for t in ref]
+        scores = (q @ k.transpose(-1, -2)) / (128 ** 0.5)
+        if causal:
+            scores.masked_fill_(torch.ones_like(scores, dtype=torch.bool).triu(1), -torch.inf)
+        outputs.append((scores.softmax(-1) @ v).transpose(0, 1))
+    expected = torch.autograd.grad(torch.cat(outputs), ref, do.float())
+    for grad, target in zip(actual, expected):
+        assert (grad.float() - target).norm() < 0.01 * target.norm()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = backward()
+    cu.copy_(torch.tensor([0, 32, 32, 47, 48], device="cuda", dtype=torch.int32))
+    graph.replay()
+    clean = backward()
+    for grad, target in zip(replay, clean):
+        assert torch.equal(grad, target)
+    # The 15-token document ends at 47. Its padded tile must not read token 47.
+    for t in (*qkv.unbind(1), do):
+        saved = t[47].clone()
+        t[47].fill_(float("nan"))
+        graph.replay()
+        for grad, target in zip(replay, clean):
+            assert torch.equal(grad[:47], target[:47])
+        t[47].copy_(saved)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="SM100 tiny MHA backward",
+)
+def test_tiny_varlen_backward_dispatch(monkeypatch):
+    import flash_attn.cute.interface as fa
+
+    hits = []
+    original = fa._bwd_tiny
+
+    def observe(*args):
+        hits.append(True)
+        return original(*args)
+
+    observe.compile_cache = original.compile_cache
+    monkeypatch.setattr(fa, "_bwd_tiny", observe)
+    cu = torch.tensor([0, 1, 33], device="cuda", dtype=torch.int32)
+    x = torch.zeros(33, 2, 128, device="cuda", dtype=torch.bfloat16)
+    lse = torch.zeros(2, 33, device="cuda", dtype=torch.float32)
+    padded = x.new_zeros(33, 2, 136)[:, :, :128]
+    longer = cu.new_tensor([0, 0, 33])
+    for bound, cu_q, cu_k, q, eligible in [
+        (32, cu, cu, x, True),
+        (33, longer, longer, x, False),  # mean length < 32, longest document > 32
+        (None, longer, longer, x, False),
+        (cu[-1], cu, cu, x, False),
+        (32, cu, cu.clone(), x, False),
+        (32, cu, cu, padded, False),
+    ]:
+        hits.clear()
+        fa._flash_attn_bwd(
+            q, x, x, x, x, lse, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+            max_seqlen_q=bound, max_seqlen_k=bound,
+        )
+        assert bool(hits) == eligible
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability()[0] not in (10, 11),
     reason="SM100/SM110-only test",
