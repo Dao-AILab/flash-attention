@@ -8,10 +8,11 @@ import pytest
 import torch
 
 from flash_attn.cute import interface
-from flash_attn.cute.config import FwdConfig
+from flash_attn.cute.config import FwdConfig, sm100_is_sm103_family
 from flash_attn.cute.testing import attention_ref, check_tensor_vs_ref
 
-SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+_CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+SM100 = _CAP == (10, 0) or sm100_is_sm103_family(_CAP[0] * 10 + _CAP[1])
 
 # Finite value for the padding contract's "finite garbage" slots, far outside the data range.
 FINITE_GARBAGE = 3e4

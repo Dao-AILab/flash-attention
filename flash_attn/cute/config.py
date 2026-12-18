@@ -1506,12 +1506,15 @@ class SwapABPolicy:
     # 22-shape sweep.
     hd64_target_ctas: int = 128
     default_target_ctas: int = 64
-    # SM103 (B300/GB300) BF16 hd128 with at least 4 sequences and 16 (batch * KV head) tiles
-    # fills the GPU better at hd64's CTA target: 0.996-1.41x (geomean 1.10) on 25 B300 and
-    # GB300 decode shapes. Fewer sequences with 8 KV heads measured up to 1.5% slower on GB300.
-    sm103_hd128_target_ctas: int = 128
-    sm103_hd128_min_batch: int = 4
-    sm103_hd128_min_heads: int = 16
+    # SM103-family (B300/GB300) BF16 hd128 and hd256 with at least 4 sequences and 16
+    # (batch * KV head) tiles fill the GPU better at hd64's CTA target:
+    # - hd128: 0.996-1.41x (geomean 1.10) vs 64 target CTAs on 25 B300 and GB300 decode shapes.
+    # - hd256 (16..32 head tiles, already split): 1.004-1.045x (geomean 1.024) vs 64 target CTAs
+    #   on 9 L2-flushed GB300 decode shapes; splitting 1->2 at 64 head tiles measured 0.885x.
+    # Fewer sequences with 8 KV heads measured up to 1.5% slower on GB300.
+    sm103_target_ctas: int = 128
+    sm103_min_batch: int = 4
+    sm103_min_heads: int = 16
     max_splits: int = 32
     min_tokens_per_split: int = 512
     # With per-sequence splits the prepare-scheduler kernel picks each sequence's split count
@@ -1550,15 +1553,20 @@ class SwapABPolicy:
         return self.hd64_target_ctas if head_dim == 64 else self.default_target_ctas
 
     def static_target_ctas(self, inputs: FwdHeuristicInputs) -> int:
-        """CTAs the static split count aims at; see sm103_hd128_target_ctas."""
+        """CTAs the static split count aims at; see sm103_target_ctas."""
+        head_tiles = inputs.batch_size * inputs.num_heads_kv
         if (
             sm100_is_sm103_family(inputs.device_arch)
             and inputs.dtype == "torch.bfloat16"
-            and inputs.head_dim == inputs.head_dim_v == 128
-            and inputs.batch_size >= self.sm103_hd128_min_batch
-            and inputs.batch_size * inputs.num_heads_kv >= self.sm103_hd128_min_heads
+            and inputs.head_dim == inputs.head_dim_v
+            and inputs.batch_size >= self.sm103_min_batch
+            and head_tiles >= self.sm103_min_heads
+            and (
+                inputs.head_dim == 128
+                or (inputs.head_dim == 256 and 2 * head_tiles <= self.default_target_ctas)
+            )
         ):
-            return self.sm103_hd128_target_ctas
+            return self.sm103_target_ctas
         return self.target_ctas(inputs.head_dim)
 
     def request_veto(self, inputs: FwdHeuristicInputs) -> str | None:
@@ -1596,8 +1604,10 @@ class SwapABPolicy:
             "scheduler_metadata": inputs.has_caller_scheduler_metadata,
             "disable_scheduler_metadata": inputs.disable_scheduler_metadata,
             "seqlen_k_per_split": inputs.seqlen_k_per_split is not None,
-            # B200 (SM100) and B300 (SM103) share the tcgen05/TMEM features and SMEM capacity used.
-            "architecture must be SM100 or SM103": inputs.device_arch not in (100, 103),
+            # The kernel sizes SMEM and TMEM for SM100 (tcgen05); SM103-family GPUs keep both.
+            "architecture must be SM100 or SM103 family": (
+                inputs.device_arch != 100 and not sm100_is_sm103_family(inputs.device_arch)
+            ),
             "training": inputs.requires_grad,
             "varlen Q needs max_seqlen_q == 1": not is_dense_q
             and not (inputs.has_max_seqlen_q_hint and inputs.max_seqlen_q == 1),
