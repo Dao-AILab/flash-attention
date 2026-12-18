@@ -132,6 +132,8 @@ def legacy_bwd_policy(inputs: BwdHeuristicInputs) -> dict:
                 (192, 128): dict(n=64),
                 (256, 256): {},
             }[head_dim, head_dim_v])
+        if block_size is not None and block_size[1] == 128 and (head_dim, head_dim_v) == (192, 128):
+            legacy.update(n=128, dO=1)
         legacy.update(
             V_in_regs=inputs.requested_V_in_regs,
             num_threads=384,
