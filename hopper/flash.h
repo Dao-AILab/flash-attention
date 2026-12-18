@@ -62,7 +62,8 @@ struct Flash_fwd_params : public Qkv_params {
     index_t v_descale_head_stride;
 
     // The dimensions.
-    int b, seqlen_q, seqlen_k, seqlen_knew, d, seqlen_q_rounded, seqlen_k_rounded, d_rounded, rotary_dim;
+    int b, seqlen_q, seqlen_k, seqlen_knew, d, d_rounded, rotary_dim;
+    int64_t seqlen_q_rounded, seqlen_k_rounded;
     int total_q, total_k, total_knew;
     int b_k;  // When having KV cache and with cache_batch_idx, K & V might have larger batch size than Q
     int dv, dv_rounded;  // For the case where V headdim is different from Q/K headdim
