@@ -1148,6 +1148,32 @@ def test_flash_attn_kvcache_cache_batch_idx_length():
     assert not out.isnan().any()
 
 
+@pytest.mark.skipif(DISABLE_SPLIT or DISABLE_VARLEN or DISABLE_HDIM128, reason="Requires split, varlen and hdim 128")
+@pytest.mark.parametrize("uneven", [False, True])
+def test_flash_attn_kvcache_split_fill_waves(uneven):
+    # 7 batches x 4 KV heads: rounding splits up gives 140 tiles (136 uneven), just over one wave on 132 SMs.
+    device = "cuda"
+    dtype = torch.bfloat16
+    torch.random.manual_seed(0)
+    batch_size, nheads, nheads_k, d, seqlen_k = 7, 8, 4, 128, 32768
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+    if uneven:
+        cache_seqlens[-1] = seqlen_k * 3 // 4
+    k_cache = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    scheduler_metadata = get_scheduler_metadata(batch_size, 1, seqlen_k, nheads, nheads_k, d, cache_seqlens, qkv_dtype=dtype)
+    # metadata[:batch_size] holds the splits per batch; with 1 m block each, tiles = nheads_k * sum(splits)
+    num_tiles = nheads_k * scheduler_metadata[:batch_size].sum().item()
+    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    assert num_tiles <= num_sm or -num_tiles % num_sm < nheads_k * batch_size  # last wave short by < 1 tile per (batch, KV head)
+    kwargs = dict(cache_seqlens=cache_seqlens, return_softmax_lse=True)
+    out, lse, *_ = flash_attn_with_kvcache(q, k_cache, v_cache, scheduler_metadata=scheduler_metadata, **kwargs)
+    out_ref, lse_ref, *_ = flash_attn_with_kvcache(q, k_cache, v_cache, num_splits=1, **kwargs)
+    assert (out - out_ref).abs().max().item() <= 1e-3
+    assert (lse - lse_ref).abs().max().item() <= 1e-3
+
+
 @pytest.mark.skipif(DISABLE_VARLEN, reason="varlen is disabled")
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []))
 @pytest.mark.parametrize("d", COMPILED_HDIMS)
