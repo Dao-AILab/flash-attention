@@ -8,7 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from flash_attn.cute import config as config_module
-from flash_attn.cute import interface
+from flash_attn.cute import interface, utils
 from flash_attn.cute.config import (
     SM100_PV_ONES_ALIGN_BYTES,
     SM100_PV_ONES_TILE_ELEMS,
@@ -16,6 +16,7 @@ from flash_attn.cute.config import (
     FwdConfig,
     FwdHeuristicInputs,
     MlaFwdConfig,
+    MlaFwdHeuristicInputs,
     PvNormalizer,
     Sm90Registers,
     Sm100Registers,
@@ -23,6 +24,7 @@ from flash_attn.cute.config import (
     derive_fwd_config,
     select_ex2_emu,
     select_fwd_config,
+    select_mla_fwd_config,
     select_registers,
     select_sm100_smem_layout,
     sm100_fwd_smem_bytes,
@@ -1437,15 +1439,16 @@ def test_splitkv_caps_partial_output_memory_on_large_varlen_q():
     fwd_side = select_fwd_config(inputs._replace(has_caller_scheduler_metadata=True))
     assert meta_side.num_splits == fwd_side.num_splits
 
-    # Non-positive, bool, and float caps raise ValueError (including on non-SplitKV arches).
-    for bad_cap in (0, -1, True, False, 16384.0):
+    # Invalid caps (non-positive, bool, or float such as 2e9) raise ValueError on every arch.
+    for bad_cap in (0, -1, True, False, 2e9):
         with pytest.raises(ValueError, match="max_splitkv_partial_bytes"):
             select_fwd_config(inputs._replace(max_splitkv_partial_bytes=bad_cap))
+
     with pytest.raises(ValueError, match="max_splitkv_partial_bytes"):
         select_fwd_config(inputs._replace(device_arch=90, max_splitkv_partial_bytes=-1))
 
 
-def test_splitkv_memory_cap_leaves_decode_unconstrained_and_caps_sm120_and_mla():
+def test_splitkv_memory_cap_leaves_decode_unconstrained():
     decode = make_inputs(
         **{
             **_DECODE,
@@ -1459,12 +1462,13 @@ def test_splitkv_memory_cap_leaves_decode_unconstrained_and_caps_sm120_and_mla()
             "max_seqlen_k": 65536,
         }
     )
-    cfg = select_fwd_config(decode)
-    assert cfg.num_splits > 16
+    assert select_fwd_config(decode).num_splits > 16
+
     tight = select_fwd_config(decode._replace(max_splitkv_partial_bytes=2 << 20))
     assert tight.num_splits <= 2
 
-    # SM120 hd512 decode honors max_splitkv_partial_bytes overrides.
+
+def test_splitkv_memory_cap_applies_to_sm120_and_mla():
     sm120_hd512 = make_inputs(
         device_arch=120,
         num_sms=128,
@@ -1480,11 +1484,9 @@ def test_splitkv_memory_cap_leaves_decode_unconstrained_and_caps_sm120_and_mla()
         requested_num_splits=None,
     )
     assert select_fwd_config(sm120_hd512).num_splits > 2
+
     sm120_tight = sm120_hd512._replace(max_splitkv_partial_bytes=64 << 10)
     assert select_fwd_config(sm120_tight).num_splits <= 2
-
-    # MLA SplitKV honors max_splitkv_partial_bytes overrides.
-    from flash_attn.cute.config import MlaFwdHeuristicInputs, select_mla_fwd_config
 
     mla_fwd = make_inputs(
         device_arch=100,
@@ -1501,26 +1503,28 @@ def test_splitkv_memory_cap_leaves_decode_unconstrained_and_caps_sm120_and_mla()
         pack_gqa=True,
         requested_num_splits=None,
     )
-    mla_in = MlaFwdHeuristicInputs(mla_fwd)
-    assert select_mla_fwd_config(mla_in).num_splits > 2
+    assert select_mla_fwd_config(MlaFwdHeuristicInputs(mla_fwd)).num_splits > 2
+
     mla_tight = MlaFwdHeuristicInputs(mla_fwd._replace(max_splitkv_partial_bytes=512 << 10))
     assert select_mla_fwd_config(mla_tight).num_splits <= 2
 
 
 def test_max_splitkv_partial_bytes_env_override(monkeypatch):
-    from flash_attn.cute import utils
-
     default = 2 << 30
     monkeypatch.delenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raising=False)
     assert utils._get_max_splitkv_partial_bytes_override(default) == default
+
     for raw in ("", " ", "auto", " AUTO "):
         monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raw)
         assert utils._get_max_splitkv_partial_bytes_override(default) == default
+
     for raw in ("0", "00", " 0 ", "none", " NONE "):
         monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raw)
         assert utils._get_max_splitkv_partial_bytes_override(default) is None
+
     monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", f" {4 << 30} ")
     assert utils._get_max_splitkv_partial_bytes_override(default) == 4 << 30
+
     for bad in ("-1", "2G", "invalid", "²"):
         monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", bad)
         with pytest.raises(ValueError, match="FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES"):

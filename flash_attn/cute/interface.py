@@ -187,9 +187,9 @@ def _get_fwd_inputs(
     """Build FwdHeuristicInputs; shared by _get_fwd_config and get_scheduler_metadata.
 
     Derived here: the dtype string, the tile_mn / num_splits requests (num_splits < 1 means
-    automatic), and the 2CTA / S ping-pong / SM100 backend / SplitKV partial-memory cap
-    environment knobs. MLA has no SwapAB
-    kernel, so it passes read_sm100_backend=False and never parses FLASH_ATTENTION_SM100_BACKEND.
+    automatic), and the 2CTA / S ping-pong / SM100 backend / SplitKV partial-memory cap env
+    knobs. MLA has no SwapAB kernel, so it passes read_sm100_backend=False and never parses
+    FLASH_ATTENTION_SM100_BACKEND.
     Callers pass every other FwdHeuristicInputs field in **fields as host values: device_arch,
     num_sms, head dims and counts, batch and token totals, host sequence bounds, and feature bits.
     """

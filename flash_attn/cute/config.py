@@ -113,8 +113,7 @@ class PvNormalizer(enum.Enum):
     FP32 = "fp32"  # the FP32 exponential sum before rounding P
 
 
-# Default cap on automatic SplitKV FP32 out_partial scratch
-# (total_q * num_heads * head_dim_v * 4 B/split).
+# Default cap on automatic SplitKV FP32 partial-output scratch (2 GiB).
 DEFAULT_MAX_SPLITKV_PARTIAL_BYTES: int = 2 << 30
 
 
@@ -179,9 +178,8 @@ class FwdHeuristicInputs(NamedTuple):
     mxfp8_path: str | None = None
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
-    # FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES: max FP32 out_partial bytes for automatic
-    # SplitKV selection; None disables the cap. Explicit requested_num_splits and
-    # seqlen_k_per_split can still exceed it (except SM100 diff-head long-KV re-selection).
+    # FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES: max FP32 partial-output bytes for automatic
+    # SplitKV selection; None disables the cap. Ignored when requested_num_splits is set.
     max_splitkv_partial_bytes: int | None = DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
 
     @property
@@ -227,9 +225,9 @@ class FwdHeuristicInputs(NamedTuple):
 
 
 def _validate_max_splitkv_partial_bytes(max_bytes: int | None) -> None:
-    """Reject non-integer, bool, or non-positive ``max_splitkv_partial_bytes`` values."""
     if max_bytes is None:
         return
+
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
         raise ValueError(
             f"max_splitkv_partial_bytes must be a positive int or None, got {max_bytes!r}"
@@ -237,25 +235,27 @@ def _validate_max_splitkv_partial_bytes(max_bytes: int | None) -> None:
 
 
 def _cap_splits_for_partial_mem(max_splits: int, inputs: FwdHeuristicInputs) -> int:
-    """Clamp ``max_splits`` so FP32 partial outputs fit in ``inputs.max_splitkv_partial_bytes``.
+    """Clamp `max_splits` so FP32 partial outputs fit in `inputs.max_splitkv_partial_bytes`.
 
     Example:
-        total_q=32768, num_heads=32, head_dim_v=256 (1 GiB/split), cap=2 GiB -> min(max_splits, 2)
-        max_splitkv_partial_bytes=None                                       -> max_splits unchanged
+        total_q=32768, num_heads=32, head_dim_v=256 (1 GiB/split)
+            cap = 2 GiB -> min(max_splits, 2)
+            cap = None  -> max_splits
     """
     max_bytes = inputs.max_splitkv_partial_bytes
     if max_bytes is None:
         return max_splits
-    # get_scheduler_metadata builds inputs without the real total_q (using
-    # batch_size * max_seqlen_q), so match that token count whenever caller-built
-    # scheduler metadata is supplied (which means padded caller-metadata calls
-    # size the cap from batch_size * max_seqlen_q rather than q.shape[0]).
-    token_count = (
+
+    # Match `get_scheduler_metadata`, which only has batch_size * max_seqlen_q,
+    # so both calls pick the same num_splits.
+    num_q_tokens = (
         inputs.batch_size * inputs.max_seqlen_q
         if inputs.has_caller_scheduler_metadata
         else inputs.total_q
     )
-    bytes_per_split = max(1, token_count) * inputs.num_heads * inputs.head_dim_v * 4
+
+    fp32_bytes = 4
+    bytes_per_split = max(1, num_q_tokens) * inputs.num_heads * inputs.head_dim_v * fp32_bytes
     return min(max_splits, max(1, max_bytes // bytes_per_split))
 
 
@@ -1718,6 +1718,7 @@ class SwapABPolicy:
         # An empty batch has no tiles to split, as in num_splits_heuristic.
         if bh == 0:
             return 1
+
         max_splits = _cap_splits_for_partial_mem(self.max_splits, inputs)
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
