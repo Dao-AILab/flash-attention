@@ -875,6 +875,19 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.local,
                 inputs.sparse_q_block_size,
             )
+            # A single MMA warp group covers the packed query. Extra groups would
+            # run the same K/V loop for rows that are all padding.
+            if (
+                inputs.causal
+                and inputs.head_dim == inputs.head_dim_v in (64, 128)
+                and inputs.packed_max_seqlen_q <= 64
+                and not inputs.is_varlen
+                and inputs.page_size is None
+                and not inputs.use_block_sparsity
+                and not inputs.has_score_mod
+                and not inputs.has_mask_mod
+            ):
+                tile_m = 64
         case 12:
             tile_n = 64 if inputs.head_dim > 64 else 128
             # These tiles were tuned for equal-width heads.
