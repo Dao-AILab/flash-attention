@@ -516,6 +516,38 @@ def check_varlen_vs_torch_flash(
     # print(f"Close? dQ={ok_q}, dK={ok_k}, dV={ok_v}")
     return ok_q and ok_k and ok_v
 
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="SM100 short packed MHA",
+)
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
+def test_short_varlen_mha_single_cta(causal):
+    torch.manual_seed(123)
+    cu = torch.tensor([0, 1, 1, 66, 194, 225], device="cuda", dtype=torch.int32)
+    q, k, v, dout = [
+        torch.randn(225, 4, 128, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+    ]
+
+    def backward(bound):
+        inputs = [x.detach().requires_grad_() for x in (q, k, v)]
+        out, _ = flash_attn_varlen_func(
+            *inputs, cu_seqlens_q=cu, cu_seqlens_k=cu,
+            max_seqlen_q=bound, max_seqlen_k=bound, causal=causal, deterministic=True,
+        )
+        return torch.autograd.grad(out, inputs, dout)
+
+    # The same documents with a loose upper bound use the general schedule.
+    reference = backward(129)
+    actual = backward(128)
+    if is_fake_mode():
+        return
+    for x, y, repeated in zip(actual, reference, backward(128)):
+        torch.testing.assert_close(x, y, rtol=0.015, atol=0.015)
+        assert torch.equal(x.view(torch.int16), repeated.view(torch.int16))
+
+
 def generate_varlen_args(
     batch_size=8,
     n_heads=16,
