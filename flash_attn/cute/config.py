@@ -3227,6 +3227,8 @@ class BwdHeuristicInputs(NamedTuple):
     total_q: int = 1
     total_k: int = 1
     has_cu_seqlens: bool = False  # cu_seqlens_q or cu_seqlens_k
+    # Both packed offsets and explicit integer bounds, without score or mask modifiers.
+    bounded_plain_bf16_varlen: bool = False
     causal: bool = False
     local: bool = False
     deterministic: bool = False
@@ -3575,6 +3577,11 @@ def select_bwd_fold(
     candidates = bwd_fold_candidates(inputs, tile_m=tile_m)
     if not candidates:
         return BWD_FOLD_OFF
+    # Preserve the original fold heuristic when only one KV tile is active.
+    # Scoring folds with the smaller launch cluster can halve the pack and
+    # introduce a separate dK/dV reduction.
+    if _short_packed_gqa(inputs, tile_n):
+        cluster_size = 2
     qh = inputs.qhead_per_kvhead
     seqlen_q = inputs.max_seqlen_q
     m_blocks = ceil_div(seqlen_q, tile_m)
@@ -3851,6 +3858,38 @@ def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
     }
 
 
+def _short_packed_varlen(inputs: BwdHeuristicInputs, tile_n: int) -> bool:
+    # 2CTA pairs adjacent KV tiles. With one KV tile per sequence the second
+    # CTA has no valid keys, even when the packed batch contains many tokens.
+    return (
+        inputs.device_capacity == 10
+        and inputs.bounded_plain_bf16_varlen
+        and inputs.requested_tile_n is None
+        and inputs.head_dim == inputs.head_dim_v == 128
+        and inputs.max_seqlen_q <= SM100_BWD_TILE_M
+        and inputs.max_seqlen_k <= tile_n
+        and not inputs.local
+        and not inputs.use_block_sparsity
+    )
+
+
+def _short_packed_gqa(inputs: BwdHeuristicInputs, tile_n: int) -> bool:
+    return (
+        inputs.deterministic
+        and not inputs.disable_2cta
+        and inputs.num_heads_kv > 1
+        and inputs.qhead_per_kvhead in (2, 4, 8)
+        and inputs.requested_pack_gqa is None
+        and inputs.requested_head_loop is None
+        and _short_packed_varlen(inputs, tile_n)
+        and can_use_bwd_2cta(inputs, tile_n=tile_n)
+    )
+
+
+def prefer_single_cta_varlen(inputs: BwdHeuristicInputs, tile_n: int) -> bool:
+    return inputs.num_heads == inputs.num_heads_kv and _short_packed_varlen(inputs, tile_n)
+
+
 @lru_cache(maxsize=1024)
 def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     """Select one fully resolved backward config from host-visible metadata."""
@@ -3888,6 +3927,8 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
             # flash_bwd_sm100.py); the 2CTA decision sees that tile.
             tile_n = 64 if inputs.is_hdim256 else 128
             use_2cta_instrs = not inputs.disable_2cta and can_use_bwd_2cta(inputs, tile_n=tile_n)
+            if prefer_single_cta_varlen(inputs, tile_n) or _short_packed_gqa(inputs, tile_n):
+                use_2cta_instrs = False
             if (
                 inputs.requested_tile_n == 64
                 and not inputs.is_hdim256

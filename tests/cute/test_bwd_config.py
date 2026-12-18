@@ -350,6 +350,48 @@ _FOLD_OFF_CHANGES = {
 }
 
 
+@pytest.mark.parametrize("causal", [False, True])
+def test_short_varlen_mha_single_cta(causal):
+    inputs = make_inputs(
+        batch_size=512, total_q=8192, total_k=8192, has_cu_seqlens=True,
+        bounded_plain_bf16_varlen=True, max_seqlen_q=128, max_seqlen_k=128,
+        causal=causal, deterministic=True,
+    )
+    config = select_bwd_config(inputs)
+    validate_bwd_config(config, inputs)
+    assert config.cluster_size == 1
+    assert config.spt == causal
+
+    # A small mean does not prove that every document fits. Explicit tile
+    # requests must also keep their original 2CTA schedule.
+    for change in (
+        dict(bounded_plain_bf16_varlen=False), dict(max_seqlen_q=129), dict(max_seqlen_k=129),
+        dict(requested_tile_n=64), dict(requested_tile_n=128), dict(num_heads_kv=1, num_sms=148),
+        dict(local=True), dict(device_arch=110),
+    ):
+        other = inputs._replace(**change)
+        assert select_bwd_config(other).cluster_size == 2, change
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("kv_heads", [2, 4, 8])
+def test_short_varlen_gqa_keeps_fold(causal, kv_heads):
+    inputs = make_inputs(
+        batch_size=16, total_q=512, total_k=512, has_cu_seqlens=True,
+        bounded_plain_bf16_varlen=True, max_seqlen_q=64, max_seqlen_k=64,
+        causal=causal, deterministic=True, num_heads_kv=kv_heads, num_sms=148,
+    )
+    baseline = select_bwd_config(inputs._replace(bounded_plain_bf16_varlen=False))
+    config = select_bwd_config(inputs)
+    assert baseline.cluster_size == 2 and config.cluster_size == 1
+    assert config.pack_factor == baseline.pack_factor
+    for change in (
+        dict(max_seqlen_k=129), dict(max_seqlen_q=129), dict(deterministic=False),
+        dict(requested_pack_gqa=2), dict(requested_head_loop=False),
+    ):
+        assert select_bwd_config(inputs._replace(**change)).cluster_size == 2, change
+
+
 def test_pack_gqa_explicit_configs():
     inputs = make_inputs(**_GQA8, batch_size=8, total_q=8 * 2048, total_k=8 * 2048)
     config = select_bwd_config(inputs)
