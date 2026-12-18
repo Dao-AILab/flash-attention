@@ -884,7 +884,9 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
             ):
                 if inputs.head_dim > 64:
                     tile_m, tile_n = 64, 64
-                elif inputs.causal:
+                # Rows past the query length still run every MMA, so short queries (decode)
+                # also take the smaller tile_m.
+                elif inputs.causal or inputs.packed_max_seqlen_q <= 64:
                     tile_m, tile_n = 64, 128
                 else:
                     tile_m, tile_n = 128, 64
