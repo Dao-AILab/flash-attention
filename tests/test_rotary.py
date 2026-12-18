@@ -319,3 +319,121 @@ def test_compilation_count():
         assert compilation_count == 2
     finally:
         JITFunction.cache_hook = old_cache_func
+
+
+@pytest.mark.parametrize("seqlen,headdim", [(262144, 192), (524288, 128)])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_rotary_long_seqlen_exceeds_grid_dim_y(seqlen, headdim, interleaved):
+    device = "cuda"
+    dtype = torch.bfloat16 if is_sm8x else torch.float16
+    torch.manual_seed(0)
+    x = torch.randn(1, seqlen, 1, headdim, dtype=dtype, device=device)
+    cos, sin = generate_cos_sin(seqlen, headdim, device, dtype)
+    cos, sin = cos[:seqlen], sin[:seqlen]
+    out = apply_rotary_emb(x, cos, sin, interleaved=interleaved)
+    # Spot-check head and tail past the 65535 * BLOCK_M boundary
+    for sl in (slice(0, 32), slice(seqlen - 32, seqlen)):
+        ref = apply_rotary_emb_torch(
+            x[:, sl].float(), cos[sl].float(), sin[sl].float(), interleaved=interleaved
+        ).to(dtype=dtype)
+        atol = 2 * ((ref + 0.3 - 0.3) - ref).abs().max().item()
+        assert torch.allclose(out[:, sl], ref, rtol=1e-3, atol=atol)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_rotary_large_batch_exceeds_grid_dim_z(interleaved):
+    device = "cuda"
+    dtype = torch.bfloat16 if is_sm8x else torch.float16
+    torch.manual_seed(0)
+    batch_size = 70000
+    x = torch.randn(batch_size, 1, 2, 64, dtype=dtype, device=device)
+    cos, sin = generate_cos_sin(1, 64, device, dtype)
+    cos, sin = cos[:1], sin[:1]
+    out = apply_rotary_emb(x, cos, sin, interleaved=interleaved)
+    for sl in (slice(0, 32), slice(batch_size - 32, batch_size)):
+        ref = apply_rotary_emb_torch(
+            x[sl].float(), cos.float(), sin.float(), interleaved=interleaved
+        ).to(dtype=dtype)
+        atol = 2 * ((ref + 0.3 - 0.3) - ref).abs().max().item()
+        assert torch.allclose(out[sl], ref, rtol=1e-3, atol=atol)
+
+
+def test_rotary_empty_inputs():
+    device = "cuda"
+    dtype = torch.bfloat16 if is_sm8x else torch.float16
+    cos, sin = generate_cos_sin(16, 64, device, dtype)
+    x_zero_batch = torch.empty(0, 16, 4, 64, dtype=dtype, device=device)
+    assert apply_rotary_emb(x_zero_batch, cos, sin).shape == (0, 16, 4, 64)
+    x_zero_seq = torch.empty(2, 0, 4, 64, dtype=dtype, device=device)
+    assert apply_rotary_emb(x_zero_seq, cos, sin).shape == (2, 0, 4, 64)
+    # Varlen batch containing empty segments
+    x_varlen = torch.randn(8, 4, 64, dtype=dtype, device=device)
+    cu = torch.tensor([0, 0, 8, 8], dtype=torch.int32, device=device)
+    out = apply_rotary_emb(x_varlen, cos, sin, cu_seqlens=cu, max_seqlen=8)
+    ref = apply_rotary_emb_torch(
+        x_varlen.unsqueeze(0).float(), cos[:8].float(), sin[:8].float()
+    ).squeeze(0).to(dtype=dtype)
+    atol = 2 * ((ref + 0.3 - 0.3) - ref).abs().max().item()
+    assert torch.allclose(out, ref, rtol=1e-3, atol=atol)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_properties(0).total_memory < 12 * 1024**3,
+    reason="Requires >= 12 GiB GPU memory for >2^31 element tensor",
+)
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_rotary_dense_int64_offset_over_2e31(interleaved):
+    device = "cuda"
+    dtype = torch.bfloat16 if is_sm8x else torch.float16
+    torch.manual_seed(0)
+    # 5 * 131072 * 32 * 128 = 2,684,354,560 elements (> 2^31 - 1); batch 4 starts at 2^31.
+    batch_size, seqlen, nheads, headdim = 5, 131072, 32, 128
+    x = torch.empty(batch_size, seqlen, nheads, headdim, dtype=dtype, device=device)
+    out = None
+    try:
+        x_tail = torch.randn(1, 64, nheads, headdim, dtype=dtype, device=device)
+        x[4, :64].copy_(x_tail[0])
+        cos, sin = generate_cos_sin(seqlen, headdim, device, dtype)
+        cos, sin = cos[:seqlen], sin[:seqlen]
+        ref = apply_rotary_emb_torch(
+            x_tail.float(), cos[:64].float(), sin[:64].float(), interleaved=interleaved
+        ).to(dtype=dtype)
+        out = apply_rotary_emb(x, cos, sin, interleaved=interleaved, inplace=True)
+        atol = 2 * ((ref + 0.3 - 0.3) - ref).abs().max().item()
+        assert torch.allclose(out[4:5, :64], ref, rtol=1e-3, atol=atol)
+    finally:
+        del x, out
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_properties(0).total_memory < 12 * 1024**3,
+    reason="Requires >= 12 GiB GPU memory for >2^31 element tensor",
+)
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_rotary_varlen_int64_offset_over_2e31(interleaved):
+    device = "cuda"
+    dtype = torch.bfloat16 if is_sm8x else torch.float16
+    torch.manual_seed(0)
+    # Segment 4 starts at 524288 * 32 * 128 = 2^31 elements.
+    nheads, headdim = 32, 128
+    cu = torch.tensor([0, 131072, 262144, 393216, 524288, 524320], dtype=torch.int32, device=device)
+    x = torch.empty(524320, nheads, headdim, dtype=dtype, device=device)
+    out = None
+    try:
+        x_tail = torch.randn(32, nheads, headdim, dtype=dtype, device=device)
+        x[524288:].copy_(x_tail)
+        cos, sin = generate_cos_sin(131072, headdim, device, dtype)
+        cos, sin = cos[:131072], sin[:131072]
+        ref = apply_rotary_emb_torch(
+            x_tail.unsqueeze(0).float(), cos[:32].float(), sin[:32].float(), interleaved=interleaved
+        ).squeeze(0).to(dtype=dtype)
+        out = apply_rotary_emb(
+            x, cos, sin, cu_seqlens=cu, max_seqlen=131072, interleaved=interleaved, inplace=True
+        )
+        atol = 2 * ((ref + 0.3 - 0.3) - ref).abs().max().item()
+        assert torch.allclose(out[524288:], ref, rtol=1e-3, atol=atol)
+    finally:
+        del x, out
+        torch.cuda.empty_cache()
+
