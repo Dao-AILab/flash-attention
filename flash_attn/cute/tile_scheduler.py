@@ -1751,3 +1751,175 @@ class DynamicPersistentVarlenScheduler:
             obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
             values = values[n_items:]
         return self.__class__(*obj_list, loc=self._loc)
+
+
+class DeterministicFoldedPartitionScheduler:
+    """Static persistent scheduler for deterministic sparse-MLA backward.
+
+    Launches ``num_workers`` (= ``args.num_splits``) clusters per (head, batch).
+    Partitions ``[0, num_block)`` into ``2 * num_workers`` contiguous segments and
+    assigns worker ``w`` segments ``w`` and ``2 * num_workers - 1 - w`` in strictly
+    increasing token order. Folding pairs early and late segments balances causal
+    scatter density across workers while preserving contiguous-token L2 locality.
+    """
+
+    @dataclass
+    class Params(ParamsBase):
+        num_block: Int32
+        num_workers: Int32
+        num_head: Int32
+        num_batch: Int32
+        cluster_shape_mn: cutlass.Constexpr[Tuple[int, int]] = (1, 1)
+        use_cluster_idx: cutlass.Constexpr[bool] = False
+
+        @staticmethod
+        def create(
+            args: TileSchedulerArguments, *, loc=None, ip=None
+        ) -> "DeterministicFoldedPartitionScheduler.Params":
+            return DeterministicFoldedPartitionScheduler.Params(
+                args.num_block,
+                args.num_splits,
+                args.num_head,
+                args.num_batch,
+                args.cluster_shape_mn,
+                args.use_cluster_idx,
+            )
+
+    def __init__(
+        self,
+        params: Params,
+        head_idx: Int32,
+        batch_idx: Int32,
+        cur_m: Int32,
+        seg0_end: Int32,
+        seg1_start: Int32,
+        seg1_end: Int32,
+        in_seg1: Int32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        self.params = params
+        self._head_idx = head_idx
+        self._batch_idx = batch_idx
+        self._cur_m = cur_m
+        self._seg0_end = seg0_end
+        self._seg1_start = seg1_start
+        self._seg1_end = seg1_end
+        self._in_seg1 = in_seg1
+        self._loc = loc
+        self._ip = ip
+
+    @staticmethod
+    def to_underlying_arguments(
+        args: TileSchedulerArguments,
+        *,
+        scheduling_mode: SchedulingMode = SchedulingMode.STATIC,
+        loc=None,
+        ip=None,
+    ) -> Params:
+        assert scheduling_mode == SchedulingMode.STATIC, (
+            f"DeterministicFoldedPartitionScheduler only supports STATIC, got {scheduling_mode!r}"
+        )
+        return DeterministicFoldedPartitionScheduler.Params.create(args, loc=loc, ip=ip)
+
+    @staticmethod
+    def get_grid_shape(
+        params: Params,
+        *,
+        loc=None,
+        ip=None,
+    ) -> Tuple[Int32, Int32, Int32]:
+        assert params.cluster_shape_mn[1] == 1, "Only cluster_shape_mn[1] == 1 is supported"
+        grid_x = params.num_workers * params.cluster_shape_mn[0]
+        return (grid_x, params.num_head, params.num_batch)
+
+    @staticmethod
+    @cute.jit
+    def create(
+        params: Params, ctx: SchedulerState | None = None, *, loc=None, ip=None
+    ) -> "DeterministicFoldedPartitionScheduler":
+        if const_expr(cute.size(params.cluster_shape_mn) == 1 or not params.use_cluster_idx):
+            worker_idx, head_idx, batch_idx = cute.arch.block_idx()
+        else:
+            worker_idx, head_idx, batch_idx = cute.arch.cluster_idx()
+        num_segs = params.num_workers * Int32(2)
+        base = params.num_block // num_segs
+        rem = params.num_block % num_segs
+
+        seg0 = worker_idx
+        seg0_min = cutlass.min(seg0, rem)
+        s0 = seg0 * base + seg0_min
+        e0 = s0 + base + (Int32(1) if seg0 < rem else Int32(0))
+
+        seg1 = num_segs - Int32(1) - worker_idx
+        seg1_min = cutlass.min(seg1, rem)
+        s1 = seg1 * base + seg1_min
+        e1 = s1 + base + (Int32(1) if seg1 < rem else Int32(0))
+
+        cur_m = s0 if s0 < e0 else s1
+        in_seg1 = Int32(0) if s0 < e0 else Int32(1)
+        return DeterministicFoldedPartitionScheduler(
+            params, head_idx, batch_idx, cur_m, e0, s1, e1, in_seg1, loc=loc, ip=ip
+        )
+
+    @cute.jit
+    def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
+        is_valid = (self._in_seg1 == Int32(0)) | (self._cur_m < self._seg1_end)
+        return WorkTileInfo(
+            (self._cur_m, self._head_idx, self._batch_idx, Int32(0)),
+            is_valid,
+        )
+
+    def initial_work_tile_info(self, *, loc=None, ip=None) -> WorkTileInfo:
+        return self.get_current_work(loc=loc, ip=ip)
+
+    def prefetch_next_work(self, *, loc=None, ip=None) -> None:
+        pass
+
+    @cute.jit
+    def advance_to_next_work(self, *, loc=None, ip=None) -> WorkTileInfo:
+        next_m = self._cur_m + Int32(1)
+        switch_to_seg1 = (self._in_seg1 == Int32(0)) & (next_m >= self._seg0_end)
+        self._cur_m = self._seg1_start if switch_to_seg1 else next_m
+        self._in_seg1 = Int32(1) if switch_to_seg1 else self._in_seg1
+        return self.get_current_work(loc=loc, ip=ip)
+
+    def producer_tail(self, *, loc=None, ip=None) -> None:
+        pass
+
+    def __extract_mlir_values__(self):
+        values, self._values_pos = [], []
+        for obj in [
+            self.params,
+            self._head_idx,
+            self._batch_idx,
+            self._cur_m,
+            self._seg0_end,
+            self._seg1_start,
+            self._seg1_end,
+            self._in_seg1,
+        ]:
+            obj_values = cutlass.extract_mlir_values(obj)
+            values += obj_values
+            self._values_pos.append(len(obj_values))
+        return values
+
+    def __new_from_mlir_values__(self, values):
+        obj_list = []
+        for obj, n_items in zip(
+            [
+                self.params,
+                self._head_idx,
+                self._batch_idx,
+                self._cur_m,
+                self._seg0_end,
+                self._seg1_start,
+                self._seg1_end,
+                self._in_seg1,
+            ],
+            self._values_pos,
+        ):
+            obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
+            values = values[n_items:]
+        return DeterministicFoldedPartitionScheduler(*obj_list, loc=self._loc)
