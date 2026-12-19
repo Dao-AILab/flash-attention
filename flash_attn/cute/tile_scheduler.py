@@ -259,7 +259,8 @@ class TileSchedulerArguments(ParamsBase):
     blocks_to_batch_idx_ptr: Optional[cute.Tensor] = None
     tile_count_semaphore: Optional[cute.Pointer] = None
     persistent_cta_multiplier: cutlass.Constexpr[int] = 1
-    # L2 bytes the LPT scheduler budgets for the K & V of one section of heads
+    # L2 bytes the LPT schedulers budget for one section of heads: K & V in forward, Q, dO &
+    # dQaccum in backward
     l2_size_bytes: cutlass.Constexpr[int] = 50 * 1024 * 1024
     # SingleTileScheduler: launch splits as the slowest grid mode, so with per-batch split counts
     # every batch's first splits launch before the excess splits, which exit at once. Cluster
@@ -833,7 +834,7 @@ class SingleTileLPTBwdScheduler:
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "SingleTileLPTBwdScheduler.Params":
-            size_l2 = 50 * 1024 * 1024
+            size_l2 = args.l2_size_bytes
             # int64: these products overflow int32 at large seqlen_k (> ~4M for
             # hdim-128 bf16; the dqaccum *4 term wraps even sooner).
             size_one_qdo_head = (
@@ -1007,7 +1008,9 @@ class VarlenDecoder(ParamsBase):
         loc=None,
         ip=None,
     ) -> "VarlenDecoder":
-        size_l2 = 50 * 1024 * 1024  # 50 MB for K & V
+        # 50 MB for K & V in forward, where a smaller budget measured no gain; the backward takes
+        # the caller's budget
+        size_l2 = args.l2_size_bytes if head_swizzle else 50 * 1024 * 1024
         # if backward, this is qdo block size
         kv_block_size = (args.headdim + args.headdim_v) * args.element_size * args.tile_shape_mn[1]
         # if backward, add dqaccum block size to calculate swizzle
