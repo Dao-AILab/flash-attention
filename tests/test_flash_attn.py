@@ -2526,6 +2526,105 @@ def test_flash_attn_varlen_deterministic(seqlen_q, seqlen_k, swap_sq_sk, d, caus
         assert torch.equal(dq, dq0)
 
 
+INT32_MAX = 2**31 - 1
+
+
+def _varlen_seqlen_int32_inputs(d):
+    torch.random.manual_seed(0)
+    q, k, v, dout = [torch.randn(128, 2, d, device="cuda", dtype=torch.float16) for _ in range(4)]
+    cu_seqlens = torch.tensor([0, 128], device="cuda", dtype=torch.int32)
+    return q, k, v, dout, cu_seqlens
+
+
+def _varlen_fwd_bwd(q, k, v, dout, cu_seqlens, max_seqlen_q, max_seqlen_k, **kwargs):
+    q, k, v = [x.detach().clone().requires_grad_() for x in (q, k, v)]
+    out = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen_q, max_seqlen_k, **kwargs)
+    out.backward(dout)
+    return out, q.grad, k.grad, v.grad
+
+
+def _varlen_bwd_only(q, k, v, dout, cu_seqlens, max_seqlen_k, causal, window_size, deterministic):
+    """Forward with the true max_seqlen_k (128), backward with the hint under test."""
+    from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
+
+    scale = q.shape[-1] ** -0.5
+    out, lse, _, _ = _flash_attn_varlen_forward(
+        q, k, v, cu_seqlens, cu_seqlens, 128, 128, 0.0, scale, causal, window_size[0], window_size[1]
+    )
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    _flash_attn_varlen_backward(
+        dout, q, k, v, out, lse, dq, dk, dv, cu_seqlens, cu_seqlens, 128, max_seqlen_k, 0.0, scale,
+        causal, window_size[0], window_size[1], 0.0, None, deterministic,
+    )
+    return dq, dk, dv
+
+
+def _assert_same(got, expected, exact):
+    for a, b in zip(got, expected):
+        if exact:
+            assert torch.equal(a, b)
+        else:
+            assert torch.allclose(a, b, rtol=0.0, atol=1e-3)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_varlen_seqlen_int32_bwd_max_seqlen_k(d, causal, deterministic):
+    # The backward counts key blocks as (max_seqlen_k + kBlockN - 1) / kBlockN in int32 (kBlockN <= 128).
+    # Past the bound it used to return dQ = 0 with dK / dV unwritten (deterministic) or fail to launch.
+    q, k, v, dout, cu_seqlens = _varlen_seqlen_int32_inputs(d)
+    args = (q, k, v, dout, cu_seqlens)
+    expected = _varlen_bwd_only(*args, 128, causal, (-1, -1), deterministic)
+    got = _varlen_bwd_only(*args, INT32_MAX - 127, causal, (-1, -1), deterministic)
+    _assert_same(got, expected, exact=deterministic)
+    for max_seqlen_k in (INT32_MAX - 126, INT32_MAX):
+        with pytest.raises(RuntimeError, match="max_seqlen_k"):
+            _varlen_bwd_only(*args, max_seqlen_k, causal, (-1, -1), deterministic)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_varlen_seqlen_int32_fwd_max_seqlen_k_unbounded(d):
+    # Without a local window the non-paged forward takes the key count from cu_seqlens_k, so any
+    # max_seqlen_k hint keeps working there.
+    q, k, v, _, cu_seqlens = _varlen_seqlen_int32_inputs(d)
+    expected = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, 128, 128)
+    got = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, 128, INT32_MAX)
+    assert torch.equal(got, expected)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_varlen_seqlen_int32_max_seqlen_q(d):
+    q, k, v, dout, cu_seqlens = _varlen_seqlen_int32_inputs(d)
+    args = (q, k, v, dout, cu_seqlens)
+    expected = _varlen_fwd_bwd(*args, 128, 128, deterministic=True)
+    got = _varlen_fwd_bwd(*args, INT32_MAX - 127, 128, deterministic=True)
+    _assert_same(got, expected, exact=True)
+    with pytest.raises(RuntimeError, match="max_seqlen_q"):
+        _varlen_fwd_bwd(*args, INT32_MAX - 126, 128, deterministic=True)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("window_size", [(8, -1), (-1, 8)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_varlen_seqlen_int32_local_window(d, window_size, deterministic):
+    # The open side of a one-sided window becomes max_seqlen_k and is added to the actual lengths.
+    # A padded hint stays accepted while the sum fits in int32.
+    q, k, v, dout, cu_seqlens = _varlen_seqlen_int32_inputs(d)
+    args = (q, k, v, dout, cu_seqlens)
+    expected = _varlen_fwd_bwd(*args, 128, 128, window_size=window_size, deterministic=deterministic)
+    got = _varlen_fwd_bwd(*args, 128, 2**30 + 4096, window_size=window_size, deterministic=deterministic)
+    _assert_same(got, expected, exact=deterministic)
+    with pytest.raises(RuntimeError, match="Local attention"):
+        _varlen_fwd_bwd(*args, 128, INT32_MAX - 127, window_size=window_size, deterministic=deterministic)
+    with pytest.raises(RuntimeError, match="Local attention"):
+        _varlen_bwd_only(*args, INT32_MAX - 127, False, window_size, deterministic)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_flash_attn_varlen_paged_kv_num_splits(dtype):
     """Passing num_splits=0 explicitly should be bitwise identical to not passing it (default)."""
