@@ -348,6 +348,7 @@ class FlashAttentionForwardBase:
         m_block: Int32,
         head_idx: Int32,
         batch_idx: Int32,
+        mbar_ptr_O: Optional[cute.Pointer] = None,
     ):
         # store acc_O
         rO = cute.make_fragment_like(acc_O, self.dtype)
@@ -364,43 +365,15 @@ class FlashAttentionForwardBase:
         # copy acc O from rmem to smem with the smem copy atom
         cute.copy(smem_copy_atom_O, taccOrO, taccOsO)
 
-        cO = cute.make_identity_tensor((self.tile_m, self.tile_hdimv))
-        pack_gqa = PackGQA(
-            self.tile_m, self.tile_hdimv, self.check_hdim_v_oob, self.qhead_per_kvhead
-        )
+        self.store_LSE(lse, mLSE, seqlen, tiled_mma, tidx, m_block, head_idx, batch_idx)
 
-        # Write LSE from rmem -> gmem
-        if const_expr(mLSE is not None):
-            mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2)[None, head_idx]
-            if const_expr(not self.pack_gqa):
-                gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (m_block,))
-                gLSE_expanded_layout = cute.append(
-                    gLSE.layout, cute.make_layout((self.tile_hdimv,), stride=(0,))
-                )
-                gLSE_expanded = cute.make_tensor(gLSE.iterator, gLSE_expanded_layout)
-                thr_mma = tiled_mma.get_slice(tidx)
-                taccOgLSE = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(gLSE_expanded))
-                assert cute.size(taccOgLSE, mode=[0]) == cute.size(lse)
-                taccOcO = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(cO))
-                t0accOcO = layout_utils.reshape_acc_to_mn(thr_mma.get_slice(0).partition_C(cO))
-                # Only the thread corresponding to column 0 writes out the lse to gmem
-                if taccOcO[0][1] == 0:
-                    for m in cutlass.range(cute.size(taccOgLSE.shape[1]), unroll_full=True):
-                        if (
-                            t0accOcO[m, 0][0]
-                            < seqlen.seqlen_q - m_block * self.tile_m - taccOcO[0][0]
-                        ):
-                            taccOgLSE[m, 0] = lse[m]
-            else:
-                pack_gqa.store_LSE(mLSE_cur, lse, tiled_mma, tidx, m_block, seqlen.seqlen_q)
-
-        ragged = self.use_tma_O and (seqlen.has_cu_seqlens_q or seqlen.has_seqused_q)
-        mO_cur = seqlen.offset_batch_Q(mO, batch_idx, dim=3, ragged=ragged)[None, None, head_idx]
         # thr_mma = tiled_mma.get_slice(tidx)
         # taccOgO = thr_mma.partition_C(gO)
         # cute.autovec_copy(rO, taccOgO)
         # sync to make sure all smem stores are done
         if const_expr(self.use_tma_O):
+            ragged = seqlen.has_cu_seqlens_q or seqlen.has_seqused_q
+            mO_cur = seqlen.offset_batch_Q(mO, batch_idx, dim=3, ragged=ragged)[None, None, head_idx]
             # ensure smem writes are visible to TMA
             cute.arch.fence_view_async_shared()
             cute.arch.barrier_arrive(
@@ -420,6 +393,9 @@ class FlashAttentionForwardBase:
                 store_O()
                 cute.arch.cp_async_bulk_commit_group()
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
+                if const_expr(mbar_ptr_O is not None):
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(mbar_ptr_O)
         else:
             cute.arch.barrier(
                 barrier_id=int(NamedBarrierFwd.Epilogue),
@@ -430,28 +406,119 @@ class FlashAttentionForwardBase:
             tOrO = cute.make_fragment_like(tOsO, self.dtype)
             # load acc O from smem to rmem for wider vectorization
             cute.autovec_copy(tOsO, tOrO)
+            if const_expr(mbar_ptr_O is not None):
+                # Order the sO reads before the next tile's TMA writes into the same smem
+                cute.arch.fence_view_async_shared()
+                cute.arch.mbarrier_arrive(mbar_ptr_O)
+            self.store_O_gmem(tOrO, mO, seqlen, gmem_tiled_copy_O, tidx, m_block, head_idx, batch_idx)
+
+    @cute.jit
+    def store_zero(
+        self,
+        lse: cute.Tensor,
+        mO: cute.Tensor,
+        mLSE: Optional[cute.Tensor],
+        sO: cute.Tensor,
+        seqlen: SeqlenInfoQK,
+        gmem_tiled_copy_O: cute.TiledCopy,
+        tiled_mma: cute.TiledMma,
+        tidx: Int32,
+        m_block: Int32,
+        head_idx: Int32,
+        batch_idx: Int32,
+    ):
+        """Store a tile with no KV blocks: its LSE and a zero O, straight to gmem.
+
+        Persistent kernels use it for empty tiles: it takes no barrier and does not write sO (only
+        its layout is used), so the warps can run ahead of the producer, which does not wait for
+        empty tiles.
+        """
+        self.store_LSE(lse, mLSE, seqlen, tiled_mma, tidx, m_block, head_idx, batch_idx)
+        tOrO = cute.make_fragment_like(gmem_tiled_copy_O.get_slice(tidx).partition_S(sO), self.dtype)
+        tOrO.fill(0.0)
+        self.store_O_gmem(tOrO, mO, seqlen, gmem_tiled_copy_O, tidx, m_block, head_idx, batch_idx)
+
+    @cute.jit
+    def store_LSE(
+        self,
+        lse: cute.Tensor,
+        mLSE: Optional[cute.Tensor],
+        seqlen: SeqlenInfoQK,
+        tiled_mma: cute.TiledMma,
+        tidx: Int32,
+        m_block: Int32,
+        head_idx: Int32,
+        batch_idx: Int32,
+    ):
+        # Write LSE from rmem -> gmem
+        if const_expr(mLSE is not None):
+            mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2)[None, head_idx]
             if const_expr(not self.pack_gqa):
-                gO = cute.local_tile(mO_cur, (self.tile_m, self.tile_hdimv), (m_block, 0))
-                tOgO = gmem_thr_copy_O.partition_D(gO)
-                tOcO = gmem_thr_copy_O.partition_S(cO)
-                t0OcO = gmem_tiled_copy_O.get_slice(0).partition_S(cO)
-                tOpO = utils.predicate_k(tOcO, limit=mO.shape[1])
-                # copy acc O from rmem to gmem
-                for rest_m in cutlass.range_constexpr(cute.size(tOrO.shape[1])):
-                    if (
-                        t0OcO[0, rest_m, 0][0]
-                        < seqlen.seqlen_q - m_block * self.tile_m - tOcO[0][0]
-                    ):
-                        cute.copy(
-                            gmem_tiled_copy_O,
-                            tOrO[None, rest_m, None],
-                            tOgO[None, rest_m, None],
-                            pred=tOpO[None, rest_m, None]
-                            if const_expr(self.check_hdim_v_oob)
-                            else None,
-                        )
+                cO = cute.make_identity_tensor((self.tile_m, self.tile_hdimv))
+                gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (m_block,))
+                gLSE_expanded_layout = cute.append(
+                    gLSE.layout, cute.make_layout((self.tile_hdimv,), stride=(0,))
+                )
+                gLSE_expanded = cute.make_tensor(gLSE.iterator, gLSE_expanded_layout)
+                thr_mma = tiled_mma.get_slice(tidx)
+                taccOgLSE = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(gLSE_expanded))
+                assert cute.size(taccOgLSE, mode=[0]) == cute.size(lse)
+                taccOcO = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(cO))
+                t0accOcO = layout_utils.reshape_acc_to_mn(thr_mma.get_slice(0).partition_C(cO))
+                # Only the thread corresponding to column 0 writes out the lse to gmem
+                if taccOcO[0][1] == 0:
+                    for m in cutlass.range(cute.size(taccOgLSE.shape[1]), unroll_full=True):
+                        if (
+                            t0accOcO[m, 0][0]
+                            < seqlen.seqlen_q - m_block * self.tile_m - taccOcO[0][0]
+                        ):
+                            taccOgLSE[m, 0] = lse[m]
             else:
-                pack_gqa.store_O(mO_cur, tOrO, gmem_tiled_copy_O, tidx, m_block, seqlen.seqlen_q)
+                pack_gqa = PackGQA(
+                    self.tile_m, self.tile_hdimv, self.check_hdim_v_oob, self.qhead_per_kvhead
+                )
+                pack_gqa.store_LSE(mLSE_cur, lse, tiled_mma, tidx, m_block, seqlen.seqlen_q)
+
+    @cute.jit
+    def store_O_gmem(
+        self,
+        tOrO: cute.Tensor,
+        mO: cute.Tensor,
+        seqlen: SeqlenInfoQK,
+        gmem_tiled_copy_O: cute.TiledCopy,
+        tidx: Int32,
+        m_block: Int32,
+        head_idx: Int32,
+        batch_idx: Int32,
+    ):
+        mO_cur = seqlen.offset_batch_Q(mO, batch_idx, dim=3)[None, None, head_idx]
+        if const_expr(not self.pack_gqa):
+            gmem_thr_copy_O = gmem_tiled_copy_O.get_slice(tidx)
+            cO = cute.make_identity_tensor((self.tile_m, self.tile_hdimv))
+            gO = cute.local_tile(mO_cur, (self.tile_m, self.tile_hdimv), (m_block, 0))
+            tOgO = gmem_thr_copy_O.partition_D(gO)
+            tOcO = gmem_thr_copy_O.partition_S(cO)
+            t0OcO = gmem_tiled_copy_O.get_slice(0).partition_S(cO)
+            tOpO = utils.predicate_k(tOcO, limit=mO.shape[1])
+            # copy acc O from rmem to gmem
+            for rest_m in cutlass.range_constexpr(cute.size(tOrO.shape[1])):
+                if (
+                    t0OcO[0, rest_m, 0][0]
+                    < seqlen.seqlen_q - m_block * self.tile_m - tOcO[0][0]
+                ):
+                    cute.copy(
+                        gmem_tiled_copy_O,
+                        tOrO[None, rest_m, None],
+                        tOgO[None, rest_m, None],
+                        pred=tOpO[None, rest_m, None]
+                        if const_expr(self.check_hdim_v_oob)
+                        else None,
+                    )
+        else:
+            pack_gqa = PackGQA(
+                self.tile_m, self.tile_hdimv, self.check_hdim_v_oob, self.qhead_per_kvhead
+            )
+            pack_gqa.store_O(mO_cur, tOrO, gmem_tiled_copy_O, tidx, m_block, seqlen.seqlen_q)
 
     @cute.jit
     def advance_pipeline(self, pipeline_index):
