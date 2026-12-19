@@ -31,7 +31,16 @@ PyObject* PyInit__C(void)
                     or -1 if the module keeps state in global variables. */
         NULL,   /* methods */
     };
-    return PyModule_Create(&module_def);
+    PyObject* module = PyModule_Create(&module_def);
+#ifdef Py_GIL_DISABLED
+    /* The module has no Python-level state, and the operators it registers are
+       dispatched by PyTorch with the GIL released, so they never relied on it. */
+    if (module != NULL && PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED) < 0) {
+        Py_DECREF(module);
+        return NULL;
+    }
+#endif
+    return module;
 }
 }
 
