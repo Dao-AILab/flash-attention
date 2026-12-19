@@ -64,8 +64,8 @@ def remap_state_dict_hf_gptj(state_dict, config):
         Wv = state_dict.pop(f"transformer.layers.{l}.attn.v_proj.weight")
         state_dict[f"transformer.layers.{l}.mixer.Wqkv.weight"] = torch.cat([Wq, Wk, Wv], dim=0)
         # We don't store these biases
-        state_dict.pop(f"transformer.layers.{l}.attn.bias")
-        state_dict.pop(f"transformer.layers.{l}.attn.masked_bias")
+        state_dict.pop(f"transformer.layers.{l}.attn.bias", None)
+        state_dict.pop(f"transformer.layers.{l}.attn.masked_bias", None)
 
     def key_mapping_attn(key):
         return re.sub(
