@@ -268,6 +268,49 @@ def test_windowed_decode_splits(changes, splits, prepare):
     assert (config.num_splits, needs_split_metadata(config, inputs)) == (splits, prepare)
 
 
+@pytest.mark.parametrize(
+    "changes,splits,prepare",
+    [
+        pytest.param({}, 1, False, id="paged-32k"),
+        pytest.param({"seqlen_k_capacity": 32640}, 1, False, id="below-32k"),
+        pytest.param({"seqlen_k_capacity": 65536}, 1, False, id="above-32k"),
+        pytest.param(
+            {"has_cu_seqlens_q": False, "has_seqused_k": False, "total_q": 4}, 1, False,
+            id="static-32k",
+        ),
+        pytest.param({"page_size": None}, 1, False, id="contiguous-kv"),
+        # Below 32K, the old static policy still splits a one-token window.
+        pytest.param({"seqlen_k_capacity": 32640, "window_size_left": 0}, 1, False, id="window-1"),
+        pytest.param({"window_size_left": 256}, 1, False, id="window-257"),
+        pytest.param({"window_size_left": 257}, 3, True, id="window-258"),
+        pytest.param(
+            {"window_size_left": 511, "head_dim": 256, "head_dim_v": 256}, 3, True,
+            id="hd256-window-512",
+        ),
+        pytest.param({"local": False, "has_mask_mod": True}, 32, True, id="mask-overrides-window"),
+        pytest.param({"requested_num_splits": 4}, 4, True, id="explicit-splits"),
+        pytest.param({"device_arch": 103}, 2, True, id="sm103"),
+    ],
+)
+def test_short_window_decode_splits(changes, splits, prepare):
+    inputs = decode(
+        **(
+            dict(
+                _VARLEN_PAGED,
+                max_seqlen_k=32768,
+                seqlen_k_capacity=32768,
+                local=True,
+                window_size_left=255,
+                window_size_right=0,
+            )
+            | changes
+        )
+    )
+    config = select_fwd_config(inputs)
+    assert config.use_swapab
+    assert (config.num_splits, needs_split_metadata(config, inputs)) == (splits, prepare)
+
+
 def swapab_grid_shape(num_heads_kv: int, batch: int, num_splits: int, split_major: bool):
     """The SwapAB kernel's SingleTileScheduler launch grid, traced on the host (no launch)."""
     grid = []

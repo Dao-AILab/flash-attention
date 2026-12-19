@@ -1676,9 +1676,14 @@ class SwapABPolicy:
         # An empty batch has no tiles to split, as in num_splits_heuristic.
         if bh == 0:
             return 1
+        left = self.short_window_left(inputs)
+        # A single query with left <= tile_n can see at most two KV tiles, even when
+        # the window is unaligned. GB200 timings favor one split, which skips the
+        # combine and any per-sequence split preparation.
+        if inputs.device_arch == 100 and left is not None and left <= self.tile_n:
+            return 1
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
-            left = self.short_window_left(inputs)
             if left is not None:
                 unsplit_ctas = min(inputs.total_q, inputs.batch_size) * inputs.num_heads_kv
                 if unsplit_ctas >= self.static_target_ctas(inputs):
