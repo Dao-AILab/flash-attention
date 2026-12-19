@@ -104,22 +104,52 @@ def remap_state_dict_hf_falcon(state_dict, config):
 
 
 def falcon_config_to_gpt2_config(falcon_config: FalconConfig) -> GPT2Config:
-    # The 40b config uses "n_head_kv" instead of "num_kv_heads"
-    n_head_kv = getattr(
-        falcon_config,
-        "n_head_kv",
-        1 if getattr(falcon_config, "multi_query", False) else falcon_config.n_head,
-    )
-    # HACK: the 40b config has 2 LN per layer instead of 1, but that's not reflected in the config.
-    # So we have to infer it from the number of heads in the key/value block
-    parallel_block_tied_norm = n_head_kv == 1
+    """Convert a Falcon config to a GPT2Config.
+
+    Accepts both the native transformers FalconConfig (num_hidden_layers, num_attention_heads,
+    num_kv_heads, new_decoder_architecture, ...) and the original "RefinedWeb" remote-code
+    configs (n_layer, n_head, n_head_kv).
+    """
+    n_layer = getattr(falcon_config, "n_layer", None)
+    if n_layer is None:
+        n_layer = falcon_config.num_hidden_layers
+    n_head = getattr(falcon_config, "n_head", None)
+    if n_head is None:
+        n_head = falcon_config.num_attention_heads
+    new_decoder_architecture = getattr(falcon_config, "new_decoder_architecture", False)
+    multi_query = getattr(falcon_config, "multi_query", False)
+    # The 40b RefinedWeb config uses "n_head_kv"; the native FalconConfig uses "num_kv_heads",
+    # which only applies with new_decoder_architecture or without multi_query
+    # (same rule as FalconAttention in transformers).
+    n_head_kv = getattr(falcon_config, "n_head_kv", None)
+    if n_head_kv is None:
+        if new_decoder_architecture or not multi_query:
+            n_head_kv = getattr(falcon_config, "num_kv_heads", None) or n_head
+        else:
+            n_head_kv = 1
+    if new_decoder_architecture:
+        # Native config: new_decoder_architecture has 2 LN per layer (ln_attn, ln_mlp) unless
+        # num_ln_in_parallel_attn says otherwise.
+        num_ln_in_parallel_attn = getattr(falcon_config, "num_ln_in_parallel_attn", None) or 2
+        parallel_block_tied_norm = num_ln_in_parallel_attn == 1
+    else:
+        # HACK: the 40b RefinedWeb config has 2 LN per layer instead of 1, but that's not
+        # reflected in the config. So we have to infer it from the number of heads in the
+        # key/value block
+        parallel_block_tied_norm = n_head_kv == 1
+    n_inner = getattr(falcon_config, "ffn_hidden_size", None) or falcon_config.hidden_size * 4
+    # rope_theta (transformers < 5) or rope_parameters["rope_theta"] (transformers >= 5)
+    rotary_emb_base = getattr(falcon_config, "rope_theta", None)
+    if rotary_emb_base is None:
+        rope_parameters = getattr(falcon_config, "rope_parameters", None) or {}
+        rotary_emb_base = rope_parameters.get("rope_theta", 10000.0)
     return GPT2Config(
         vocab_size=falcon_config.vocab_size,
         n_positions=0,  # No absolute position embedding
         n_embd=falcon_config.hidden_size,
-        n_layer=falcon_config.n_layer,
-        n_head=falcon_config.n_head,
-        n_inner=falcon_config.hidden_size * 4,
+        n_layer=n_layer,
+        n_head=n_head,
+        n_inner=n_inner,
         activation_function="gelu",
         resid_pdrop=falcon_config.hidden_dropout,
         embd_pdrop=0.0,  # There doesn't seem to be any embedding dropout
@@ -134,6 +164,7 @@ def falcon_config_to_gpt2_config(falcon_config: FalconConfig) -> GPT2Config:
         parallel_block_tied_norm=parallel_block_tied_norm,
         rotary_emb_fraction=1.0,
         rotary_emb_interleaved=False,
+        rotary_emb_base=float(rotary_emb_base),
         tie_word_embeddings=True,
         qkv_proj_bias=falcon_config.bias,
         out_proj_bias=falcon_config.bias,

@@ -32,6 +32,58 @@ def test_falcon_state_dict(model_name):
         assert state_dict[k].shape == pretrained_state_dict[k].shape
 
 
+@pytest.mark.parametrize(
+    "falcon_kwargs",
+    [
+        # falcon-7b: multi-query, parallel attention + MLP with one LN
+        dict(multi_query=True, parallel_attn=True, new_decoder_architecture=False),
+        # falcon-40b / 180b: grouped KV heads, two LNs per layer (ln_attn, ln_mlp)
+        dict(new_decoder_architecture=True, num_kv_heads=2),
+        # falcon-11B: grouped KV heads, one LN per layer, non-default rope_theta
+        dict(
+            new_decoder_architecture=True,
+            num_kv_heads=2,
+            num_ln_in_parallel_attn=1,
+            rope_theta=500042.0,
+        ),
+        # Multi-head attention, sequential attention + MLP, with biases
+        dict(multi_query=False, parallel_attn=False, new_decoder_architecture=False, bias=True),
+    ],
+)
+def test_falcon_native_hf_config(falcon_kwargs):
+    """falcon_config_to_gpt2_config must accept the native transformers FalconConfig, which is
+    what AutoConfig returns for the tiiuae/falcon-* checkpoints. Compare with the HF model on a
+    small random model.
+    """
+    from transformers import FalconConfig, FalconForCausalLM
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    falcon_kwargs = {"bias": False, **falcon_kwargs}
+    hf_config = FalconConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        **falcon_kwargs,
+    )
+    model_hf = FalconForCausalLM(hf_config).to(device=device, dtype=torch.float32).eval()
+    config = falcon_config_to_gpt2_config(hf_config)
+    config.use_flash_attn = False
+    config.fused_bias_fc = False
+    config.fused_mlp = False
+    config.fused_dropout_add_ln = False
+    config.residual_in_fp32 = True
+    model = GPTLMHeadModel(config, device=device, dtype=torch.float32).eval()
+    model.load_state_dict(remap_state_dict_hf_falcon(dict(model_hf.state_dict()), config))
+
+    input_ids = torch.randint(0, hf_config.vocab_size, (2, 64), device=device)
+    with torch.no_grad():
+        logits = model(input_ids).logits
+        logits_hf = model_hf(input_ids).logits
+    torch.testing.assert_close(logits, logits_hf, rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.parametrize("model_name", ["tiiuae/falcon-7b"])
 def test_falcon_optimized(model_name):
     """Check that our implementation (with all optimizations enabled) matches the
