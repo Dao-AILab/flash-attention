@@ -12,6 +12,7 @@ from flash_attn.cute.config import (
     config_kv_subtile_factor,
     select_bwd_config,
     select_bwd_fold,
+    sm120_bwd_smem_bytes,
     validate_bwd_config,
 )
 
@@ -120,6 +121,9 @@ def legacy_bwd_policy(inputs: BwdHeuristicInputs) -> dict:
             pack_factor=1,
             head_loop=False,
         )
+        # 64 x 64 tiles exceed SM120's 99 KB at hdim 256: tile_n halves until the tiles fit.
+        if (head_dim, head_dim_v) == (256, 256):
+            legacy.update(n=16, NdKV=1)
     elif arch // 10 == 9:
         legacy = legacy_sm90_tile(head_dim, head_dim_v, causal, local, sparse_q)
         # In this sweep only the explicit 64x64 sparse block needs a smaller tile.
@@ -329,6 +333,26 @@ def test_selection_matches_the_legacy_policy(device_arch):
             assert outcome(lambda: select_bwd_config(inputs)) == expected, inputs
         else:
             assert selected_settings(inputs, expected.keys()) == expected, inputs
+
+
+def test_sm120_bwd_tiles_fit_smem():
+    """SM120 keeps the 64 x 64 tiles wherever they fit in SMEM, else the largest KV tile that fits."""
+    for d, dv in itertools.product(range(8, 257, 8), repeat=2):
+        inputs = make_inputs(device_arch=120, head_dim=d, head_dim_v=dv)
+        config = select_bwd_config(inputs)
+
+        def smem(tile_n):
+            return sm120_bwd_smem_bytes(
+                inputs,
+                tile_m=config.tile_m,
+                tile_n=tile_n,
+                num_stages_Q=config.num_stages_Q,
+                num_stages_dO=config.num_stages_dO,
+            )
+
+        assert not config.V_in_regs, (d, dv)
+        assert smem(config.tile_n) <= 99 * 1024, (d, dv)
+        assert config.tile_n == 64 or smem(2 * config.tile_n) > 99 * 1024, (d, dv)
 
 
 _GQA8 = dict(num_heads=16, num_heads_kv=2, num_sms=148, max_seqlen_q=2048, max_seqlen_k=2048)
