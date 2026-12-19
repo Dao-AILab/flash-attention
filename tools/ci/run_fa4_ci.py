@@ -35,6 +35,7 @@ DEFAULT_TEST_TARGETS = (
     "tests/cute/test_flash_attn_varlen.py::test_backward_seqused_q_ignores_nan_padding",
     "tests/cute/test_fwd_config.py",
     "tests/cute/test_fwd_autotune.py",
+    "tests/cute/test_flash_attn_bwd_pack_gqa.py::test_bwd_pack_gqa_qdout_nan_neighbor",
 )
 
 

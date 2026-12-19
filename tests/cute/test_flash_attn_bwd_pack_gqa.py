@@ -29,6 +29,7 @@ from flash_attn.cute.interface import (
     flash_attn_func,
     flash_attn_varlen_func,
 )
+from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -63,7 +64,11 @@ FOLDS = {
         False,
         4,
     ),  # pack 4; the other sub-groups through the dK / dV postprocess
-    "pack_auto": (True, False, None),  # the chooser's pack (largest dividing, <= _BWD_MAX_PACK)
+    "pack_auto": (
+        True,
+        False,
+        None,
+    ),  # the chooser's pack (largest dividing, <= _BWD_MAX_PACK)
     "pack_loop": (True, True, 2),  # pack 2 and the other sub-groups looped in the CTA
     "loop": (False, True, None),  # unpacked, every query head a pass of the loop
 }
@@ -257,6 +262,72 @@ def test_bwd_pack_gqa_matches_unpacked(
         )
     if feature in ("none", "deterministic"):
         check_against_reference(got, q, k, v, dout, q_lens, k_lens, causal, dtype)
+
+
+@pytest.mark.parametrize(
+    "pack_factor,dtype,causal,head_dim_v",
+    [
+        pytest.param(4, torch.bfloat16, True, 128, id="bf16-pack4"),
+        pytest.param(2, torch.bfloat16, True, 128, id="bf16-pack2"),
+        pytest.param(4, torch.float16, True, 128, id="fp16-pack4"),
+        pytest.param(4, torch.bfloat16, False, 128, id="bf16-noncausal"),
+        pytest.param(4, torch.bfloat16, True, 120, id="bf16-v120"),
+    ],
+)
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR") == "1")
+def test_bwd_pack_gqa_qdout_nan_neighbor(
+    pack_factor, dtype, causal, head_dim_v, pack_gqa_env, selected_bwd_configs
+):
+    """Check packed Q/dO bounds against eager and with NaNs in the neighboring sequence."""
+    torch.manual_seed(SEED)
+    lengths = (65, 63, 65)
+    neighbor_start = sum(lengths[:2])
+    heads_q, heads_kv = HEADS["gqa8_2"]
+    options = dict(device="cuda", dtype=dtype, requires_grad=True)
+    q = torch.randn(sum(lengths), heads_q, 128, **options)
+    k = torch.randn(sum(lengths), heads_kv, 128, **options)
+    v = torch.randn(sum(lengths), heads_kv, head_dim_v, **options)
+    dout = torch.randn(sum(lengths), heads_q, head_dim_v, device=q.device, dtype=dtype)
+
+    def backward(q_in, dout_in):
+        result = run_fwd_bwd_layout(
+            "varlen",
+            q_in,
+            k,
+            v,
+            dout_in,
+            lengths,
+            lengths,
+            causal=causal,
+            pack=True,
+            head_loop=False,
+            pack_factor=pack_factor,
+            deterministic=True,
+        )
+        config = selected_bwd_configs[-1]
+        assert config.pack_factor == pack_factor and config.use_2cta_instrs
+        assert lengths[1] * config.pack_factor % config.tile_m != 0
+        return result
+
+    ref = backward(q, dout)
+    if not is_fake_mode():
+        check_against_reference(ref, q, k, v, dout, lengths, lengths, causal, dtype)
+    for poison in ("q", "do", "both"):
+        q_nan = q.detach().clone()
+        dout_nan = dout.clone()
+        if poison in ("q", "both"):
+            q_nan[neighbor_start:].fill_(float("nan"))
+        if poison in ("do", "both"):
+            dout_nan[neighbor_start:].fill_(float("nan"))
+        got = backward(q_nan.requires_grad_(), dout_nan)
+        if is_fake_mode():
+            continue
+        for name, actual, expected in zip(("dQ", "dK", "dV"), got[1:], ref[1:]):
+            actual = actual[:neighbor_start]
+            assert torch.isfinite(actual).all(), f"{poison}: {name} has NaN or Inf"
+            torch.testing.assert_close(
+                actual, expected[:neighbor_start], rtol=0, atol=0
+            )
 
 
 @pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
