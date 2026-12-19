@@ -48,6 +48,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int64, Int32, Uint32, Boolean, const_expr
 from cutlass.cute import FastDivmodDivisor
 import cutlass.pipeline as pipeline
+import flash_attn.cute.pipeline as pipeline_custom
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.utils import ClcDynamicPersistentTileScheduler
@@ -1183,8 +1184,8 @@ class FlashAttentionMLAForward1CtaSm100:
         )
 
         TmaUmma = pipeline.PipelineTmaUmma
-        AsyncUmma = pipeline.PipelineAsyncUmma
-        UmmaAsync = pipeline.PipelineUmmaAsync
+        AsyncUmma = pipeline_custom.PipelineAsyncUmma
+        UmmaAsync = pipeline_custom.PipelineUmmaAsync
         Async = pipeline.PipelineAsync
 
         def make_pipeline(cls, mbar_ptr, num_stages, producer, consumer, tx_count=None):

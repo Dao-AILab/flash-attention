@@ -42,6 +42,7 @@ from cutlass.utils.gemm.sm100 import (
     epilogue_tmem_copy_and_partition,
 )
 import cutlass.pipeline as pipeline
+import flash_attn.cute.pipeline as pipeline_custom
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
@@ -506,7 +507,7 @@ class dKGemmKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = pipeline_custom.PipelineUmmaAsync.create(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
