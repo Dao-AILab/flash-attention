@@ -38,6 +38,7 @@ class FlashAttentionForwardCombine:
         log_max_splits: int = 4,
         num_threads: int = 256,
         stages: int = 4,
+        skip_single_split: bool = False,
     ):
         """
         Forward combine kernel for split attention computation.
@@ -52,6 +53,8 @@ class FlashAttentionForwardCombine:
         :param num_threads: number of threads
         :param varlen: whether using variable length sequences
         :param stages: number of pipeline stages
+        :param skip_single_split: with num_splits_dynamic_ptr, skip rows with at most one split:
+            their producer wrote the final O and LSE itself (SwapAB decode)
         """
         self.dtype = dtype
         self.dtype_partial = dtype_partial
@@ -63,6 +66,7 @@ class FlashAttentionForwardCombine:
         self.num_threads = num_threads
         self.is_even_k = head_dim % k_block_size == 0
         self.stages = stages
+        self.skip_single_split = skip_single_split
 
     @staticmethod
     def can_implement(
@@ -437,9 +441,10 @@ class FlashAttentionForwardCombine:
             num_head = mO_partial.shape[3]
             max_idx = seqlen * num_head
 
-            # TODO: early exit for single split if dynamic — for now always merge so the
-            # num_splits_dynamic == 1 case still writes mO from mO_partial[0].
-            if (const_expr(num_splits_dynamic_ptr is None) or num_splits > 0) and (
+            # A row with one dynamic split is merged from mO_partial[0], unless skip_single_split
+            # says its producer already wrote the final O and LSE (as FA3's epilogue does).
+            min_splits = 1 if const_expr(self.skip_single_split) else 0
+            if (const_expr(num_splits_dynamic_ptr is None) or num_splits > min_splits) and (
                 const_expr(not varlen) or m_block * self.tile_m < max_idx
             ):
                 # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
