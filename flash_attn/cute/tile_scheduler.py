@@ -265,6 +265,11 @@ class TileSchedulerArguments(ParamsBase):
     # every batch's first splits launch before the excess splits, which exit at once. Cluster
     # shape (1, 1) only.
     split_major: cutlass.Constexpr[bool] = False
+    # SingleTileScheduler: launch heads as the fastest grid mode (grid = (num_head * cluster_m,
+    # num_block, num_batch)) to spread concurrent clusters across heads and reduce L2 dQaccum
+    # atomic contention in non-deterministic backward. Requires num_splits == 1 and num_block
+    # within the 65535 CUDA grid-Y limit.
+    head_major: cutlass.Constexpr[bool] = False
     # Backward GQA: each tile processes qhead_fold query heads in total (its packed heads
     # and, under the head loop, every sub-group of the KV head). Deterministic schedulers size
     # their L2 sections using the combined Q, dO, and dQaccum memory footprint of all
@@ -285,6 +290,7 @@ class SingleTileScheduler:
         use_cluster_idx: cutlass.Constexpr[bool] = False
         num_splits_dynamic_ptr: Optional[cute.Tensor] = None
         num_head_divmod: Optional[FastDivmodDivisorV2] = None  # split-major grid
+        head_major: cutlass.Constexpr[bool] = False
 
         @staticmethod
         def create(
@@ -301,6 +307,7 @@ class SingleTileScheduler:
                 args.use_cluster_idx,
                 args.num_splits_dynamic_ptr,
                 FastDivmodDivisorV2(args.num_head) if args.split_major else None,
+                args.head_major,
             )
 
     def __init__(self, params: Params, blk_coord: cute.Coord, *, loc=None, ip=None):
@@ -324,6 +331,12 @@ class SingleTileScheduler:
         assert not args.split_major or args.cluster_shape_mn == (1, 1), (
             "split_major folds the heads into grid X, which clusters span"
         )
+        assert not (args.head_major and (args.split_major or args.is_split_kv)), (
+            "head_major is incompatible with split_major and is_split_kv"
+        )
+        assert not args.head_major or args.cluster_shape_mn == (1, 1) or args.use_cluster_idx, (
+            "head_major with cluster_m > 1 requires use_cluster_idx=True"
+        )
         return SingleTileScheduler.Params.create(args, loc=loc, ip=ip)
 
     @staticmethod
@@ -346,6 +359,13 @@ class SingleTileScheduler:
     ) -> Tuple[Int32, Int32, Int32]:
         # TODO: this hard-codes the fact that we only use cluster = (1, 1) or (2, 1)
         assert params.cluster_shape_mn[1] == 1, "Only cluster_shape_mn[1] == 1 is supported"
+        if const_expr(params.head_major):
+            grid_x = (
+                params.num_head * params.cluster_shape_mn[0]
+                if const_expr(params.use_cluster_idx)
+                else params.num_head
+            )
+            return (grid_x, params.num_block, params.num_batch)
         if const_expr(params.use_cluster_idx):
             # Grid must have num_block * cluster_m physical blocks so that there are num_block clusters
             grid_x = params.num_block * params.cluster_shape_mn[0]
@@ -363,7 +383,10 @@ class SingleTileScheduler:
         )
 
     def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
-        block_idx, head_idx, batch_idx = self._blk_coord
+        if const_expr(self.params.head_major):
+            head_idx, block_idx, batch_idx = self._blk_coord
+        else:
+            block_idx, head_idx, batch_idx = self._blk_coord
         is_valid = self._is_first_block
         if const_expr(self.params.num_head_divmod is not None):
             # Grid (block * head, batch, split); see get_grid_shape.

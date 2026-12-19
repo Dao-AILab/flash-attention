@@ -158,3 +158,65 @@ def test_packed_scheduler_heads_are_kv_heads(qhead_per_kvhead, nheads_kv):
             assert bwd_kv_group_pos(query_head, kv_group=qhead_per_kvhead) == offset
             seen.add((token, query_head))
         assert len(seen) == pack_factor * 7
+
+
+@pytest.mark.parametrize("cta_group_size", [1, 2])
+@pytest.mark.parametrize("num_block,num_head,num_batch", [(5, 4, 1), (3, 4, 2), (1, 1, 1)])
+def test_single_tile_scheduler_head_major_bijection(
+    cta_group_size, num_block, num_head, num_batch
+):
+    """head_major swaps grid X and Y so heads vary fastest while preserving a bijection onto
+    all (work_n, head_idx, batch_idx) tiles for both 1-CTA and 2-CTA clusters."""
+    from flash_attn.cute.tile_scheduler import SingleTileScheduler, TileSchedulerArguments
+
+    # Validation guard: head_major rejects split_major / is_split_kv / 2-CTA without cluster_idx.
+    base_kw = dict(
+        num_block=num_block,
+        num_head=num_head,
+        num_batch=num_batch,
+        num_splits=1,
+        seqlen_k=num_block * 128 * cta_group_size,
+        headdim=128,
+        headdim_v=128,
+        total_q=num_block * 128 * cta_group_size * num_batch,
+        tile_shape_mn=(128, 128),
+        cluster_shape_mn=(cta_group_size, 1),
+        use_cluster_idx=cta_group_size > 1,
+        head_major=True,
+    )
+    with pytest.raises(AssertionError):
+        SingleTileScheduler.to_underlying_arguments(
+            TileSchedulerArguments(**{**base_kw, "is_split_kv": True})
+        )
+    if cta_group_size > 1:
+        with pytest.raises(AssertionError):
+            SingleTileScheduler.to_underlying_arguments(
+                TileSchedulerArguments(**{**base_kw, "use_cluster_idx": False})
+            )
+
+    params = SingleTileScheduler.Params(
+        num_block=num_block,
+        num_head=num_head,
+        num_batch=num_batch,
+        num_splits=1,
+        num_splits_divmod=None,
+        is_split_kv=False,
+        cluster_shape_mn=(cta_group_size, 1),
+        use_cluster_idx=cta_group_size > 1,
+        head_major=True,
+    )
+    grid = SingleTileScheduler.get_grid_shape(params)
+    assert grid == (num_head * cta_group_size, num_block, num_batch)
+
+    seen = set()
+    for gx in range(grid[0]):
+        cx = gx // cta_group_size if cta_group_size > 1 else gx
+        for gy in range(grid[1]):
+            for gz in range(grid[2]):
+                sched = SingleTileScheduler(params, (cx, gy, gz))
+                work = sched.initial_work_tile_info()
+                assert work.is_valid_tile
+                block_idx, head_idx, batch_idx, split_idx = work.tile_idx
+                assert int(split_idx) == 0
+                seen.add((int(block_idx), int(head_idx), int(batch_idx)))
+    assert seen == set(itertools.product(range(num_block), range(num_head), range(num_batch)))
