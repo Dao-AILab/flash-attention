@@ -149,6 +149,7 @@ class FlashAttentionBackwardPostprocess:
         hdim_multiple_of: int = 32,
         accum_order: Optional[AccumTileOrder] = None,
         pack_factor: int = 1,
+        dqaccum_dtype: Type[cutlass.Numeric] = Float32,
     ):
         """
         :param head_dim: head dimension
@@ -163,11 +164,16 @@ class FlashAttentionBackwardPostprocess:
             a KV head and dQ is written through a matching view, no unpack pass.
         """
         self.dtype = dtype
+        self.dqaccum_dtype = dqaccum_dtype
         self.tile_m = tile_m
         self.pack_factor = pack_factor
         assert arch // 10 in [8, 9, 10, 11, 12], (
             "Only Ampere (8.x), Hopper (9.x), and Blackwell (10.x, 11.x, 12.x) are supported"
         )
+        if dqaccum_dtype != Float32:
+            assert arch // 10 in [10, 11], (
+                "Float16 dQaccum postprocess is supported on SM100/SM110"
+            )
         self.arch = arch
         self.tile_hdim = int(math.ceil(head_dim / hdim_multiple_of) * hdim_multiple_of)
         self.check_hdim_oob = head_dim != self.tile_hdim
@@ -300,7 +306,7 @@ class FlashAttentionBackwardPostprocess:
         self.g2r_tiled_copy_dQaccum = None
         self.r2s_tiled_copy_dQ = None
         if const_expr(self.arch // 10 in [10, 11] and not self.use_2cta_instrs):
-            vec = universal_copy_bits // Float32.width
+            vec = 4  # TMEM_FRAG_1CTA stores 4-column vectors per row
             num_vec = self.tile_m * self.tile_hdim // (vec * self.num_threads)
             physical_tv = cute.make_layout(
                 (self.num_threads, (vec, num_vec)), stride=(vec, (1, vec * self.num_threads))
@@ -311,7 +317,9 @@ class FlashAttentionBackwardPostprocess:
             tiler_mn = (self.tile_m, self.tile_hdim)
             self.g2r_tiled_copy_dQaccum = cute.make_tiled_copy(
                 cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=universal_copy_bits
+                    cute.nvgpu.CopyUniversalOp(),
+                    self.dqaccum_dtype,
+                    num_bits_per_copy=vec * self.dqaccum_dtype.width,
                 ),
                 layout_tv=layout_tv,
                 tiler_mn=tiler_mn,
@@ -393,8 +401,10 @@ class FlashAttentionBackwardPostprocess:
         if const_expr(mdQ.element_type not in [cutlass.Float16, cutlass.BFloat16]):
             raise TypeError("Only Float16 or BFloat16 is supported")
         if const_expr(mdQaccum is not None):
-            if const_expr(mdQaccum.element_type not in [cutlass.Float32]):
-                raise TypeError("dQaccum tensor must be Float32")
+            if const_expr(mdQaccum.element_type not in [cutlass.Float32, cutlass.Float16]):
+                raise TypeError("dQaccum tensor must be Float32 or Float16")
+            if const_expr(mdQaccum.element_type != self.dqaccum_dtype):
+                raise TypeError("dQaccum tensor dtype must match dqaccum_dtype")
         if const_expr(sink_tensors is not None):
             mdPsum, mLSE, mLearnableSink, mdSink = sink_tensors
             if const_expr(
@@ -667,26 +677,27 @@ class FlashAttentionBackwardPostprocess:
                 tdQsdQ_r2s = thr_tmem_ld.partition_D(thr_mma_dsk.partition_C(sdQ))
                 tdQrdQ_r2s = cute.make_rmem_tensor(tdQsdQ_r2s.shape, self.dtype)
 
-                # G -> R: thread tidx reads row tidx, 4 consecutive columns (16B) per load.
-                # Per warp, each load covers 32 consecutive rows = 512 contiguous bytes.
+                # G -> R: thread tidx reads row tidx, 4 consecutive columns per load.
                 gdQaccum_mn = cute.make_tensor(gdQaccum.iterator, self._dQaccum_tile_layout())
                 g2r_tiled_copy = cute.make_tiled_copy_tv(
                     cute.make_copy_atom(
-                        cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128
+                        cute.nvgpu.CopyUniversalOp(),
+                        self.dqaccum_dtype,
+                        num_bits_per_copy=4 * self.dqaccum_dtype.width,
                     ),
                     cute.make_layout((num_reduce_threads, 1)),
-                    cute.make_layout((1, 128 // Float32.width)),
+                    cute.make_layout((1, 4)),
                 )
                 g2r_thr_copy = g2r_tiled_copy.get_slice(tidx)
                 tdQgdQaccum = g2r_thr_copy.partition_S(gdQaccum_mn)
-                tdQrdQaccum = cute.make_rmem_tensor(tdQgdQaccum.shape, Float32)
+                tdQrdQaccum = cute.make_rmem_tensor(tdQgdQaccum.shape, self.dqaccum_dtype)
                 cute.copy(g2r_thr_copy, tdQgdQaccum, tdQrdQaccum)
 
                 # Both register tensors are compact with slot k <-> column k of row tidx
                 tdQrdQaccum_r2s = cute.make_tensor(
                     tdQrdQaccum.iterator, cute.make_layout(tdQrdQ_r2s.shape)
                 )
-                tdQrdQ_r2s.store((tdQrdQaccum_r2s.load() * scale).to(self.dtype))
+                tdQrdQ_r2s.store((tdQrdQaccum_r2s.load().to(Float32) * scale).to(self.dtype))
 
                 # R -> S
                 cute.copy(
@@ -703,10 +714,10 @@ class FlashAttentionBackwardPostprocess:
                 gdQaccum_mn = cute.make_tensor(gdQaccum.iterator, self._dQaccum_tile_layout())
                 g2r_thr_copy = g2r_tiled_copy_dQaccum.get_slice(tidx)
                 tdQgdQaccum = g2r_thr_copy.partition_S(gdQaccum_mn)
-                tdQrdQaccum = cute.make_fragment_like(tdQgdQaccum, Float32)
+                tdQrdQaccum = cute.make_fragment_like(tdQgdQaccum, self.dqaccum_dtype)
                 cute.copy(g2r_tiled_copy_dQaccum, tdQgdQaccum, tdQrdQaccum)
                 rdQ = cute.make_fragment_like(tdQrdQaccum, self.dtype)
-                rdQ.store((tdQrdQaccum.load() * scale).to(self.dtype))
+                rdQ.store((tdQrdQaccum.load().to(Float32) * scale).to(self.dtype))
                 r2s_thr_copy = r2s_tiled_copy_dQ.get_slice(tidx)
                 cdQ = cute.make_identity_tensor((self.tile_m, self.tile_hdim))
                 tdQsdQ_r2s = r2s_thr_copy.partition_D(sdQ)
