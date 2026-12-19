@@ -27,6 +27,34 @@ def test_gpt2_state_dict(model_name):
         assert state_dict[k].shape == pretrained_state_dict[k].shape
 
 
+@pytest.mark.parametrize("norm_head", [False, True])
+@pytest.mark.parametrize("with_inference_params", [False, True])
+def test_gpt_lm_head_without_fused_dense(monkeypatch, norm_head, with_inference_params):
+    """GPTLMHeadModel with a plain nn.Linear lm_head must not need fused_dense_lib:
+    flash_attn.models.gpt sets ColumnParallelLinear = None when it is not installed.
+    """
+    import flash_attn.models.gpt as gpt_module
+
+    monkeypatch.setattr(gpt_module, "ColumnParallelLinear", None)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    config = GPT2Config(n_embd=64, n_head=4, n_layer=2, vocab_size=128, n_positions=64)
+    config.norm_head = norm_head
+    model = GPTLMHeadModel(config, device=device, dtype=torch.float32).eval()
+    input_ids = torch.randint(0, config.vocab_size, (2, 16), device=device)
+    inference_params = (
+        InferenceParams(max_seqlen=32, max_batch_size=2) if with_inference_params else None
+    )
+    with torch.no_grad():
+        logits = model(input_ids, inference_params=inference_params).logits
+        hidden_states = model.transformer(input_ids)
+        weight = model.lm_head.weight
+        if norm_head:
+            weight = torch.nn.functional.normalize(weight)
+        logits_ref = torch.nn.functional.linear(hidden_states, weight, model.lm_head.bias)
+    torch.testing.assert_close(logits, logits_ref)
+
+
 @pytest.mark.parametrize("model_name", ["gpt2", "gpt2-medium"])
 # @pytest.mark.parametrize('model_name', ["gpt2"])
 def test_gpt2_non_optimized(model_name):
