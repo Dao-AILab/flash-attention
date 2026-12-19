@@ -26,7 +26,7 @@ Usage:
     # Compare old vs new configs
     python benchmarks/bench_sm90.py --compare-configs
 
-    # Sweep backward optimizations (V_in_regs, mma_dkv_is_rs, pipeline sharing)
+    # Sweep backward optimizations (V_in_regs, mma_dkv_is_rs, pipeline sharing, tile_m)
     python benchmarks/bench_sm90.py --sweep-bwd-opts --hdim 64,128
 
     # Causal only, more reps and warmup
@@ -34,10 +34,12 @@ Usage:
 """
 import argparse
 import time
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
-from flash_attn.cute.interface import _flash_attn_fwd, _flash_attn_bwd
+from flash_attn.cute.config import BwdHeuristicInputs, select_bwd_config, validate_bwd_config
+from flash_attn.cute.interface import _flash_attn_fwd, _flash_attn_bwd, _get_device_arch
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -151,8 +153,11 @@ def bench_fwd(batch, seqlen, nheads, hdim, causal, tile_m=None, tile_n=None,
     return ms, tflops, max_diff
 
 
-def bench_bwd(batch, seqlen, nheads, hdim, causal, warmup=5, rep=30, hdim_v=None, **bwd_kwargs):
-    """Benchmark backward pass. Returns (ms, tflops, None_or_error)."""
+def bench_bwd(batch, seqlen, nheads, hdim, causal, warmup=5, rep=30, hdim_v=None, config=None):
+    """Benchmark backward pass. Returns (ms, tflops, None_or_error).
+
+    config: explicit BwdConfig, or None for the one select_bwd_config picks.
+    """
     if hdim_v is None:
         hdim_v = hdim
     q = torch.randn(batch, seqlen, nheads, hdim, device="cuda", dtype=torch.bfloat16)
@@ -168,7 +173,7 @@ def bench_bwd(batch, seqlen, nheads, hdim, causal, warmup=5, rep=30, hdim_v=None
 
     def fn():
         _flash_attn_bwd(q, k, v, out, dout, lse, softmax_scale=softmax_scale,
-                         causal=causal, **bwd_kwargs)
+                         causal=causal, config=config)
 
     try:
         fn()  # compile
@@ -254,79 +259,85 @@ COMPARE_CONFIGS = [
 ]
 
 
-def _get_default_bwd_config(headdim, causal=False):
-    """Default SM90 backward config for a given headdim."""
-    if headdim <= 128:
-        return dict(
-            m_block_size=64 if causal else 80,
-            n_block_size=128,
-            num_stages_Q=2,
-            num_stages_dO=2,
-            SdP_swapAB=True,
-            dKV_swapAB=False,
-            dQ_swapAB=not causal,
-            AtomLayoutMSdP=1,
-            AtomLayoutNdKV=2,
-            AtomLayoutMdQ=1,
-            num_threads=384,
-        )
-    elif headdim <= 192:
-        return dict(
-            m_block_size=64,
-            n_block_size=96,
-            num_stages_Q=1,
-            num_stages_dO=1,
-            SdP_swapAB=False,
-            dKV_swapAB=True,
-            dQ_swapAB=True,
-            AtomLayoutMSdP=1,
-            AtomLayoutNdKV=1,
-            AtomLayoutMdQ=1,
-            num_threads=512,
-        )
-    else:
-        return dict(
-            m_block_size=64,
-            n_block_size=64,
-            num_stages_Q=1,
-            num_stages_dO=1,
-            SdP_swapAB=False,
-            dKV_swapAB=False,
-            dQ_swapAB=False,
-            AtomLayoutMSdP=1,
-            AtomLayoutNdKV=1,
-            AtomLayoutMdQ=1,
-            num_threads=384,
-        )
+def _selected_bwd_config(nheads, hdim, hdim_v, causal):
+    """The BwdConfig _flash_attn_bwd selects for bench_bwd's inputs, and what it selected from."""
+    inputs = BwdHeuristicInputs(
+        device_arch=_get_device_arch(), head_dim=hdim, head_dim_v=hdim_v,
+        num_heads=nheads, num_heads_kv=nheads, dtype=str(torch.bfloat16), causal=causal,
+    )
+    return select_bwd_config(inputs), inputs
 
 
-# Maps optimization name -> function(headdim, causal) -> dict[label, kwargs] or None
+def _is_valid_bwd_config(config, inputs):
+    try:
+        validate_bwd_config(config, inputs)
+    except ValueError:
+        return False
+    return True
+
+
+def _mma_dkv_is_rs_configs(selected, inputs):
+    # mma_dkv_is_rs needs AtomLayoutNdKV == num_wg. Without it the dV MMA reads P from smem,
+    # and the extra sP buffer may only fit with a single PdS stage.
+    baseline, label = replace(selected, AtomLayoutNdKV=1), "AtomLayoutNdKV=1"
+    if not _is_valid_bwd_config(baseline, inputs):
+        baseline, label = replace(baseline, num_stages_PdS=1), f"{label}, PdS_stage=1"
+    return {
+        f"baseline ({label})": baseline,
+        f"optimized (AtomLayoutNdKV={selected.num_wg})": replace(
+            selected, AtomLayoutNdKV=selected.num_wg
+        ),
+    }
+
+
+def _tile_m_configs(selected, inputs):
+    configs = {}
+    for tile_m in sorted({64, 80, selected.tile_m}):
+        # validate_bwd_config accepts tile_m=80 at hdim 64, but compiling its dQ postprocess
+        # aborts the process. 80 is the hdim 128 tile.
+        if tile_m == 80 and inputs.head_dim <= 96:
+            continue
+        # dQ_swapAB as in select_sm90_bwd_tile (tile_m is not a multiple of 64), else whichever
+        # orientation the dQ WGMMA can tile.
+        candidates = [selected] if tile_m == selected.tile_m else [
+            replace(selected, tile_m=tile_m, dQ_swapAB=dQ_swapAB)
+            for dQ_swapAB in (tile_m % 64 != 0, tile_m % 64 == 0)
+        ]
+        config = next((c for c in candidates if _is_valid_bwd_config(c, inputs)), None)
+        if config is not None:
+            configs[f"tile_m={tile_m} (dQ_swapAB={config.dQ_swapAB})"] = config
+    return configs
+
+
+# Maps optimization name -> function(selected, inputs) -> dict[label, BwdConfig]. The legacy
+# tile / stage / MMA-layout arguments of _flash_attn_bwd are ignored, so every variant is the
+# selected BwdConfig with fields replaced. Variants that fail validate_bwd_config are dropped.
 BWD_OPT_CONFIGS = {
-    "V_in_regs": lambda hdim, causal: (
-        None if hdim > 128 else {
-            "baseline (V_in_regs=False)": {**_get_default_bwd_config(hdim, causal), "V_in_regs": False},
-            "optimized (V_in_regs=True)": {**_get_default_bwd_config(hdim, causal), "V_in_regs": True},
-        }
-    ),
-    "mma_dkv_is_rs": lambda hdim, causal: (
-        None if hdim > 128 else {
-            "baseline (AtomLayoutNdKV=1)": {**_get_default_bwd_config(hdim, causal), "AtomLayoutNdKV": 1},
-            "optimized (AtomLayoutNdKV=2)": {**_get_default_bwd_config(hdim, causal), "AtomLayoutNdKV": 2},
-        }
-    ),
-    "Q_dO_pipeline_sharing": lambda hdim, causal: (
-        None if hdim > 128 else {
-            "baseline (dO_stage=1, separate)": {**_get_default_bwd_config(hdim, causal), "num_stages_dO": 1},
-            "optimized (dO_stage=2, shared)": {**_get_default_bwd_config(hdim, causal), "num_stages_dO": 2},
-        }
-    ),
-    "tile_m": lambda hdim, causal: (
-        None if hdim > 128 or causal else {
-            "tile_m=64": {**_get_default_bwd_config(hdim, causal), "m_block_size": 64},
-            "tile_m=80": {**_get_default_bwd_config(hdim, causal), "m_block_size": 80},
-        }
-    ),
+    "V_in_regs": lambda selected, inputs: {
+        "baseline (V_in_regs=False)": replace(selected, V_in_regs=False),
+        "optimized (V_in_regs=True)": replace(selected, V_in_regs=True),
+    },
+    "mma_dkv_is_rs": _mma_dkv_is_rs_configs,
+    "Q_dO_pipeline_sharing": lambda selected, inputs: {
+        "baseline (dO_stage=1, separate)": replace(selected, num_stages_dO=1),
+        f"optimized (dO_stage={selected.num_stages_Q}, shared)": replace(
+            selected, num_stages_dO=selected.num_stages_Q
+        ),
+    },
+    "tile_m": lambda selected, inputs: None if inputs.causal else _tile_m_configs(selected, inputs),
 }
+
+
+def get_bwd_opt_configs(opt_name, nheads, hdim, hdim_v, causal):
+    """Valid, distinct BwdConfig variants of one optimization; None with nothing to compare."""
+    if hdim > 128:
+        return None
+    selected, inputs = _selected_bwd_config(nheads, hdim, hdim_v, causal)
+    configs = {}
+    for label, config in (BWD_OPT_CONFIGS[opt_name](selected, inputs) or {}).items():
+        if _is_valid_bwd_config(config, inputs) and config not in configs.values():
+            configs[label] = config
+    return configs if len(configs) > 1 else None
 
 
 # ── Run modes ─────────────────────────────────────────────────────────────
@@ -453,13 +464,14 @@ def run_sweep_bwd_opts(args):
     """Sweep backward kernel optimizations (V_in_regs, mma_dkv_is_rs, etc.)."""
     seqlens = args.seqlen
 
-    for opt_name, get_configs_fn in BWD_OPT_CONFIGS.items():
+    for opt_name in BWD_OPT_CONFIGS:
         for causal in get_causals(args):
             c_str = "causal" if causal else "non-causal"
             has_any = False
 
             for hdim, hdim_v in args.hdim:
-                configs = get_configs_fn(hdim, causal)
+                nheads = nheads_for_hdim(hdim)
+                configs = get_bwd_opt_configs(opt_name, nheads, hdim, hdim_v, causal)
                 if configs is None:
                     continue
                 if not has_any:
@@ -468,16 +480,15 @@ def run_sweep_bwd_opts(args):
                     print(f"{'=' * 70}")
                     has_any = True
 
-                nheads = nheads_for_hdim(hdim)
                 print(f"\n  hdim={hdim}:")
                 for sl in seqlens:
                     batch = auto_batch(sl, args.batch)
                     f = bwd_flops(batch, nheads, sl, hdim, causal, hdim_v=hdim_v)
                     if len(seqlens) > 1:
                         print(f"    seqlen={sl}, batch={batch}:")
-                    for label, kwargs in configs.items():
+                    for label, config in configs.items():
                         ms, tflops, err = bench_bwd(batch, sl, nheads, hdim, causal,
-                                                     warmup=args.warmup, rep=args.rep, hdim_v=hdim_v, **kwargs)
+                                                     warmup=args.warmup, rep=args.rep, hdim_v=hdim_v, config=config)
                         if ms is not None:
                             print(f"    {label:40s}: {ms:6.2f} ms  ({tflops:6.1f} TFLOPS)")
                         else:
