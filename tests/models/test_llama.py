@@ -79,6 +79,43 @@ def test_inv_remap_state_dict_hf_llama(model_name):
         torch.testing.assert_close(state_dict_recover[key], state_dict[key])
 
 
+@pytest.mark.parametrize("rope_theta", [10000.0, 500000.0, 1000000.0])
+def test_llama_hf_config_rope_theta(rope_theta):
+    """llama_config_to_gpt2_config must keep the rotary base (rope_theta) of a Hugging Face
+    LlamaConfig, e.g. 500000 for Llama 3 and 1000000 for CodeLlama. Check it end to end against
+    the HF implementation with a small randomly initialized model.
+    """
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    llama_config = LlamaConfig(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        rope_theta=rope_theta,
+    )
+    config = llama_config_to_gpt2_config(llama_config)
+    assert config.rotary_emb_base == rope_theta
+    config.use_flash_attn = False
+    config.fused_bias_fc = False
+    config.fused_mlp = False
+    config.fused_dropout_add_ln = False
+    config.residual_in_fp32 = True
+
+    model_hf = LlamaForCausalLM(llama_config).to(device=device, dtype=torch.float32).eval()
+    model = GPTLMHeadModel(config, device=device, dtype=torch.float32).eval()
+    model.load_state_dict(remap_state_dict_hf_llama(dict(model_hf.state_dict()), config))
+    assert model.transformer.layers[0].mixer.rotary_emb.base == rope_theta
+
+    input_ids = torch.randint(0, config.vocab_size, (2, 128), device=device)
+    with torch.no_grad():
+        logits = model(input_ids).logits
+        logits_hf = model_hf(input_ids).logits
+    torch.testing.assert_close(logits, logits_hf, rtol=1e-4, atol=1e-4)
+
+
 # TinyLlama-1.1B is to test MQA
 @pytest.mark.parametrize(
     "model_name",
