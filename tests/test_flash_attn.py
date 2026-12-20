@@ -3089,3 +3089,96 @@ def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
     assert torch.equal(out_kv, torch.zeros_like(q_kv))
     assert torch.isinf(lse_kv).all()
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+def test_flash_attn_short_q_fwd(causal, d, dtype):
+    # Exercises the 1-split split-KV forward path (kBlockM = 64) at high occupancy
+    # (num_splits_heuristic == 1, multi-block uneven K) across dense, kvcache, and varlen.
+    torch.random.manual_seed(0)
+    device = "cuda"
+    batch_size, nheads, seqlen_k = 64, 8, 300
+
+    for seqlen_q in (1, 64, 65):
+        q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        out = flash_attn_func(q, k, v, causal=causal)
+        out_ref, _ = attention_ref(q, k, v, causal=causal)
+        out_pt, _ = attention_ref(q, k, v, causal=causal, upcast=False, reorder_ops=True)
+        assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item() + 1e-5
+        g = torch.randn_like(out)
+        for got, ref, pt in zip(
+            torch.autograd.grad(out, (q, k, v), g),
+            torch.autograd.grad(out_ref, (q, k, v), g),
+            torch.autograd.grad(out_pt, (q, k, v), g),
+        ):
+            assert (got - ref).abs().max().item() <= 3 * (pt - ref).abs().max().item() + 1e-5
+        out_kv = flash_attn_with_kvcache(q.detach(), k.detach(), v.detach(), causal=causal)
+        assert (out_kv - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item() + 1e-5
+
+    # Varlen mixed lengths (avg_q <= 64, max_seqlen_q = 192), including empty-K, empty-Q, and backward.
+    seqlens_q = [192, 0, 24, 64, 15, 33, 48, 8]
+    seqlens_k = [192, 32, 0, 64, 300, 33, 96, 16]
+    cu_q = F.pad(torch.tensor(seqlens_q, device=device).cumsum(0), (1, 0)).to(torch.int32)
+    cu_k = F.pad(torch.tensor(seqlens_k, device=device).cumsum(0), (1, 0)).to(torch.int32)
+    qv = torch.randn(sum(seqlens_q), nheads, d, device=device, dtype=dtype, requires_grad=True)
+    kv = torch.randn(sum(seqlens_k), nheads, d, device=device, dtype=dtype, requires_grad=True)
+    vv = torch.randn_like(kv, requires_grad=True)
+    out_v, lse_v, _ = flash_attn_varlen_func(
+        qv, kv, vv, cu_q, cu_k, max(seqlens_q), max(seqlens_k), causal=causal, return_attn_probs=True
+    )
+    gv = torch.randn_like(out_v)
+    dqv, dkv, dvv = torch.autograd.grad(out_v, (qv, kv, vv), gv)
+    for i, (sq, sk) in enumerate(zip(seqlens_q, seqlens_k)):
+        qs, qe, ks, ke = int(cu_q[i]), int(cu_q[i + 1]), int(cu_k[i]), int(cu_k[i + 1])
+        if sq == 0:
+            assert torch.equal(dkv[ks:ke], torch.zeros_like(dkv[ks:ke]))
+            assert torch.equal(dvv[ks:ke], torch.zeros_like(dvv[ks:ke]))
+        elif sk == 0:
+            assert torch.equal(out_v[qs:qe], torch.zeros_like(out_v[qs:qe]))
+            assert torch.isinf(lse_v[:, qs:qe]).all() and (lse_v[:, qs:qe] > 0).all()
+            assert torch.equal(dqv[qs:qe], torch.zeros_like(dqv[qs:qe]))
+        else:
+            qi = qv[qs:qe].detach().unsqueeze(0).requires_grad_()
+            ki = kv[ks:ke].detach().unsqueeze(0).requires_grad_()
+            vi = vv[ks:ke].detach().unsqueeze(0).requires_grad_()
+            gi = gv[qs:qe].unsqueeze(0)
+            o_ref, _ = attention_ref(qi, ki, vi, causal=causal)
+            o_pt, _ = attention_ref(qi, ki, vi, causal=causal, upcast=False, reorder_ops=True)
+            assert (out_v[qs:qe].unsqueeze(0) - o_ref).abs().max().item() <= 2 * (o_pt - o_ref).abs().max().item() + 1e-5
+            for got, ref, pt in zip(
+                (dqv[qs:qe].unsqueeze(0), dkv[ks:ke].unsqueeze(0), dvv[ks:ke].unsqueeze(0)),
+                torch.autograd.grad(o_ref, (qi, ki, vi), gi),
+                torch.autograd.grad(o_pt, (qi, ki, vi), gi),
+            ):
+                assert (got - ref).abs().max().item() <= 3 * (pt - ref).abs().max().item() + 1e-5
+
+    # Varlen GQA max_seqlen_q == 1 with num_splits == 1 (seqlenq_ngroups_swapped LSE layout exclusion).
+    if not causal:
+        seqlens_k1 = [64, 32, 0, 48, 16, 64, 24, 8]
+        cu_q1 = torch.arange(0, len(seqlens_k1) + 1, device=device, dtype=torch.int32)
+        cu_k1 = F.pad(torch.tensor(seqlens_k1, device=device).cumsum(0), (1, 0)).to(torch.int32)
+        q1 = torch.randn(len(seqlens_k1), nheads, d, device=device, dtype=dtype)
+        k1 = torch.randn(sum(seqlens_k1), 2, d, device=device, dtype=dtype)
+        v1 = torch.randn_like(k1)
+        out1, lse1, _ = flash_attn_varlen_func(
+            q1, k1, v1, cu_q1, cu_k1, 1, max(seqlens_k1), return_attn_probs=True
+        )
+        for i, sk in enumerate(seqlens_k1):
+            ks, ke = int(cu_k1[i]), int(cu_k1[i + 1])
+            if sk == 0:
+                assert torch.equal(out1[i], torch.zeros_like(out1[i]))
+                assert torch.isinf(lse1[:, i]).all() and (lse1[:, i] > 0).all()
+            else:
+                k_rep = k1[ks:ke].repeat_interleave(nheads // 2, dim=1).unsqueeze(0)
+                v_rep = v1[ks:ke].repeat_interleave(nheads // 2, dim=1).unsqueeze(0)
+                o_ref, _ = attention_ref(q1[i : i + 1].unsqueeze(0), k_rep, v_rep)
+                o_pt, _ = attention_ref(q1[i : i + 1].unsqueeze(0), k_rep, v_rep, upcast=False, reorder_ops=True)
+                assert (out1[i : i + 1].unsqueeze(0) - o_ref).abs().max().item() <= 2 * (o_pt - o_ref).abs().max().item() + 1e-5
+                lse_ref = torch.logsumexp(
+                    torch.einsum("hd,shd->hs", q1[i].float(), k_rep[0].float()) * (d ** -0.5), dim=-1
+                )
+                assert (lse1[:, i] - lse_ref).abs().max().item() < 1e-2
