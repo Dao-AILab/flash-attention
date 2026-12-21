@@ -11,18 +11,28 @@ from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="SM100 mixed-length packed backward",
 )
-@pytest.mark.parametrize("slots", [64, 259])
+@pytest.mark.parametrize(
+    "slots,min_seqlen_k", [(64, 1), (259, 1), (32, 0), (64, None), (64, "device")]
+)
 @maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
-def test_mixed_varlen_backward_replay(slots):
+def test_mixed_varlen_backward_replay(slots, min_seqlen_k):
     from unittest.mock import patch
     import flash_attn.cute.interface as fa
 
-    # Same storage, different ownership on every replay. Exercise both empty queues.
-    layouts = [
-        [0, 1, 127, 128, 129, 255, 256, 257, 383] + [128] * 20,
-        [128] * 32,
-        [0, 256] * 16,
-    ]
+    # A single captured graph must respect the same lower bound on every replay.
+    if min_seqlen_k:
+        boundary = [1, 127, 128, 129, 255, 256, 257, 383]
+        mixed = boundary + _even_lengths(4096 - sum(boundary), slots - len(boundary))
+        layouts = [mixed, _even_lengths(4096, slots), mixed[::-1]]
+        expected_configs = [True, False]
+        if min_seqlen_k == "device":
+            # Reading a device hint on the host would also break graph capture.
+            min_seqlen_k = torch.tensor(1, device="cuda", dtype=torch.int32)
+            expected_configs = [False]
+    else:
+        # Empty slots make the average at most 128 even with only long documents.
+        layouts = [[256] * 16, [0, 256] * 16, [128] * 32, [64, 192] * 16]
+        expected_configs = [False]
     assert all(sum(lengths) == 4096 for lengths in layouts)
     torch.manual_seed(382)
     cu = _padded_cu_seqlens(layouts[0], slots)
@@ -34,7 +44,7 @@ def test_mixed_varlen_backward_replay(slots):
         inputs = [x.detach().requires_grad_() for x in (q, k, v)]
         out, _ = flash_attn_varlen_func(
             *inputs, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=384,
-            max_seqlen_k=384, causal=True, deterministic=True,
+            max_seqlen_k=384, min_seqlen_k=min_seqlen_k, causal=True, deterministic=True,
         )
         return torch.autograd.grad(out, inputs, dout)
 
@@ -43,7 +53,7 @@ def test_mixed_varlen_backward_replay(slots):
     with patch.object(fa.utils, "_mixed_varlen_bwd_enabled", return_value=True):
         with patch.object(fa, "select_bwd_config", wraps=fa.select_bwd_config) as choose:
             step()
-        assert [call.args[0].disable_2cta for call in choose.call_args_list] == [True, False]
+        assert [call.args[0].disable_2cta for call in choose.call_args_list] == expected_configs
         if is_fake_mode():
             return
         graph = torch.cuda.CUDAGraph()
@@ -59,6 +69,11 @@ def test_mixed_varlen_backward_replay(slots):
         for x, y in zip(actual, expected):
             assert torch.isfinite(x).all()
             assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+
+def _even_lengths(total, slots):
+    length, remainder = divmod(total, slots)
+    return [length + 1] * remainder + [length] * (slots - remainder)
 
 
 def _padded_cu_seqlens(lengths, capacity):

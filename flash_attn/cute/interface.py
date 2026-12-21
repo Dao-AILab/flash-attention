@@ -1951,6 +1951,7 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    min_seqlen_k: Optional[int] = None,
     _mixed_group: int = 0,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
@@ -2052,6 +2053,9 @@ def _flash_attn_bwd(
         and seqused_q is None and seqused_k is None
         and type(max_seqlen_q) is int and type(max_seqlen_k) is int
         and 128 < max_seqlen_q == max_seqlen_k <= 1024
+        # Empty slots lower the average even when all real documents are long.
+        # Shared Q/K offsets let a host-side KV lower bound rule out empty slots.
+        and type(min_seqlen_k) is int and 0 < min_seqlen_k <= 128
         and 4096 <= total_q == total_k <= 128 * batch_size
         and mask_mod is None and score_mod is None and score_mod_bwd is None
         and not softcap and learnable_sink is None and dlse is None
@@ -3713,6 +3717,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 seqused_k=seqused_k,
                 max_seqlen_q=ctx.max_seqlen_q,
                 max_seqlen_k=ctx.max_seqlen_k,
+                min_seqlen_k=ctx.min_seqlen_k,
                 deterministic=ctx.deterministic,
                 score_mod=ctx.score_mod,
                 score_mod_bwd=ctx.score_mod_bwd,
@@ -3923,6 +3928,10 @@ def flash_attn_varlen_func(
 
     min_seqlen_k: for varlen, specifies the minimum kv sequence length for any batch.
         Used with gather_kv_indices to determine if we need oob masking.
+        With FLASH_ATTENTION_MIXED_VARLEN_BWD=1, SM100 packed self-attention
+        backward requires a positive Python int lower bound to consider splitting
+        short and long documents. Pass 1 if every slot is nonempty. Omit it or
+        pass 0 if any CUDA graph replay can contain empty slots.
 
     scheduler_metadata: optional tensors used by certain tile schedulers, for optimization
         and functionality. computed in get_scheduler_metadata. On SM100, eligible padded varlen
