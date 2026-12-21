@@ -210,14 +210,14 @@ def _fwd_kernel(
             # to multiply with softmax_scale here.
             qk = qk * softmax_scale + bias
             m_ij = tl.maximum(tl.max(qk, 1), lse_i)
-            p = tl.exp(qk - m_ij[:, None])
+            p = tl.where(qk == -float("inf"), 0.0, tl.exp(qk - m_ij[:, None]))
         else:
             m_ij = tl.maximum(tl.max(qk, 1) * softmax_scale, lse_i)
             p = tl.exp(qk * softmax_scale - m_ij[:, None])
         l_ij = tl.sum(p, 1)
 
         # scale acc_o
-        acc_o_scale = tl.exp(m_i - m_ij)
+        acc_o_scale = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_ij))
 
         # # -- update output accumulator --
         # BUG: have to store and immediately load
@@ -248,7 +248,7 @@ def _fwd_kernel(
 
         # -- update statistics
         m_i = m_ij
-        l_i_new = tl.exp(lse_i - m_ij) + l_ij
+        l_i_new = tl.where(lse_i == -float("inf"), l_ij, tl.exp(lse_i - m_ij) + l_ij)
         lse_i = m_ij + tl.log(l_i_new)
 
     o_scale = tl.exp(m_i - lse_i)
