@@ -858,5 +858,49 @@ def test_varlen_matches_fixed_length(nheads, tile_m, tile_n):
                 )
 
 
+def test_compute_block_sparsity_cuda_graph():
+    doc_ids = torch.zeros((1, 1, 512), dtype=torch.int32, device="cuda")
+    _call_compute_block_sparsity(1, 1, 512, 512, 128, 128, "document", aux_tensors=[doc_ids])
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _call_compute_block_sparsity(
+            1, 1, 512, 512, 128, 128, "document", aux_tensors=[doc_ids]
+        )
+
+    doc_ids[:, :, 256:] = 1
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref = _call_compute_block_sparsity(1, 1, 512, 512, 128, 128, "document", aux_tensors=[doc_ids])
+    for actual, expected in zip(out, ref):
+        assert torch.equal(actual, expected)
+
+
+def test_compute_block_sparsity_non_default_stream():
+    doc_ids_ref = torch.zeros((1, 1, 512), dtype=torch.int32, device="cuda")
+    doc_ids_ref[:, :, 256:] = 1
+    ref = _call_compute_block_sparsity(
+        1, 1, 512, 512, 128, 128, "document", aux_tensors=[doc_ids_ref]
+    )
+    torch.cuda.synchronize()
+
+    stream = torch.cuda.Stream()
+    doc_ids = torch.arange(512, dtype=torch.int32, device="cuda").view(1, 1, 512)
+    torch.cuda.synchronize()
+
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(300_000_000)
+        doc_ids.copy_(doc_ids_ref)
+        out = _call_compute_block_sparsity(
+            1, 1, 512, 512, 128, 128, "document", aux_tensors=[doc_ids]
+        )
+    stream.synchronize()
+
+    for actual, expected in zip(out, ref):
+        assert torch.equal(actual, expected)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
