@@ -2537,6 +2537,13 @@ def _flash_attn_bwd(
             seqlen_k, total_k, cu_seqlens_k is None or max_seqlen_k is not None
         ),
         has_cu_seqlens=cu_seqlens_q is not None or cu_seqlens_k is not None,
+        # A mean length cannot prove that every sequence fits in a single tile.
+        bounded_plain_bf16_varlen=(
+            cu_seqlens_q is not None and cu_seqlens_k is not None
+            and type(max_seqlen_q) is int and type(max_seqlen_k) is int
+            and q.dtype == torch.bfloat16 and mask_mod is None and score_mod is None
+            and score_mod_bwd is None and softcap == 0.0 and learnable_sink is None
+        ),
         block_sparse_tensors=block_sparse_tensors, V_in_regs=V_in_regs,
         # The user's score_mod: softcap becomes a score_mod only below and still packs.
         has_score_mod=score_mod is not None, has_score_mod_bwd=score_mod_bwd is not None,
