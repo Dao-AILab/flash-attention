@@ -182,6 +182,16 @@ def test_sm12x_fwd_tile(arch, dtype, d, dv, causal, tile):
     assert (config.tile_m, config.tile_n) == tile
 
 
+@pytest.mark.parametrize(("seqlen_q", "num_heads_kv", "tile"), [
+    (1, 16, (64, 128)), (64, 16, (64, 128)), (65, 16, (128, 64)),
+    (16, 4, (64, 128)), (17, 4, (128, 64)),  # 4 query heads per KV head are packed into rows
+])
+def test_sm12x_fwd_short_query_tile(seqlen_q, num_heads_kv, tile):
+    inputs = make_inputs(device_arch=120, num_heads_kv=num_heads_kv, max_seqlen_q=seqlen_q)
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n) == tile
+
+
 @pytest.mark.parametrize("device_arch", [80, 90, 100, 103, 110, 120])
 @pytest.mark.parametrize("causal", [False, True])
 def test_every_architecture_selects_a_valid_default(device_arch, causal):
