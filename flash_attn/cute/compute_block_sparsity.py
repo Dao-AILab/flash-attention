@@ -1,6 +1,7 @@
 from functools import partial
 from typing import Callable, Optional, Tuple
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -71,6 +72,7 @@ class BlockSparsityKernel:
         mSeqUsedQ: Optional[cute.Tensor] = None,
         mSeqUsedK: Optional[cute.Tensor] = None,
         aux_data: AuxData = AuxData(),
+        stream: cuda.CUstream = None,
     ):
         mask_cnt, mask_idx, full_cnt, full_idx, mCuTotalMBlocks, mCuBlockIdxOffsets, *_ = (
             blocksparse_tensors
@@ -116,7 +118,7 @@ class BlockSparsityKernel:
             mCuTotalMBlocks,
             mCuBlockIdxOffsets,
             aux_data,
-        ).launch(grid=grid, block=[num_threads, 1, 1])
+        ).launch(grid=grid, block=[num_threads, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel(
@@ -523,6 +525,7 @@ def compute_block_sparsity(
             seqused_q_tensor,
             seqused_k_tensor,
             AuxData(cute_aux_tensors, aux_scalars),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
 
