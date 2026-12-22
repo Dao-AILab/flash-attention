@@ -435,11 +435,21 @@ class SoftmaxSm100(Softmax):
         self,
         acc_S_row: cute.Tensor,
         row_max: Float32,
+        row_oob: Boolean = False,
     ):
+        """acc_S_row = acc_S_row * scale_log2 + (max_offset - row_max * scale_log2).
+
+        row_oob marks a row past the query length. Its bias is -inf, so a finite score, or a
+        masked (-inf) score under a positive scale, maps to -inf, and exp2 returns +0 (hardware
+        ex2, and ex2_emulation_2, which clamps to -127). row_max and the rescale factor are not
+        affected.
+        """
         assert cute.size(acc_S_row.shape) % 2 == 0, "acc_S_row must have an even number of elements"
         row_max_scaled = row_max * self.scale_log2
         max_offset = Float32(self.max_offset)
         bias = max_offset - row_max_scaled
+        if row_oob:
+            bias = -Float32.inf
         for i in cutlass.range(0, cute.size(acc_S_row.shape), 2, unroll_full=True):
             acc_S_row[i], acc_S_row[i + 1] = cute.arch.fma_packed_f32x2(
                 (acc_S_row[i], acc_S_row[i + 1]),

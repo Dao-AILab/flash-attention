@@ -3354,7 +3354,19 @@ class FlashAttentionForwardSm100:
             row_max = utils.order_after(row_max, acc_scale, n_block >> 30)
 
         # if thread_idx == 0 and stage == 0: cute.print_tensor(tSrS_t2r)
-        softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
+        # Rows past the query length are never stored: give them P = 0 so that PV accumulates
+        # nothing for them. Only with one Q tile per work tile (q_stage 1: decode and short
+        # queries), where most of the tile can be such rows; two-stage kernels are unchanged.
+        # m_block is the cta_rank-0 Q block and tScS holds this CTA's rows of the (1CTA or 2CTA)
+        # tile, so q_row is the row that the O/LSE tail predicates test.
+        row_oob = False
+        if const_expr(self.q_stage == 1):
+            q_row = m_block * self.m_block_size + thr_tmem_load.partition_D(tScS)[0][0]
+            seqlen_q_packed = seqlen.seqlen_q * (
+                self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+            )
+            row_oob = q_row >= seqlen_q_packed
+        softmax.scale_subtract_rowmax(tSrS_t2r, row_max, row_oob=row_oob)
         # Sequence barrier wait
         if const_expr(self.s0_s1_barrier):
             pipeline_s0_s1_sequence.sync_object_full.wait(stage, s0_s1_sequence_phase)
