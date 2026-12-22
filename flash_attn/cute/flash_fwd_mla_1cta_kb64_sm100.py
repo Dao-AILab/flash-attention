@@ -1704,6 +1704,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                     # cp.async: the full barrier's noinc arrival fires once all of a thread's
                     # earlier copies (every Qv part) have landed
                     pipeline_KV.consumer_wait(kv_state_S)
+                    cute.arch.fence_view_async_shared()
                     fa_sm100_utils.tcgen05_fence_after_thread_sync()
                     utccp(a_Qv, tSrVd[None, None, None, stage_q], sVd[None, None, None, stage_q])
                 else:
@@ -1798,6 +1799,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 )
             else:
                 pipeline_KV.consumer_wait(kv_state)
+            if const_expr(self.use_cpasync_kv):
+                cute.arch.fence_view_async_shared()
             gemm_Sd(
                 tCrB=tSrVd[None, None, None, stage],
                 sB=sVd[None, None, None, stage],
@@ -1806,6 +1809,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             )
         if const_expr(self.has_qk):
             pipeline_KV.consumer_wait(kv_state)  # the rope rows (the whole stage) have landed
+            if const_expr(self.use_cpasync_kv):
+                cute.arch.fence_view_async_shared()
             gemm_Srd(tCrB=tSrKd[None, None, None, 0], sB=sKd[None, None, None, 0])
             pipeline_K.consumer_release(k_state)  # the next block's rope rows may be written
             k_state.advance()
