@@ -336,19 +336,18 @@ def _flash_attn_backward_fake(
 ) -> torch.Tensor:
 
     is_varlen_q = cu_seqlens_q is not None
-    is_varlen_k = cu_seqlens_q is not None
+    is_varlen_k = cu_seqlens_k is not None
     is_varlen = is_varlen_q or is_varlen_k or sequed_q is not None or sequed_k is not None
 
     if not is_varlen_q:
         batch_size = q.size(0)
         seqlen_q = q.size(1)
-        seqlen_k = k.size(1)
         total_q = batch_size * q.size(1)
     else:
         batch_size = cu_seqlens_q.size(0) - 1
         total_q = q.size(0)
         seqlen_q = max_seqlen_q
-        seqlen_k = max_seqlen_k
+    seqlen_k = max_seqlen_k if is_varlen_k else k.size(1)
 
     if window_size_left >= seqlen_k - 1:
         window_size_left = -1
@@ -409,8 +408,14 @@ def _flash_attn_backward_fake(
 
 def setup_context(ctx, inputs, output):
     q, k, v = inputs[:3]
+    cu_seqlens_q, cu_seqlens_k = inputs[7], inputs[8]
+    seqused_q, seqused_k = inputs[10], inputs[11]
     out, softmax_lse, _, _ = output
-    ctx.save_for_backward(q, k, v, out, softmax_lse)
+    ctx.save_for_backward(
+        q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k
+    )
+    ctx.max_seqlen_q = inputs[12]
+    ctx.max_seqlen_k = inputs[13]
     ctx.softmax_scale = inputs[-11]
     ctx.causal = inputs[-10]
     ctx.window_size = [inputs[-9], inputs[-8]]
@@ -420,7 +425,7 @@ def setup_context(ctx, inputs, output):
 
 
 def _backward(ctx, dout, *grads):
-    q, k, v, out, softmax_lse = ctx.saved_tensors
+    q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k = ctx.saved_tensors
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     _flash_attn_backward(
         dout,
@@ -429,9 +434,12 @@ def _backward(ctx, dout, *grads):
         v,
         out,
         softmax_lse,
-        None, None, # cu_seqlens_q, cu_seqlens_k,
-        None, None, # sequed_q, sequed_k,
-        None, None, # max_seqlen_q, max_seqlen_k,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        ctx.max_seqlen_q,
+        ctx.max_seqlen_k,
         dq,
         dk,
         dv,
@@ -443,7 +451,7 @@ def _backward(ctx, dout, *grads):
         False, # deterministic
         ctx.sm_margin,
     )
-    return dq, dk, dv, *((None,) * 21)
+    return dq, dk, dv, *((None,) * 31)
 
 
 _flash_attn_forward.register_autograd(_backward, setup_context=setup_context)
