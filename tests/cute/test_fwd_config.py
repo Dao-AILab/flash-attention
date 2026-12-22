@@ -8,7 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from flash_attn.cute import config as config_module
-from flash_attn.cute import interface
+from flash_attn.cute import interface, utils
 from flash_attn.cute.config import (
     SM100_PV_ONES_ALIGN_BYTES,
     SM100_PV_ONES_TILE_ELEMS,
@@ -16,6 +16,7 @@ from flash_attn.cute.config import (
     FwdConfig,
     FwdHeuristicInputs,
     MlaFwdConfig,
+    MlaFwdHeuristicInputs,
     PvNormalizer,
     Sm90Registers,
     Sm100Registers,
@@ -23,6 +24,7 @@ from flash_attn.cute.config import (
     derive_fwd_config,
     select_ex2_emu,
     select_fwd_config,
+    select_mla_fwd_config,
     select_registers,
     select_sm100_smem_layout,
     sm100_fwd_smem_bytes,
@@ -1392,3 +1394,138 @@ def test_sm120_hd512_and_mla_strict_config_validation():
     for bad_mla in (replace(mla_cfg, kernel="2cta"), replace(mla_cfg, q_stage=2)):
         with pytest.raises(ValueError, match="SM120 \\(128, 512\\) MLA does not support extra config overrides"):
             validate_mla_fwd_config(bad_mla, mla_in)
+
+
+def test_splitkv_caps_partial_output_memory_on_large_varlen_q():
+    # Padded varlen Q buffer (total_q=32768, max_seqlen_q=1) with head_dim_v=256 on 200 SMs:
+    # total_mblocks=1 so unbounded selection picks 128 splits (~128 GiB FP32 out_partial).
+    # Each split needs 1 GiB (32768 * 32 * 256 * 4 B), so the default 2 GiB cap picks 2 splits.
+    inputs = make_inputs(
+        device_arch=100,
+        num_sms=200,
+        head_dim=256,
+        head_dim_v=256,
+        num_heads=32,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=32768,
+        total_k=32768,
+        max_seqlen_q=1,
+        max_seqlen_k=32768,
+        requested_num_splits=None,
+        requested_use_swapab=False,
+        has_cu_seqlens_q=True,
+        has_cu_seqlens_k=True,
+    )
+    cfg = select_fwd_config(inputs)
+    partial_bytes = cfg.num_splits * inputs.total_q * inputs.num_heads * inputs.head_dim_v * 4
+    assert partial_bytes <= 2 << 30
+    assert cfg.num_splits == 2
+
+    # Caller override via FwdHeuristicInputs.max_splitkv_partial_bytes raises or disables the cap.
+    larger_cap = select_fwd_config(inputs._replace(max_splitkv_partial_bytes=8 << 30))
+    assert larger_cap.num_splits == 8
+    uncapped = select_fwd_config(inputs._replace(max_splitkv_partial_bytes=None))
+    assert uncapped.num_splits == 128
+
+    # Caller-built scheduler metadata uses batch_size * max_seqlen_q so get_scheduler_metadata
+    # and _flash_attn_fwd always pick the same split count even on padded varlen Q buffers.
+    meta_side = select_fwd_config(
+        inputs._replace(
+            total_q=inputs.batch_size * inputs.max_seqlen_q,
+            has_caller_scheduler_metadata=True,
+        )
+    )
+    fwd_side = select_fwd_config(inputs._replace(has_caller_scheduler_metadata=True))
+    assert meta_side.num_splits == fwd_side.num_splits
+
+    # Invalid caps (non-positive, bool, or float such as 2e9) raise ValueError on every arch.
+    for bad_cap in (0, -1, True, False, 2e9):
+        with pytest.raises(ValueError, match="max_splitkv_partial_bytes"):
+            select_fwd_config(inputs._replace(max_splitkv_partial_bytes=bad_cap))
+
+    with pytest.raises(ValueError, match="max_splitkv_partial_bytes"):
+        select_fwd_config(inputs._replace(device_arch=90, max_splitkv_partial_bytes=-1))
+
+
+def test_splitkv_memory_cap_leaves_decode_unconstrained():
+    decode = make_inputs(
+        **{
+            **_DECODE,
+            "num_sms": 200,
+            "head_dim": 256,
+            "head_dim_v": 256,
+            "num_heads": 16,
+            "num_heads_kv": 1,
+            "total_q": 64,
+            "total_k": 65536,
+            "max_seqlen_k": 65536,
+        }
+    )
+    assert select_fwd_config(decode).num_splits > 16
+
+    tight = select_fwd_config(decode._replace(max_splitkv_partial_bytes=2 << 20))
+    assert tight.num_splits <= 2
+
+
+def test_splitkv_memory_cap_applies_to_sm120_and_mla():
+    sm120_hd512 = make_inputs(
+        device_arch=120,
+        num_sms=128,
+        head_dim=512,
+        head_dim_v=512,
+        num_heads=16,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=1,
+        total_k=32768,
+        max_seqlen_q=1,
+        max_seqlen_k=32768,
+        requested_num_splits=None,
+    )
+    assert select_fwd_config(sm120_hd512).num_splits > 2
+
+    sm120_tight = sm120_hd512._replace(max_splitkv_partial_bytes=64 << 10)
+    assert select_fwd_config(sm120_tight).num_splits <= 2
+
+    mla_fwd = make_inputs(
+        device_arch=100,
+        num_sms=200,
+        head_dim=192,
+        head_dim_v=512,
+        num_heads=128,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=1,
+        total_k=65536,
+        max_seqlen_q=1,
+        max_seqlen_k=65536,
+        pack_gqa=True,
+        requested_num_splits=None,
+    )
+    assert select_mla_fwd_config(MlaFwdHeuristicInputs(mla_fwd)).num_splits > 2
+
+    mla_tight = MlaFwdHeuristicInputs(mla_fwd._replace(max_splitkv_partial_bytes=512 << 10))
+    assert select_mla_fwd_config(mla_tight).num_splits <= 2
+
+
+def test_max_splitkv_partial_bytes_env_override(monkeypatch):
+    default = 2 << 30
+    monkeypatch.delenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raising=False)
+    assert utils._get_max_splitkv_partial_bytes_override(default) == default
+
+    for raw in ("", " ", "auto", " AUTO "):
+        monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raw)
+        assert utils._get_max_splitkv_partial_bytes_override(default) == default
+
+    for raw in ("0", "00", " 0 ", "none", " NONE "):
+        monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raw)
+        assert utils._get_max_splitkv_partial_bytes_override(default) is None
+
+    monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", f" {4 << 30} ")
+    assert utils._get_max_splitkv_partial_bytes_override(default) == 4 << 30
+
+    for bad in ("-1", "2G", "invalid", "²"):
+        monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", bad)
+        with pytest.raises(ValueError, match="FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES"):
+            utils._get_max_splitkv_partial_bytes_override(default)

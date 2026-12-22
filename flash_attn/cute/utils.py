@@ -108,6 +108,34 @@ def _get_sm100_backend_override() -> Optional[bool]:
     return overrides[value]
 
 
+def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
+    """Parse `FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES` on each call.
+
+        unset, "", or "auto" -> default
+        "0" or "none"        -> None (no cap)
+        "4294967296"         -> 4294967296 (4 GiB)
+    """
+    raw_value = os.getenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES")
+    if raw_value is None:
+        return default
+
+    normalized = raw_value.strip().lower()
+    if normalized in ("", "auto"):
+        return default
+
+    if normalized == "none":
+        return None
+
+    if normalized.isascii() and normalized.isdigit():
+        parsed = int(normalized)
+        return None if parsed == 0 else parsed
+
+    raise ValueError(
+        "FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES must be a positive integer, 0, none, "
+        f"or auto, got {raw_value!r}"
+    )
+
+
 # The backward env knobs below are read once per process (the backward builds its selection
 # inputs on every call); code that changes one at runtime calls its cache_clear().
 
