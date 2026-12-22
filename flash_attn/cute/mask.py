@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import Float32, Int32, Uint32, const_expr
 
 from quack import layout_utils
@@ -45,6 +46,29 @@ def call_mask_mod(
         seqlen_info,
         aux_data.tensors,
     )
+
+
+@cute.jit
+def _sm90_padded_mask_table_mod(batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return utils.scalar_to_ssa(aux_tensors[0][q_idx[0], kv_idx[0]] != 0, cutlass.Boolean)
+
+
+def prepare_sm90_bwd_mask_table(mask: torch.Tensor):
+    """Prepare a 2D Boolean mask shared by all batches and heads.
+
+    Pass the returned callback and auxiliary tensors to `flash_attn_func` as
+    `mask_mod` and `aux_tensors`, alongside its forward and backward sparse lists.
+    Prepare the mask on the Q/K device, with a shape matching the logical Q and
+    KV lengths. Keep the zero padding when reusing the prepared mask.
+    """
+    if mask.ndim != 2 or mask.dtype != torch.bool:
+        raise ValueError("Expected a Boolean mask shaped (seqlen_q, seqlen_k)")
+    seqlen_q, seqlen_k = mask.shape
+    table = torch.nn.functional.pad(
+        mask.to(torch.uint8), (0, -seqlen_k % 64, 0, -seqlen_q % 64)
+    ).contiguous()
+    table._fa4_mask_table_seqlens = (seqlen_q, seqlen_k)
+    return _sm90_padded_mask_table_mod, [table]
 
 
 @cute.jit
@@ -161,6 +185,7 @@ class AttentionMask:
     window_size_right: Optional[Int32] = None
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1  # only pass in if we're doing PackGQA
     swap_AB: cutlass.Constexpr[bool] = False
+    use_padded_mask_pairs: cutlass.Constexpr[bool] = False
 
     @property
     def seqlen_q(self) -> Int32:
@@ -217,6 +242,27 @@ class AttentionMask:
                     seqlenk_col_limit_r2p = sm90_col_to_r2p_idx(seqlenk_col_limit)
                     mask_r2p_lambda(acc_S_mn, lambda s: r2p_bitmask_below(seqlenk_col_limit_r2p, s))
 
+        elif const_expr(self.use_padded_mask_pairs and mask_mod is not None):
+            # For the non-swapped 64x64 SM90 backward fragment, adjacent K
+            # positions form aligned pairs. The mask table zero-pads the tails.
+            table = aux_data.tensors[0]
+            nrow = const_expr(cute.size(tScS_mn.shape[0]))
+            ncol = const_expr(cute.size(tScS_mn.shape[1]))
+            k_base = thr_col_offset + n_block * self.tile_n
+            for r in cutlass.range_constexpr(nrow):
+                q = m_block * self.tile_m + tScS_mn[r, 0][ROW]
+                for pair in cutlass.range_constexpr(ncol // 2):
+                    col = pair * 2
+                    k = k_base + t0ScS_mn[0, col][COL]
+                    ptr = utils.elem_pointer(table, (q, k))
+                    pair_ptr = cute.make_ptr(cutlass.Uint16, ptr.toint(), table.memspace, assumed_align=2)
+                    keep = cute.make_tensor(pair_ptr, cute.make_layout(1))[0]
+                    acc_S_mn[r, col] = (
+                        acc_S_mn[r, col] if cutlass.Boolean(keep & 0xFF) else -Float32.inf
+                    )
+                    acc_S_mn[r, col + 1] = (
+                        acc_S_mn[r, col + 1] if cutlass.Boolean(keep >> 8) else -Float32.inf
+                    )
         elif const_expr(
             not mask_causal and not mask_local and mask_mod is not None
         ):  # FlexAttention mask mod
