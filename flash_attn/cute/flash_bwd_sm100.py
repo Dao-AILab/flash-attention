@@ -241,6 +241,7 @@ class FlashAttentionBackwardSm100:
         Q_stage: int,
         dO_stage: int,
         fold_LSE_dPsum: bool,
+        dq_accum_prescale: float = 32.0,
     ):
         # Pad head_dim to a multiple of 32 (k_block_size). Must stay a multiple of 32 so
         # that the dQ accumulator reduce (dQ_reduce_ncol up to 32) tiles evenly and matches
@@ -365,6 +366,7 @@ class FlashAttentionBackwardSm100:
         self.spt = spt
         # See NOTE [hdim64 LSE / dPsum fold into the S / dP MMA]
         self.fold_LSE_dPsum = fold_LSE_dPsum
+        self.dq_accum_prescale = dq_accum_prescale
 
         # Score mod and mask mod support
         self.score_mod = score_mod
@@ -874,6 +876,8 @@ class FlashAttentionBackwardSm100:
         self.lse_dtype = mLSE.element_type
         self.dpsum_dtype = mdPsum.element_type
         self.dqaccum_dtype = mdQaccum.element_type
+        if const_expr(self.dqaccum_dtype not in [cutlass.Float32, cutlass.Float16]):
+            raise TypeError("dQaccum tensor must be Float32 or Float16")
         self.dk_dtype = mdK.element_type
         self.dv_dtype = mdV.element_type
         self.ds_dtype = self.q_dtype
@@ -1149,7 +1153,7 @@ class FlashAttentionBackwardSm100:
         }
         self.tma_copy_bytes["LSE"] = self.tile_m * Float32.width // 8
         self.tma_copy_bytes["dPsum"] = self.tile_m * Float32.width // 8
-        self.tma_copy_bytes["dQ"] = self.tile_m * self.dQ_reduce_ncol * Float32.width // 8
+        self.tma_copy_bytes["dQ"] = self.tile_m * self.dQ_reduce_ncol * self.dqaccum_dtype.width // 8
         self.tma_copy_bytes["dS"] = cute.size_in_bytes(self.ds_dtype, self.sdS_layout)
         self.tma_copy_bytes["sdS_xchg"] = self.tma_copy_bytes["dS"] // 2  # Half of dS for exchange
 
@@ -4978,8 +4982,9 @@ class FlashAttentionBackwardSm100:
             expected_reduce_stages * cta_rank_in_cluster if const_expr(self.use_2cta_instrs) else 0
         )
 
+        # TMEM_FRAG_{1CTA,2CTA} packs 4-column vectors per thread regardless of accumulator width.
         thr_copy_dQaccum_r2s = copy_utils.tiled_copy_1d(
-            self.dqaccum_dtype, num_reduce_threads, num_copy_elems=128 // self.dqaccum_dtype.width
+            self.dqaccum_dtype, num_reduce_threads, num_copy_elems=4
         ).get_slice(tidx)
         tdQsdQ = thr_copy_dQaccum_r2s.partition_D(sdQaccum)
 
@@ -5172,18 +5177,34 @@ class FlashAttentionBackwardSm100:
                         tdQrdQ_r2s = cute.make_tensor(
                             tdQrdQ[None, stage].iterator, tdQsdQ_r2s.shape
                         )
-                        cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
+                        if const_expr(self.dqaccum_dtype == cutlass.Float16):
+                            tdQrdQ_f16 = cute.make_rmem_tensor(tdQsdQ_r2s.shape, cutlass.Float16)
+                            tdQrdQ_f16.store(
+                                (tdQrdQ_r2s.load() * Float32(self.dq_accum_prescale)).to(
+                                    cutlass.Float16
+                                )
+                            )
+                            cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_f16, tdQsdQ_r2s)
+                        else:
+                            cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         cute.arch.fence_view_async_shared()
                         self.reduce_sync_barrier.arrive_and_wait()
                         # Copy from shared memory to global memory
                         if is_tma_warp and not m_block_oob_upper:
                             with cute.arch.elect_one():
-                                copy_utils.cpasync_reduce_bulk_add_f32(
-                                    sdQaccum[None, smem_idx].iterator,
-                                    gdQaccum_cur[None, stage + stage_offset].iterator,
-                                    self.tma_copy_bytes["dQ"] // 1,
-                                )
+                                if const_expr(self.dqaccum_dtype == cutlass.Float16):
+                                    copy_utils.cpasync_reduce_bulk_add_f16(
+                                        sdQaccum[None, smem_idx].iterator,
+                                        gdQaccum_cur[None, stage + stage_offset].iterator,
+                                        self.tma_copy_bytes["dQ"],
+                                    )
+                                else:
+                                    copy_utils.cpasync_reduce_bulk_add_f32(
+                                        sdQaccum[None, smem_idx].iterator,
+                                        gdQaccum_cur[None, stage + stage_offset].iterator,
+                                        self.tma_copy_bytes["dQ"] // 1,
+                                    )
                             cute.arch.cp_async_bulk_commit_group()
                             cute.arch.cp_async_bulk_wait_group(
                                 self.sdQaccum_stage - 1, read=read_flag

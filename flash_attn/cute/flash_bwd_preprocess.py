@@ -70,6 +70,7 @@ class FlashAttentionBackwardPreprocess:
         qhead_per_kvhead: int = 1,
         nheads_kv: int = 1,
         hdim_multiple_of: int = 32,
+        dqaccum_dtype: Type[cutlass.Numeric] = Float32,
     ):
         """
         All contiguous dimensions must be at least 16 bytes aligned which indicates the head dimension
@@ -95,6 +96,7 @@ class FlashAttentionBackwardPreprocess:
         self.pack_gqa = pack_gqa
         self.qhead_per_kvhead = qhead_per_kvhead
         self.nheads_kv = nheads_kv
+        self.dqaccum_dtype = dqaccum_dtype
 
     @staticmethod
     def can_implement(dtype, head_dim, tile_m, num_threads) -> bool:
@@ -144,12 +146,12 @@ class FlashAttentionBackwardPreprocess:
             self.dtype, threads_per_row, self.num_threads, num_copy_elems
         )
         universal_copy_bits = 128
-        num_copy_elems_dQaccum = universal_copy_bits // Float32.width
+        num_copy_elems_dQaccum = universal_copy_bits // self.dqaccum_dtype.width
         assert (
             self.tile_m * self.head_dim_padded // num_copy_elems_dQaccum
         ) % self.num_threads == 0
         self.gmem_tiled_copy_dQaccum = copy_utils.tiled_copy_1d(
-            Float32, self.num_threads, num_copy_elems_dQaccum
+            self.dqaccum_dtype, self.num_threads, num_copy_elems_dQaccum
         )
 
     @cute.jit
@@ -188,8 +190,10 @@ class FlashAttentionBackwardPreprocess:
             # pack_gqa: only with dQaccum allocated per KV head in packed row order
             assert self.pack_gqa in (PackGQA.OFF, PackGQA.PACKED_ROW_OUTPUTS)
             assert self.use_padded_offsets is True
-            if const_expr(mdQaccum.element_type not in [Float32]):
-                raise TypeError("dQaccum tensor must be Float32")
+            if const_expr(mdQaccum.element_type not in [Float32, cutlass.Float16]):
+                raise TypeError("dQaccum tensor must be Float32 or Float16")
+            if const_expr(mdQaccum.element_type != self.dqaccum_dtype):
+                raise TypeError("dQaccum tensor dtype must match dqaccum_dtype")
         if const_expr(mLSE is not None):
             if const_expr(mLSE.element_type not in [Float32]):
                 raise TypeError("LSE tensor must be Float32")

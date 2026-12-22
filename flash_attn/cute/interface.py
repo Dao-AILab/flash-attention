@@ -2150,6 +2150,7 @@ def _compile_bwd_preprocess(
     has_cu_total_m_blocks,
     hdim_multiple_of,
     has_o_lo=False,
+    dqaccum_dtype=Float32,
 ):
     """Compile bwd preprocess kernel using cute fake tensors (no real GPU tensors needed)."""
     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = make_fake_bwd_tensors(
@@ -2169,7 +2170,9 @@ def _compile_bwd_preprocess(
             mLSElog2 = fake_tensor(
                 Float32, (*batch_dims, cute.sym_int(), cute.sym_int()), divisibility=4
             )
-        mdQaccum = fake_tensor(Float32, (*batch_dims, cute.sym_int(), cute.sym_int()), divisibility=4)
+        mdQaccum = fake_tensor(dqaccum_dtype, (*batch_dims, cute.sym_int(), cute.sym_int()), divisibility=128 // dqaccum_dtype.width)
+    elif dqaccum_dtype != Float32:
+        mdQaccum = fake_tensor(dqaccum_dtype, mdQaccum.shape, divisibility=128 // dqaccum_dtype.width)
     mdQaccum = mdQaccum if has_dq_accum else None
     mRowMax = fake_tensor(Float32, mScaleP.shape, divisibility=1) if has_scaleP else None
     mScaleP = fake_tensor(Float32, mScaleP.shape, divisibility=1) if has_scaleP else None
@@ -2184,6 +2187,7 @@ def _compile_bwd_preprocess(
         qhead_per_kvhead=qhead_per_kvhead,
         nheads_kv=nheads_kv,
         hdim_multiple_of=hdim_multiple_of,
+        dqaccum_dtype=dqaccum_dtype,
     )
     return cute.compile(
         fa_bwd_pre, mO, mdO, mPdPsum, mLSE, mLSElog2, mdQaccum, mCuSeqlensQ, mSequsedQ, mdLSE,
@@ -2250,6 +2254,7 @@ def _bwd_preprocess(
         cu_total_m_blocks is not None,
         hdim_multiple_of,
         o_lo is not None,
+        torch2cute_dtype_map[dq_accum.dtype] if dq_accum is not None else Float32,
     )
     if compile_key not in _bwd_preprocess.compile_cache:
         _bwd_preprocess.compile_cache[compile_key] = _compile_bwd_preprocess(*compile_key)
@@ -2272,6 +2277,7 @@ def _compile_bwd_postprocess(
     hdim_multiple_of,
     accum_order=None,
     pack_factor=1,
+    dqaccum_dtype=Float32,
 ):
     """Compile bwd postprocess kernel using cute fake tensors."""
     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = make_fake_bwd_tensors(
@@ -2290,7 +2296,9 @@ def _compile_bwd_postprocess(
             if not has_cuseqlens_q
             else (cute.sym_int(), cute.sym_int())
         )
-        mdQaccum = fake_tensor(Float32, accum_shape, divisibility=4)
+        mdQaccum = fake_tensor(dqaccum_dtype, accum_shape, divisibility=4)
+    elif dqaccum_dtype != Float32:
+        mdQaccum = fake_tensor(dqaccum_dtype, mdQaccum.shape, divisibility=4)
     sink_tensors = (
         LearnableSinkBwdTensors(
             mPdPsum,
@@ -2308,6 +2316,7 @@ def _compile_bwd_postprocess(
         hdim_multiple_of=hdim_multiple_of,
         accum_order=accum_order,
         pack_factor=pack_factor,
+        dqaccum_dtype=dqaccum_dtype,
     )
     return cute.compile(
         fa_bwd_post, mdQaccum, mdQ, Float32(0.0), mCuSeqlensQ, mSeqUsedQ,
@@ -2356,6 +2365,7 @@ def _bwd_postprocess_convert(
         hdim_multiple_of,
         accum_order,
         pack_factor,
+        torch2cute_dtype_map[accum.dtype],
     )
     if compile_key not in _bwd_postprocess_convert.compile_cache:
         _bwd_postprocess_convert.compile_cache[compile_key] = _compile_bwd_postprocess(*compile_key)
@@ -2448,6 +2458,7 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    dq_accum_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
 
@@ -2713,9 +2724,22 @@ def _flash_attn_bwd(
             // tile_m * tile_m
         )
         scratch_shape = (scratch_heads, total_q_rows_rounded_padded)
+    if dq_accum_dtype is None:
+        dq_accum_dtype = torch.float32
+    assert dq_accum_dtype in (torch.float32, torch.float16), (
+        f"dq_accum_dtype must be torch.float32 or torch.float16, got {dq_accum_dtype}"
+    )
+    if dq_accum_dtype == torch.float16:
+        assert arch // 10 in [10, 11] and not deterministic, (
+            "torch.float16 dQ accumulation is supported on SM100/SM110 non-deterministic backward"
+        )
+        assert not (config.use_2cta_instrs and head_dim > 128), (
+            "torch.float16 dQ accumulation is supported for pipelined head_dim <= 128"
+        )
+    dq_accum_prescale = 32.0 if dq_accum_dtype == torch.float16 else 1.0
     dq_accum = torch.empty(
         *scratch_shape[:-1], scratch_shape[-1] * head_dim_rounded,
-        dtype=torch.float32, device=device,
+        dtype=dq_accum_dtype, device=device,
     )
     dpsum = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
     lse_log2 = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
@@ -2895,6 +2919,7 @@ def _flash_attn_bwd(
         single_q_block,
         single_k_block,
         cu_total_m_blocks_k is not None,
+        dq_accum_dtype,
     )
 
     # Bound ragged TMA loads with per-CTA descriptors: K/V on SM90 and SM100, and Q/dO
@@ -3122,7 +3147,7 @@ def _flash_attn_bwd(
         num_threads_post_dKV = 128
 
     _bwd_postprocess_convert(
-        dq_accum, dq, softmax_scale,
+        dq_accum, dq, softmax_scale / dq_accum_prescale,
         cu_seqlens_q, seqused_q,
         arch, dtype, head_dim, tile_m, num_threads_post_dQ,
         config.AtomLayoutMdQ, config.dQ_swapAB,
