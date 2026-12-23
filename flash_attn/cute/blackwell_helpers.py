@@ -903,6 +903,21 @@ def tcgen05_fence_after_thread_sync() -> None:
 
 
 @cute.jit
+def tcgen05_fence_before_thread_sync() -> None:
+    """`tcgen05.fence::before_thread_sync`: order this thread's earlier tcgen05 operations ahead
+    of the barrier arrive that follows, for the threads that wait on it."""
+    llvm.inline_asm(
+        None,
+        [],
+        "tcgen05.fence::before_thread_sync;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@cute.jit
 def gemm_ptx_partial1(
     op: cute.nvgpu.tcgen05.mma.MmaOp,
     acc_tmem_addr: cutlass.Constexpr[int],
