@@ -13,8 +13,9 @@ import pytest
 import torch
 
 from flash_attn.cute import config as fwd_config
+from flash_attn.cute.cache_utils import JITCache
 from flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100
-from flash_attn.cute.interface import flash_attn_func, flash_attn_varlen_func
+from flash_attn.cute.interface import _flash_attn_fwd, flash_attn_func, flash_attn_varlen_func
 from flash_attn.cute.testing import attention_ref
 from flash_attn.cute.tile_scheduler import (
     DynamicPersistentVarlenScheduler,
@@ -308,7 +309,9 @@ class TestCLCHeadDim:
     def test_head_dims_adversarial(self, d, dv, sq, sk):
         check_output(randn(4, sq, 4, d), randn(4, sk, 4, d), randn(4, sk, 4, dv))
 
-    def test_overlap_sO_sQ_fallback(self):
+    def test_overlap_sO_sQ_fallback(self, monkeypatch):
+        # The spy records at kernel construction, so a cached kernel would capture nothing.
+        monkeypatch.setattr(_flash_attn_fwd, "compile_cache", JITCache())
         _captured_schedulers.clear()
         check_output(randn(4, 128, 4, 192), randn(4, 257, 4, 192), randn(4, 257, 4, 128), assert_clc=False)
         assert _captured_schedulers, "No scheduler was captured"
@@ -321,7 +324,9 @@ class TestCLCHeadDim:
 
 class TestCLCFallback:
 
-    def test_varlen_mha_uses_static(self):
+    def test_varlen_mha_uses_static(self, monkeypatch):
+        # The spy records at kernel construction, so a cached kernel would capture nothing.
+        monkeypatch.setattr(_flash_attn_fwd, "compile_cache", JITCache())
         _captured_schedulers.clear()
         batch, seqlen, heads, d = 4, 256, 4, 128
         lens = torch.tensor([64, 128, 32, 32], dtype=torch.int32)
