@@ -335,8 +335,8 @@ class FlashAttentionBackwardPostprocess:
 
         num_copy_elems = 128 // self.dtype.width
         threads_per_row = math.gcd(128, self.tile_hdim) // num_copy_elems
-        # Keep the SM90 copy's row tile inside the MMA tile when 3 MMA warp groups
-        # launch more threads than tile_m * threads_per_row can map to distinct rows.
+        # Ensure the SM90 copy's row tile divides tile_m when num_threads does not
+        # divide tile_m * threads_per_row (e.g. 3 MMA warp groups).
         self.num_gmem_threads = (
             math.gcd(self.num_threads, self.tile_m * threads_per_row)
             if self.arch // 10 == 9
@@ -769,7 +769,6 @@ class FlashAttentionBackwardPostprocess:
                 tdQgdQ = gmem_thr_copy_dQ.partition_S(gdQ)
                 tdQsdQ = gmem_thr_copy_dQ.partition_D(sdQ)
                 tdQrdQ = cute.make_fragment_like(tdQsdQ, self.dtype)
-                # TODO: check OOB when reading from smem if kBlockM isn't evenly tiled
                 cute.autovec_copy(tdQsdQ, tdQrdQ)
 
                 # Step 5: Copy dQ from register to gmem

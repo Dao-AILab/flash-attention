@@ -419,6 +419,41 @@ def test_fold_LSE_dPsum_is_off_outside_its_scope(changes):
         # Non-causal hdim 128 uses tile_m=80, which only dQ_swapAB puts on WGMMA's N axis.
         (make_inputs(device_arch=90), {"dQ_swapAB": False}, "SM90 dQ WGMMA .* cannot tile"),
         (
+            make_inputs(device_arch=90),
+            {"AtomLayoutMdQ": 2, "num_stages_Q": 1, "num_stages_dO": 1, "num_stages_PdS": 1},
+            "SM90 dQ stmatrix.x4 requires N divisible by 16",
+        ),
+        (
+            make_inputs(device_arch=90, head_dim=32, head_dim_v=32),
+            {
+                "tile_m": 320,
+                "tile_n": 128,
+                "SdP_swapAB": True,
+                "AtomLayoutMSdP": 1,
+                "AtomLayoutNdKV": 2,
+                "AtomLayoutMdQ": 1,
+                "num_stages_Q": 1,
+                "num_stages_dO": 1,
+                "num_stages_PdS": 1,
+            },
+            "exceeds 256",
+        ),
+        (
+            make_inputs(device_arch=90, head_dim=32, head_dim_v=32),
+            {
+                "tile_m": 320,
+                "tile_n": 64,
+                "SdP_swapAB": False,
+                "AtomLayoutMSdP": 1,
+                "AtomLayoutNdKV": 1,
+                "AtomLayoutMdQ": 1,
+                "num_stages_Q": 1,
+                "num_stages_dO": 1,
+                "num_stages_PdS": 1,
+            },
+            "at most 256 LSE rows per tile",
+        ),
+        (
             make_inputs(),
             {"registers": Sm100BwdRegisters(160, 160, 104, 104, 24)},
             "exceeds 512",
@@ -863,3 +898,18 @@ def test_cross_compiled_gqa_backward_needs_num_sms_only_to_pack(
                 q, k, v, out, torch.empty_like(out), lse, score_mod=score_mod,
                 score_mod_bwd=score_mod,
             )
+
+
+def test_sm90_sparse_retiles_swapped_sdp_to_stmatrix_x4_multiple():
+    cfg = select_bwd_config(
+        make_inputs(
+            device_arch=90,
+            head_dim=104,
+            head_dim_v=8,
+            causal=False,
+            use_block_sparsity=True,
+            sparse_block_size_q=320,
+            sparse_block_size_kv=64,
+        )
+    )
+    assert (cfg.tile_m, cfg.tile_n, cfg.AtomLayoutMSdP) == (64, 64, 2)
