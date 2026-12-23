@@ -482,5 +482,64 @@ def test_flash_attn_kvcache_output_fp8(nheads_kv, gqa_ratio, num_requests, query
                 assert ((lse_mean_ref == math.inf and lse_mean_fa3 == math.inf) or lse_mean_diff <= 1e-4)
 
 
+@pytest.mark.parametrize("use_cache_seqlens", [False, True])
+@pytest.mark.parametrize("causal", [True, False])
+def test_flash_attn_kvcache_paged_int32_boundary(causal, use_cache_seqlens):
+    page_size = 176
+    num_pages_seq = ((1 << 31) - 1) // page_size
+
+    q = torch.full((1, 128, 2, 128), 8.0, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.zeros((2, page_size, 2, 128), device="cuda", dtype=torch.bfloat16)
+    k_cache[1].fill_(1.0)
+    v_cache = torch.full((2, page_size, 2, 128), -1.0, device="cuda", dtype=torch.bfloat16)
+    v_cache[1].fill_(3.0)
+    page_table = torch.zeros((1, num_pages_seq), device="cuda", dtype=torch.int32)
+    page_table[0, -1] = 1
+    cache_seqlens = (
+        torch.tensor([num_pages_seq * page_size], device="cuda", dtype=torch.int32)
+        if use_cache_seqlens
+        else None
+    )
+
+    out, lse, *_ = flash_attn_interface.flash_attn_with_kvcache(
+        q,
+        k_cache,
+        v_cache,
+        cache_seqlens=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        return_softmax_lse=True,
+    )
+    torch.cuda.synchronize()
+    expected_counts = (
+        torch.arange(page_size - 128 + 1, page_size + 1, device="cuda", dtype=torch.float32)
+        if causal
+        else torch.full((128,), float(page_size), device="cuda", dtype=torch.float32)
+    )
+    expected_lse = 8.0 * math.sqrt(128.0) + torch.log(expected_counts)
+    assert torch.isfinite(lse).all()
+    assert torch.allclose(lse.float(), expected_lse.view(1, 1, 128).expand_as(lse), atol=1e-2, rtol=1e-3)
+    assert torch.allclose(out.float(), torch.full_like(out.float(), 3.0), atol=1e-2, rtol=1e-2)
+
+
+def test_flash_attn_kvcache_paged_seqlen_k_overflow_rejected():
+    page_size = 176
+    num_pages_seq = (1 << 31) // page_size + 1
+
+    q = torch.ones((1, 128, 2, 128), device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.ones((1, page_size, 2, 128), device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.full((1, page_size, 2, 128), 3.0, device="cuda", dtype=torch.bfloat16)
+    page_table = torch.zeros((1, num_pages_seq), device="cuda", dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="seqlen_k must not exceed INT_MAX"):
+        flash_attn_interface.flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            page_table=page_table,
+            causal=True,
+        )
+
+
 if __name__ == "__main__":
     main()
