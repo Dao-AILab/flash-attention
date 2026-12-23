@@ -335,8 +335,15 @@ class FlashAttentionBackwardPostprocess:
 
         num_copy_elems = 128 // self.dtype.width
         threads_per_row = math.gcd(128, self.tile_hdim) // num_copy_elems
+        # Keep the SM90 copy's row tile inside the MMA tile when 3 MMA warp groups
+        # launch more threads than tile_m * threads_per_row can map to distinct rows.
+        self.num_gmem_threads = (
+            math.gcd(self.num_threads, self.tile_m * threads_per_row)
+            if self.arch // 10 == 9
+            else self.num_threads
+        )
         self.gmem_tiled_copy_dQ = copy_utils.tiled_copy_2d(
-            self.dtype, threads_per_row, self.num_threads, num_copy_elems
+            self.dtype, threads_per_row, self.num_gmem_threads, num_copy_elems
         )
         # ///////////////////////////////////////////////////////////////////////////////
         # Shared memory layout: dQ
@@ -754,21 +761,25 @@ class FlashAttentionBackwardPostprocess:
 
             # Step 4: Copy dQ from smem to register to prepare for coalesced write to gmem
             cute.arch.barrier()  # make sure all smem stores are done
-            gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_slice(tidx)
-            tdQgdQ = gmem_thr_copy_dQ.partition_S(gdQ)
-            tdQsdQ = gmem_thr_copy_dQ.partition_D(sdQ)
-            tdQrdQ = cute.make_fragment_like(tdQsdQ, self.dtype)
-            # TODO: check OOB when reading from smem if kBlockM isn't evenly tiled
-            cute.autovec_copy(tdQsdQ, tdQrdQ)
+            if (
+                const_expr(self.num_gmem_threads == self.num_threads)
+                or tidx < self.num_gmem_threads
+            ):
+                gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_slice(tidx)
+                tdQgdQ = gmem_thr_copy_dQ.partition_S(gdQ)
+                tdQsdQ = gmem_thr_copy_dQ.partition_D(sdQ)
+                tdQrdQ = cute.make_fragment_like(tdQsdQ, self.dtype)
+                # TODO: check OOB when reading from smem if kBlockM isn't evenly tiled
+                cute.autovec_copy(tdQsdQ, tdQrdQ)
 
-            # Step 5: Copy dQ from register to gmem
-            tdQcdQ = gmem_thr_copy_dQ.partition_S(cdQ)
-            tdQpdQ = utils.predicate_k(tdQcdQ, limit=head_dim)
-            for rest_m in cutlass.range(cute.size(tdQrdQ.shape[1]), unroll_full=True):
-                if tdQcdQ[0, rest_m, 0][0] < seqlen_q - m_block * self.tile_m:
-                    cute.copy(
-                        gmem_tiled_copy_dQ,
-                        tdQrdQ[None, rest_m, None],
-                        tdQgdQ[None, rest_m, None],
-                        pred=tdQpdQ[None, rest_m, None],
-                    )
+                # Step 5: Copy dQ from register to gmem
+                tdQcdQ = gmem_thr_copy_dQ.partition_S(cdQ)
+                tdQpdQ = utils.predicate_k(tdQcdQ, limit=head_dim)
+                for rest_m in cutlass.range(cute.size(tdQrdQ.shape[1]), unroll_full=True):
+                    if tdQcdQ[0, rest_m, 0][0] < seqlen_q - m_block * self.tile_m:
+                        cute.copy(
+                            gmem_tiled_copy_dQ,
+                            tdQrdQ[None, rest_m, None],
+                            tdQgdQ[None, rest_m, None],
+                            pred=tdQpdQ[None, rest_m, None],
+                        )
