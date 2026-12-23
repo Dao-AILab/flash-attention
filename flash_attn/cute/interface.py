@@ -147,9 +147,9 @@ def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int,
 
     is_sm90_range = 8 <= head_dim <= 256 and 8 <= head_dim_v <= 256
     if compute_capability == 9:
-        assert is_sm90_range and head_dim % alignment == 0 and head_dim_v % alignment == 0, (
+        assert (is_sm90_range or head_dim == head_dim_v == 512) and head_dim % alignment == 0 and head_dim_v % alignment == 0, (
             f"(head_dim, head_dim_v)=({head_dim}, {head_dim_v}) is not supported on SM90. "
-            f"head_dim and head_dim_v must be between 8 and 256 and divisible by {alignment}."
+            f"head_dim and head_dim_v must be between 8 and 256 and divisible by {alignment}, or both 512."
         )
     elif compute_capability in [10, 11]:
         assert (is_standard_range or is_deepseek_shape or is_deepseek_mla_absorbed_shape or is_hdim256_shape) and head_dim % alignment == 0 and head_dim_v % alignment == 0, (
@@ -841,6 +841,11 @@ def _flash_attn_fwd(
     alignment = 16 // v.element_size()
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
+        if arch // 10 == 9 and head_dim == head_dim_v == 512:
+            if requires_grad or any(t.requires_grad for t in aux_tensors or ()):
+                raise ValueError("head_dim=512 backward is not yet supported on SM90")
+            if softmax_scale is not None and not softmax_scale > 0:
+                raise ValueError("SM90 head_dim=512 requires softmax_scale > 0")
         if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
             raise ValueError(
                 f"Asymmetric head_dim={head_dim}, head_dim_v=512 requires qv (MLA); "
@@ -1498,8 +1503,7 @@ def _flash_attn_fwd(
                 pack_gqa=config.pack_gqa,
                 tile_m=config.tile_m,
                 tile_n=config.tile_n,
-                # num_stages=1,
-                num_stages=2,
+                num_stages=1 if head_dim == 512 else 2,
                 Q_in_regs=False,
                 intra_wg_overlap=config.intra_wg_overlap,
                 mma_pv_is_rs=config.mma_pv_is_rs,
@@ -2484,6 +2488,8 @@ def _flash_attn_bwd(
     num_head_kv = k.shape[-2]
     head_dim_v = v.shape[-1]
 
+    if arch // 10 == 9 and head_dim == head_dim_v == 512:
+        raise ValueError("head_dim=512 backward is not yet supported on SM90")
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
         causal, window_size_left, window_size_right, mask_mod
@@ -3847,7 +3853,7 @@ class FlashAttnFunc(torch.autograd.Function):
         scales: TensorwiseScales | BlockScales | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
-        shared_kv = k is v and _get_device_arch() // 10 != 12
+        shared_kv = k is v and _get_device_arch() // 10 in (10, 11)
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
             # specialize MLA attention formula
@@ -4007,7 +4013,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         scales: TensorwiseScales | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
-        shared_kv = k is v and _get_device_arch() // 10 != 12
+        shared_kv = k is v and _get_device_arch() // 10 in (10, 11)
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
             # specialize MLA attention formula
