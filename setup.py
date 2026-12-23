@@ -3,6 +3,7 @@
 import sys
 import copy
 import functools
+import importlib.metadata
 import importlib.util
 import warnings
 import os
@@ -856,12 +857,23 @@ class NinjaBuildExtension(BuildExtension):
                 self.compiler.spawn = original_spawn
 
 
+def get_triton_requirement():
+    if sys.platform != "win32":
+        return "triton>=3.6.0"
+    # ROCm PyTorch on Windows can ship its own "triton", which shares its folder with triton-windows.
+    try:
+        importlib.metadata.version("triton")
+        return "triton>=3.6.0"
+    except importlib.metadata.PackageNotFoundError:
+        return "triton-windows>=3.6.0"
+
+
 # Build install_requires based on platform
 if ROCM_BACKEND == "triton":
     # Note: torch is excluded because pip resolves it to CUDA PyTorch from PyPI, overwriting any pre-installed ROCm PyTorch. Users must have torch installed.
     install_requires = [
         "einops",
-        "triton>=3.6.0" if sys.platform != "win32" else "triton-windows>=3.6.0",
+        get_triton_requirement(),
     ]
 else:
     install_requires = [
