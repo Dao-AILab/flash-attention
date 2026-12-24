@@ -121,6 +121,44 @@ def capture_selected_fwd_config():
         yield selected
 
 
+@pytest.mark.skipif(not (IS_SM100 or IS_SM110), reason="SM100/SM110 SplitKV heuristic")
+@pytest.mark.parametrize("budget_splits, requested, expected, reuse", [
+    (1, 0, 1, False),
+    (2, 0, 2, False),
+    (128, 0, 128, True),
+    (2, 4, 4, True),  # Explicit requests take precedence over the automatic cap.
+])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_splitkv_padded_q_caller_metadata(monkeypatch, budget_splits, requested, expected, reuse):
+    """A one-token request can occupy a much larger Q buffer during graph replay."""
+    monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "standard")
+    monkeypatch.setenv("FLASH_ATTENTION_NUM_SMS", "152")
+    torch.manual_seed(0)
+    q = torch.randn(128, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(32768, 1, 128, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+    kwargs = dict(
+        cu_seqlens_q=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, len(k)], device="cuda", dtype=torch.int32),
+        max_seqlen_q=1, max_seqlen_k=len(k), num_splits=requested,
+    )
+    # Each FP32 partial needs 512 KiB. The metadata builder sees only one Q row.
+    monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", str(budget_splits * q.numel() * 4))
+    metadata = get_scheduler_metadata(nheads=8, nheads_kv=1, headdim=128, **kwargs)
+    with capture_selected_fwd_config() as selected:
+        out, lse = flash_attn_varlen_func(
+            q, k, v, scheduler_metadata=metadata, return_lse=True, **kwargs
+        )
+    assert selected["config"].num_splits == expected
+    assert selected["inputs"].has_caller_scheduler_metadata == reuse
+    if is_fake_mode():
+        return
+    scores = q[0].float() @ k[:, 0].float().T / math.sqrt(q.shape[-1])
+    ref = scores.softmax(-1) @ v[:, 0].float()
+    torch.testing.assert_close(out[0].float(), ref, atol=3e-4, rtol=0.02)
+    torch.testing.assert_close(lse[:, 0], scores.logsumexp(-1), atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.skipif(not (IS_SM100 or IS_SM110), reason="SM100/SM110 CLC with 2CTA")
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_clc_2cta_matches_default():
