@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from cutlass._mlir._mlir_libs import _cutlass_ir
 
 import flash_attn.cute.cache_utils as cache_utils
 from flash_attn.cute import fa_logging
@@ -104,6 +105,22 @@ def test_persistent_cache_replaces_nonempty_unloadable_entry(tmp_path, monkeypat
     other_path.write_bytes(b"from another process")
     cache[other] = Good()
     assert other_path.read_bytes() == b"from another process"
+
+
+def test_source_fingerprint_depends_on_cutlass_cuda_flavor(monkeypatch):
+    """The cu12 and cu13 wheel flavors bundle different ptxas versions, so their cubins must not
+    share a persistent cache directory."""
+
+    def fingerprint(flavor):
+        so = f"/site-packages/cutlass/_mlir/_mlir_libs/_cutlass_ir.{flavor}.cpython-312.so"
+        monkeypatch.setattr(_cutlass_ir, "__file__", so)
+        cache_utils._compute_source_fingerprint.cache_clear()
+        return cache_utils._compute_source_fingerprint()
+
+    try:
+        assert fingerprint("cu12") != fingerprint("cu13")
+    finally:
+        cache_utils._compute_source_fingerprint.cache_clear()
 
 
 def test_get_jit_cache_falls_back_to_memory_when_dir_cannot_be_created(tmp_path, monkeypatch):
