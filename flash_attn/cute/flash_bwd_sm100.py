@@ -4872,13 +4872,24 @@ class FlashAttentionBackwardSm100:
                             row_idx = tdKcdK[0, i, 0][0]
                             if row_idx < seqlen.seqlen_k - self.cluster_tile_n * work_n:
                                 for j in cutlass.range_constexpr(tdKgdK.shape[2]):
-                                    cute.copy(gmem_tiled_copy_zero_dK, zero, tdKgdK[None, i, j])
+                                    # Columns past head_dim belong to the next head or token.
+                                    col_idx = tdKcdK[0, i, j][1]
+                                    if (
+                                        const_expr(not self.check_hdim_oob)
+                                        or col_idx < self.head_dim
+                                    ):
+                                        cute.copy(gmem_tiled_copy_zero_dK, zero, tdKgdK[None, i, j])
                     else:
                         for i in cutlass.range_constexpr(tdVgdV.shape[1]):
                             row_idx = tdVcdV[0, i, 0][0]
                             if row_idx < seqlen.seqlen_k - self.cluster_tile_n * work_n:
                                 for j in cutlass.range_constexpr(tdVgdV.shape[2]):
-                                    cute.copy(gmem_tiled_copy_zero_dV, zero, tdVgdV[None, i, j])
+                                    col_idx = tdVcdV[0, i, j][1]
+                                    if (
+                                        const_expr(not self.check_hdim_v_oob)
+                                        or col_idx < self.head_dim_v
+                                    ):
+                                        cute.copy(gmem_tiled_copy_zero_dV, zero, tdVgdV[None, i, j])
 
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
