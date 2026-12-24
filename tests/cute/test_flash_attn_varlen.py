@@ -179,8 +179,8 @@ def test_hd256_varlen_epilogue(seqlens, causal):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (10, 11),
-    reason="SM100/SM110-only test",
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 11),
+    reason="SM90/SM100/SM110-only test",
 )
 @pytest.mark.parametrize("mode", ("plain", "causal", "local"))
 @pytest.mark.parametrize("num_heads_q", (2, 8))
@@ -188,6 +188,9 @@ def test_hd256_varlen_epilogue(seqlens, causal):
 @pytest.mark.parametrize("poison", ("q", "do", "both"))
 def test_varlen_backward_ignores_nan_padded_q_or_do(mode, num_heads_q, head_dim, poison):
     torch.manual_seed(1234)
+    # SM90 head_dim=256 tiles KV at tile_n=48 (6 atomic dQ summands for seqlen_k=256 vs 2
+    # commutative summands at tile_n=128), so deterministic=True fixes the dQ reduction order.
+    deterministic = torch.cuda.get_device_capability()[0] == 9 and head_dim == 256
     cu_seqlens_q = torch.tensor((0, 263, 526), device="cuda", dtype=torch.int32)
     cu_seqlens_k = torch.tensor((0, 256, 512), device="cuda", dtype=torch.int32)
     q0 = torch.randn(640, num_heads_q, head_dim, device="cuda", dtype=torch.bfloat16)
@@ -204,13 +207,16 @@ def test_varlen_backward_ignores_nan_padded_q_or_do(mode, num_heads_q, head_dim,
         grad = grad_out.clone()
         grad[526:] = padded_do
         out, _ = flash_attn_varlen_func(
-            q, k, v,
+            q,
+            k,
+            v,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=263,
             max_seqlen_k=256,
             causal=mode == "causal",
             window_size=(64, 16) if mode == "local" else (None, None),
+            deterministic=deterministic,
         )
         out.backward(grad)
         return q.grad[:526], k.grad, v.grad
@@ -229,9 +235,74 @@ def test_varlen_backward_ignores_nan_padded_q_or_do(mode, num_heads_q, head_dim,
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires SM90 backward",
+)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("d,dv", ((64, 64), (96, 64), (192, 128), (256, 256)))
+@maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1")
+def test_sm90_varlen_backward_nan_q_do_shapes(dtype, d, dv):
+    """Non-deterministic SM90 ragged Q/dO TMA bounding across fp16/bf16 and asymmetric head dims."""
+    torch.manual_seed(1234)
+    cu_seqlens_q = torch.tensor((0, 193, 386), device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.tensor((0, 256, 512), device="cuda", dtype=torch.int32)
+    q0 = torch.randn(448, 4, d, device="cuda", dtype=dtype)
+    k0 = torch.randn(512, 4, d, device="cuda", dtype=dtype)
+    v0 = torch.randn(512, 4, dv, device="cuda", dtype=dtype)
+    out, lse = flash_attn_varlen_func(
+        q0[:386],
+        k0,
+        v0,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=193,
+        max_seqlen_k=256,
+        causal=True,
+        return_lse=True,
+    )
+    out_padded = torch.empty((448, 4, dv), device="cuda", dtype=dtype)
+    out_padded[:386].copy_(out)
+    out_padded[386:].zero_()
+    dout0 = torch.randn_like(out_padded)
+
+    # Poison BOTH following-sequence interior rows [193, 386) (which a launch-wide 386-row TMA
+    # descriptor would still read during sequence 0's final Q tile [192, 256)) AND rows [386, 448)
+    # past total_q, then verify sequence 0's gradients (dq[:193], dk[:256], dv[:256]) match 0-fill.
+    def run_bwd_view(fill_val):
+        q_buf = q0.clone()
+        dout_buf = dout0.clone()
+        q_buf[193:] = fill_val
+        dout_buf[193:] = fill_val
+        out_view = out_padded.clone()
+        out_view[193:] = 0.0
+        dq, dk, dv_g = _flash_attn_bwd(
+            q_buf[:386],
+            k0,
+            v0,
+            out_view[:386],
+            dout_buf[:386],
+            lse,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=193,
+            max_seqlen_k=256,
+            causal=True,
+        )[:3]
+        return dq[:193], dk[:256], dv_g[:256]
+
+    ref = run_bwd_view(0.0)
+    got = run_bwd_view(float("nan"))
+    if is_fake_mode():
+        return
+    for g, r in zip(got, ref):
+        assert torch.isfinite(g).all()
+        torch.testing.assert_close(g, r, rtol=1e-2, atol=2e-3)
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (10, 11),
-    reason="SM100/SM110-only test",
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 11),
+    reason="SM90/SM100/SM110-only test",
 )
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("num_heads_q", (2, 8))
