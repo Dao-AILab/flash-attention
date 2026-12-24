@@ -29,6 +29,7 @@ from flash_attn.cute.config import (
     MlaFwdConfig,
     MlaFwdHeuristicInputs,
     PvNormalizer,
+    _cap_splits_for_partial_mem,
     bwd_q_subtile_factor,
     bwd_selection_reads_num_sms,
     config_kv_subtile_factor,
@@ -990,6 +991,28 @@ def _flash_attn_fwd(
             has_descale=has_descale,
         ),
     )
+    # get_scheduler_metadata only knows batch_size * max_seqlen_q. A padded Q buffer
+    # can be larger, and out_partial covers every physical row. If it would exceed
+    # the cap, discard the old per-sequence split counts and their tile offsets.
+    if (
+        auto_splits
+        and qv is None
+        and inputs.has_caller_scheduler_metadata
+        and config.num_splits > 1
+        and seqlen_k_per_split is None
+        and total_q > batch_size * host_max_seqlen_q
+    ):
+        # Caller metadata selects the standard kernel. Keep that backend on retry.
+        internal_inputs = inputs._replace(
+            has_caller_scheduler_metadata=False,
+            has_tile_count_semaphore=False,
+            requested_use_swapab=False,
+        )
+        if _cap_splits_for_partial_mem(config.num_splits, internal_inputs) < config.num_splits:
+            scheduler_metadata = None
+            inputs = internal_inputs
+            config = select_fwd_config(inputs)
+
     # The config is chosen; from here on the window only reaches the kernels, so use the clamped sides.
     window_size_left, window_size_right = kernel_window_left, kernel_window_right
     num_splits = config.num_splits
@@ -4411,6 +4434,8 @@ def flash_attn_varlen_func(
         int32[1] semaphore per stream. The kernel resets it at exit; concurrent launches must
         not share it. On SM100 hd256 that call may select a different exp2 emulation than the
         routed one, so outputs need not be bitwise equal.
+        If automatic SplitKV would exceed the partial-output budget on a padded Q buffer,
+        the forward recomputes the schedule using the buffer capacity.
 
     seqlen_k_per_split: when using dynamic (per-batch) num_splits, can set a fixed seqlen_k to be
         covered per split for bitwise reproducibility.
