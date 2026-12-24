@@ -555,6 +555,66 @@ def test_flash_attn_varlen_backward_non_aligned_head_dim(head_dim, causal):
         torch.testing.assert_close(grad.float(), grad_ref, atol=0.05, rtol=0.05)
 
 
+@pytest.mark.parametrize("head_dim", [8, 72])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_varlen_backward_empty_q_non_aligned_head_dim(head_dim):
+    """Sequences with keys but no queries get zero dK / dV. With head_dim not a multiple of
+    32 the zero-fill must stay within head_dim: dk / dv here end right before a canary row."""
+    torch.manual_seed(0)
+    device = "cuda"
+    dtype = torch.bfloat16
+    nheads = 4
+    seqlens_q = [37, 0, 64, 0]
+    seqlens_k = [50, 77, 64, 129]
+    total_q, total_k = sum(seqlens_q), sum(seqlens_k)
+    cu_seqlens_q, cu_seqlens_k = (
+        torch.tensor([0, *itertools.accumulate(s)], device=device, dtype=torch.int32)
+        for s in (seqlens_q, seqlens_k)
+    )
+    q = torch.randn(total_q, nheads, head_dim, device=device, dtype=dtype)
+    k = torch.randn(total_k, nheads, head_dim, device=device, dtype=dtype)
+    v = torch.randn(total_k, nheads, head_dim, device=device, dtype=dtype)
+    varlen_args = dict(
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max(seqlens_q),
+        max_seqlen_k=max(seqlens_k),
+    )
+    out, lse, *_ = _flash_attn_fwd(q, k, v, return_lse=True, **varlen_args)
+    dout = torch.randn_like(out)
+    canary = 7.0
+    dk_buf = torch.full((total_k + 1, nheads, head_dim), canary, device=device, dtype=dtype)
+    dv_buf = torch.full_like(dk_buf, canary)
+    _, dk, dv = _flash_attn_bwd(
+        q, k, v, out, dout, lse, dk=dk_buf[:total_k], dv=dv_buf[:total_k], **varlen_args
+    )
+
+    if is_fake_mode():
+        return
+
+    for name, buf in (("dk", dk_buf), ("dv", dv_buf)):
+        assert torch.all(buf[total_k:] == canary), f"{name}: write past the end of the tensor"
+    q_ref, k_ref, v_ref = (x.float().requires_grad_() for x in (q, k, v))
+    out_ref = torch.cat(
+        [
+            torch.nn.functional.scaled_dot_product_attention(
+                qi.transpose(0, 1), ki.transpose(0, 1), vi.transpose(0, 1)
+            ).transpose(0, 1)
+            for qi, ki, vi in zip(
+                q_ref.split(seqlens_q), k_ref.split(seqlens_k), v_ref.split(seqlens_k)
+            )
+            if qi.shape[0] > 0
+        ]
+    )
+    dk_ref, dv_ref = torch.autograd.grad(out_ref, (k_ref, v_ref), dout.float())
+    for grad, grad_ref in ((dk, dk_ref), (dv, dv_ref)):
+        for g, g_ref, seqlen_q in zip(grad.split(seqlens_k), grad_ref.split(seqlens_k), seqlens_q):
+            if seqlen_q == 0:
+                assert torch.all(g == 0)
+            else:
+                torch.testing.assert_close(g.float(), g_ref, atol=0.05, rtol=0.05)
+
+
 @pytest.mark.skipif(
     not (IS_SM100 or IS_SM110), reason="SM100/SM110 backward value-dimension regression"
 )
