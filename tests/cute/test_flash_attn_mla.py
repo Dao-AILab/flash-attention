@@ -3903,10 +3903,16 @@ def test_flash_attn_mla_2cta_sm100_clc_barrier_not_nested(direction, tmp_path):
     import subprocess
     import sys
 
-    if not (IS_SM100 or (USE_FAKE_TENSOR and os.getenv("CUTE_DSL_ARCH", "").startswith("sm_100"))):
-        pytest.skip("requires SM100 or fake-tensor SM100 compilation")
+    if not (
+        IS_SM100
+        or IS_SM110
+        or (USE_FAKE_TENSOR and os.getenv("CUTE_DSL_ARCH", "").startswith("sm_100"))
+    ):
+        pytest.skip("requires SM100/SM110 or fake-tensor SM100 compilation")
+    if os.getenv("FLASH_ATTENTION_TEST_EXPECT_CACHED") == "1":
+        pytest.skip("compile-only PTX check runs in pass 1")
     script = r"""
-import pathlib, sys, torch
+import sys, torch
 from flash_attn.cute.interface import _flash_attn_bwd_sparse_mla, _flash_attn_fwd
 from flash_attn.cute.testing import maybe_fake_tensor_mode
 
@@ -3934,10 +3940,10 @@ compile_target()
         FLASH_ATTENTION_FAKE_TENSOR="1",
         FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED="0",
         FLASH_ATTENTION_MLA_1CTA="0",
-        CUTE_DSL_ARCH="sm_100a",
         CUTE_DSL_KEEP_PTX="1",
         CUTE_DSL_DUMP_DIR=str(tmp_path),
     )
+    env.setdefault("CUTE_DSL_ARCH", "sm_100a")
     env.setdefault("FLASH_ATTENTION_NUM_SMS", "148")
     proc = subprocess.run([sys.executable, "-c", script, direction], env=env, capture_output=True, text=True, timeout=300)
     assert proc.returncode == 0, proc.stderr[-4000:]
