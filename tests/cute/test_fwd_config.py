@@ -1304,6 +1304,32 @@ def test_sm100_hd512_tile_mn_validation():
             select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
 
 
+def test_sm100_hd512_paged_prefill_split_budget():
+    inputs = make_inputs(
+        head_dim=512, head_dim_v=512, num_heads=8, num_heads_kv=1, num_sms=152,
+        has_cu_seqlens_q=True, total_q=320, batch_size=2, max_seqlen_q=300,
+        page_size=128, has_seqused_k=True, max_seqlen_k=32768, min_seqlen_k=8192,
+        causal=True, requested_num_splits=None,
+    )
+    # [20, 300] needs at most 41 packed tiles. Three splits fit in one wave.
+    cfg = select_fwd_config(inputs)
+    assert (cfg.tile_m, cfg.tile_n, cfg.num_splits, cfg.use_2cta_instrs) == (64, 64, 3, False)
+    for changes in (
+        dict(min_seqlen_k=None),  # A long page table can accompany a short replay.
+        dict(min_seqlen_k=4096),
+        dict(total_q=600),  # At most two splits fit.
+        dict(max_splitkv_partial_bytes=2 * 320 * 8 * 512 * 4),
+        dict(requested_num_splits=1),
+        dict(has_caller_scheduler_metadata=True),
+        dict(requested_tile_m=128, requested_tile_n=128),
+        dict(pack_gqa=False),
+        dict(device_arch=103),
+    ):
+        cfg = select_fwd_config(inputs._replace(**changes))
+        assert cfg.use_2cta_instrs and cfg.num_splits == 1, changes
+    assert select_fwd_config(inputs._replace(requested_num_splits=4)).num_splits == 4
+
+
 def test_sm120_hd512_tile_mn_validation():
     prefill = make_inputs(device_arch=120, head_dim=512, head_dim_v=512)
     cfg_pre = select_fwd_config(prefill._replace(requested_tile_m=64, requested_tile_n=32))

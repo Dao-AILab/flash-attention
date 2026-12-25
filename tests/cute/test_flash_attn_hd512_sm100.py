@@ -194,6 +194,49 @@ def test_hd512_paged_kv_and_empty_seq(page_size, num_splits):
             assert (out[b : b + 1] - ro.squeeze(0)).abs().max().item() < 0.02
 
 
+@pytest.mark.parametrize("page_size", [16, 128])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_auto_split_paged_prefill(page_size, monkeypatch):
+    if torch.cuda.get_device_capability() != (10, 0) or fa_interface.utils._get_disable_2cta_default(
+        is_fwd=True
+    ):
+        pytest.skip("Requires SM100 with 2CTA enabled")
+    monkeypatch.setenv("FLASH_ATTENTION_NUM_SMS", "152")
+    monkeypatch.delenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raising=False)
+    configs, select = [], fa_interface._get_fwd_config
+
+    def spy(*args, **kwargs):
+        config, inputs = select(*args, **kwargs)
+        configs.append((config.use_2cta_instrs, config.num_splits))
+        return config, inputs
+
+    monkeypatch.setattr(fa_interface, "_get_fwd_config", spy)
+    torch.manual_seed(0)
+    lens_q, lens_k = [64, 1], [8192, 8321]
+    pages = math.ceil(max(lens_k) / page_size)
+    q = torch.randn(sum(lens_q), 8, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2 * pages, page_size, 1, 512, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+    table = torch.randperm(2 * pages, device="cuda", dtype=torch.int32).view(2, pages)
+    kwargs = dict(
+        cu_seqlens_q=_cu(lens_q), seqused_k=_i32(lens_k), page_table=table,
+        max_seqlen_q=max(lens_q), max_seqlen_k=max(lens_k),
+        causal=True, return_lse=True, num_splits=0,
+    )
+    flash_attn_varlen_func(q, k, v, **kwargs)
+    assert configs[-1] == (True, 1)
+    out, lse = flash_attn_varlen_func(q, k, v, min_seqlen_k=min(lens_k), **kwargs)
+    # At most nine packed tiles, so 16 splits fit on 152 SMs.
+    assert configs[-1] == (False, 16)
+    if is_fake_mode():
+        return
+    for i, (qi, oi, li) in enumerate(zip(q.split(lens_q), out.split(lens_q), lse.split(lens_q, 1))):
+        ki, vi = [x[table[i]].flatten(0, 1)[:lens_k[i]] for x in (k, v)]
+        ref, ref_lse = _ref(qi, ki, vi, causal=True)
+        torch.testing.assert_close(oi.float(), ref, atol=0.002, rtol=0.02)
+        torch.testing.assert_close(li, ref_lse, atol=1e-4, rtol=1e-5)
+
+
 def _ref_mla_attn(q_rope, k_rope, v, qv, softmax_scale, causal=False):
     _B, Sq, Hq, _Dr = q_rope.shape
     _, Sk, Hkv, _Dv = v.shape
