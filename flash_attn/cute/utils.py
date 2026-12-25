@@ -192,8 +192,7 @@ def _compute_base_hash(func: Callable) -> str:
     hasher = hashlib.sha256(data)
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
-        for cell in func.__closure__:
-            hasher.update(repr(cell.cell_contents).encode())
+        hasher.update(repr(tuple(cell.cell_contents for cell in func.__closure__)).encode())
 
     # Factory-generated score/mask modifiers often capture specialization values
     # as defaults instead of closure cells. Those values affect generated code and
@@ -248,7 +247,14 @@ def hash_callable(
 def create_softcap_scoremod(softcap_val):
     @cute.jit
     def scoremod_premask_fn(
-        acc_S_SSA, batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+        acc_S_SSA,
+        batch_idx,
+        head_idx,
+        q_idx,
+        kv_idx,
+        seqlen_info,
+        aux_tensors,
+        aux_scalars=None,
     ):
         scores = acc_S_SSA / softcap_val
         return softcap_val * cute.math.tanh(scores, fastmath=True)
@@ -259,7 +265,15 @@ def create_softcap_scoremod(softcap_val):
 def create_softcap_scoremod_bwd(softcap_val):
     @cute.jit
     def scoremod_bwd_fn(
-        grad_out_SSA, score_SSA, batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+        grad_out_SSA,
+        score_SSA,
+        batch_idx,
+        head_idx,
+        q_idx,
+        kv_idx,
+        seqlen_info,
+        aux_tensors,
+        aux_scalars=None,
     ):
         scores = score_SSA / softcap_val
         tanh_scores = cute.math.tanh(scores, fastmath=True)
