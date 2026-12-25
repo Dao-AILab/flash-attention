@@ -950,6 +950,11 @@ def _flash_attn_fwd(
         max_seqlen_q = host_max_seqlen_q
     if cu_seqlens_k is not None or seqused_k is not None or page_table is not None:
         max_seqlen_k = host_max_seqlen_k
+    host_min_seqlen_k = (
+        min_seqlen_k
+        if head_dim == 512 and page_table is not None and isinstance(min_seqlen_k, int)
+        else None
+    )
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     if qv is not None:
@@ -980,6 +985,7 @@ def _flash_attn_fwd(
         requested_mma_pv_is_rs=mma_pv_is_rs, requested_intra_wg_overlap=intra_wg_overlap,
         disable_scheduler_metadata=disable_scheduler_metadata,
         seqlen_k_capacity=k_capacity,
+        min_seqlen_k=host_min_seqlen_k,
         requires_grad=requires_grad or any(t.requires_grad for t in aux_tensors or ()),
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
@@ -4402,6 +4408,8 @@ def flash_attn_varlen_func(
 
     min_seqlen_k: for varlen, specifies the minimum kv sequence length for any batch.
         Used with gather_kv_indices to determine if we need oob masking.
+        On SM100 a Python integer lower bound can also enable automatic SplitKV for
+        paged head_dim=512 prefill. The bound must hold across all graph replays.
 
     scheduler_metadata: optional tensors used by certain tile schedulers, for optimization
         and functionality. computed in get_scheduler_metadata. On SM100, eligible padded varlen

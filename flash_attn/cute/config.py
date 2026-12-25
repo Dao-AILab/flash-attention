@@ -181,6 +181,8 @@ class FwdHeuristicInputs(NamedTuple):
     # FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES: max FP32 partial-output bytes for automatic
     # SplitKV selection; None disables the cap. Ignored when requested_num_splits is set.
     max_splitkv_partial_bytes: int | None = DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
+    # Host lower bound valid across graph replays. The page table only bounds KV from above.
+    min_seqlen_k: int | None = None
 
     @property
     def device_capacity(self) -> int:
@@ -313,6 +315,45 @@ def _hd512_num_splits_heuristic(
         if cost < best_cost * margin:
             best_s, best_cost = s, cost
     return best_s
+
+
+def _hd512_paged_prefill_splits(inputs: FwdHeuristicInputs) -> int:
+    """Consider the 64-row 1CTA kernel for a small query batch over long paged KV."""
+    if not (
+        inputs.device_arch == 100
+        and inputs.dtype == "torch.bfloat16"
+        and inputs.has_cu_seqlens_q
+        and inputs.page_size is not None
+        and inputs.causal
+        and inputs.min_seqlen_k is not None
+        and 8192 <= inputs.min_seqlen_k <= inputs.max_seqlen_k
+        and inputs.requested_num_splits is None
+        and inputs.requested_tile_m is None
+        and inputs.requested_tile_n is None
+        and inputs.seqlen_k_per_split is None
+        and not inputs.has_caller_scheduler_metadata
+        and not inputs.has_mask_mod
+        and not inputs.has_learnable_sink
+    ):
+        return 1
+
+    # Each packed tile holds an integral number of tokens. Rounding each
+    # sequence up adds at most tokens_per_tile - 1 rows per sequence.
+    tokens_per_tile = 64 // inputs.qhead_per_kvhead
+    tiles = min(
+        inputs.batch_size * ceil_div(inputs.max_seqlen_q, tokens_per_tile),
+        (inputs.total_q + inputs.batch_size * (tokens_per_tile - 1)) // tokens_per_tile,
+    ) * inputs.num_heads_kv
+    # On GB200, two splits often lose to unsplit 2CTA after the combine.
+    if tiles * 3 > inputs.num_sms:
+        return 1
+    splits = _hd512_num_splits_heuristic(
+        tiles,
+        inputs.num_sms,
+        ceil_div(inputs.min_seqlen_k, 64),
+        _cap_splits_for_partial_mem(32, inputs),
+    )
+    return splits if splits >= 3 else 1
 
 
 def _sm120_hd512_num_splits(
@@ -2075,7 +2116,13 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             and packed_seqlen_q > 64
             and (not pack_gqa or can_pack_128)
         )
-        if use_2cta:
+        prefill_splits = (
+            _hd512_paged_prefill_splits(inputs) if use_2cta and pack_gqa and can_pack_64 else 1
+        )
+        if prefill_splits > 1:
+            tile_m, tile_n, num_splits = 64, 64, prefill_splits
+            use_2cta = False
+        elif use_2cta:
             tile_m, tile_n, num_splits = 128, 128, 1
         else:
             pack_gqa = (
