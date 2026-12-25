@@ -1205,6 +1205,17 @@ class FlashAttentionBackwardSm90:
             qhead_per_kvhead=1,
             transpose_indices=self.SdP_swapAB,
         )
+        # Zero out OOB Q/KV positions after score_mod_bwd (e.g. 0 / 0 from singular score_mod_bwd)
+        q_idx_pos = cutlass.const_expr(1 if self.SdP_swapAB else 0)
+        kv_idx_pos = cutlass.const_expr(0 if self.SdP_swapAB else 1)
+        for i in cutlass.range(cute.size(grad_tensor), unroll_full=True):
+            q_idx = tScS[i][q_idx_pos]
+            kv_idx = tScS[i][kv_idx_pos]
+            grad_tensor[i] = (
+                Float32(0.0)
+                if (q_idx >= seqlen_info.seqlen_q or kv_idx >= seqlen_info.seqlen_k)
+                else grad_tensor[i]
+            )
 
     @cute.jit
     def mma(
@@ -1641,9 +1652,10 @@ class FlashAttentionBackwardSm90:
         for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
             lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
             for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
-                acc_S_mn[r, c] = cute.math.exp2(
-                    acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True
-                )
+                prob = cute.math.exp2(acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True)
+                if const_expr(self.score_mod is not None):
+                    prob = Float32(0.0) if lse_val == Float32.inf else prob
+                acc_S_mn[r, c] = prob
         tLSErdPsum = copy_utils.load_s2r(tLSEsdPsum[None, smem_idx_dO])
 
         # Convert P from f32 -> f16
