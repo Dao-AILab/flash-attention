@@ -1381,6 +1381,47 @@ def test_flash_attn_kvcache_cache_batch_idx_length():
     assert not out.isnan().any()
 
 
+@pytest.mark.parametrize("append_knew", [False, True])
+def test_flash_attn_kvcache_paged_block_table_bounds(append_knew):
+    # Same check as test_flash_attn.py::test_flash_attn_kvcache_paged_block_table_bounds.
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, nheads, d, page_block_size, num_blocks = 1, 1, 64, 256, 4
+    k_cache_paged = torch.randn(num_blocks, page_block_size, nheads, d, device=device, dtype=dtype)
+    v_cache_paged = torch.randn_like(k_cache_paged)
+    # One column of a wider table: the memory right after it holds valid block indices.
+    block_table = torch.zeros(batch_size, num_blocks, dtype=torch.int32, device=device)[:, :1]
+    capacity = page_block_size
+
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype) if append_knew else None
+    v = torch.randn_like(k) if append_knew else None
+
+    with pytest.raises(RuntimeError, match="block_table"):
+        flash_attn_with_kvcache(
+            q,
+            k_cache_paged,
+            v_cache_paged,
+            k,
+            v,
+            cache_seqlens=capacity if append_knew else capacity + 1,
+            block_table=block_table,
+        )
+
+    # Positive control: ending exactly at capacity must NOT raise.
+    out = flash_attn_with_kvcache(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        k,
+        v,
+        cache_seqlens=capacity - 1 if append_knew else capacity,
+        block_table=block_table,
+    )
+    assert out.shape == (batch_size, 1, nheads, d)
+    assert not out.isnan().any()
+
+
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("d", [32, 40, 59, 64, 80, 96, 111, 128, 160, 192, 224, 256])

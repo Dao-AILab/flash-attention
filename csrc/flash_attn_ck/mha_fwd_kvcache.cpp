@@ -7,6 +7,8 @@
 #include "fmha_fwd.hpp"
 #include "rotary.hpp"
 
+#include <c10/cuda/CUDAGraphsC10Utils.h>
+
 fmha_fwd_appendkv_traits get_ck_fmha_fwd_appendkv_traits(std::string dtype,
                                                         int head_size,
                                                         int rotary_dim,
@@ -445,6 +447,16 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
         CHECK_DEVICE(seqlens_k);
         CHECK_CONTIGUOUS(seqlens_k);
         CHECK_SHAPE(seqlens_k, batch_size);
+        // .max().item() synchronizes with the host, so skip this check during graph capture.
+        // Callers must keep sequence lengths within capacity on every graph replay.
+        if (paged_KV && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+            const int max_seqlen_k = seqlens_k.max().item<int>() + seqlen_knew;
+            TORCH_CHECK(max_seqlen_k <= seqlen_k,
+                        "Paged KV cache: max(seqlens_k)", seqlen_knew > 0 ? " + seqlen_knew" : "", " (= ", max_seqlen_k,
+                        ") exceeds the capacity addressable by block_table (max_num_blocks_per_seq * page_block_size = ",
+                        seqlen_k, "). Allocate more columns in block_table, otherwise the kernel would index block_table "
+                        "out of bounds.");
+        }
     }
 
     int rotary_dim = 0;
