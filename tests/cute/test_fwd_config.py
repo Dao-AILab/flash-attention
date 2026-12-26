@@ -28,6 +28,7 @@ from flash_attn.cute.config import (
     select_registers,
     select_sm100_smem_layout,
     sm100_fwd_smem_bytes,
+    sm80_fwd_smem_bytes,
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
     SM90_SMEM_BYTES,
@@ -1529,3 +1530,96 @@ def test_max_splitkv_partial_bytes_env_override(monkeypatch):
         monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", bad)
         with pytest.raises(ValueError, match="FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES"):
             utils._get_max_splitkv_partial_bytes_override(default)
+
+
+@pytest.mark.parametrize("arch", [120, 121])
+@pytest.mark.parametrize("head_dim,head_dim_v", [(64, 64), (128, 128), (64, 128), (128, 64)])
+def test_sm120_mxfp8_qk_select_and_validate(arch, head_dim, head_dim_v):
+    inputs = make_inputs(
+        dtype="torch.float8_e4m3fn",
+        device_arch=arch,
+        head_dim=head_dim,
+        head_dim_v=head_dim_v,
+        num_heads=24,
+        num_heads_kv=8,
+        mxfp8_path="qk",
+    )
+    config = select_fwd_config(inputs)
+    assert config.device_capacity == 12
+    assert (config.tile_m, config.tile_n) == (128, 128)
+    assert config.num_splits == 1
+    assert not config.pack_gqa
+    validate_fwd_config(config, inputs)
+    assert not select_fwd_config(inputs._replace(pack_gqa=True)).pack_gqa
+    with pytest.raises(ValueError, match="pack_gqa|PackGQA"):
+        validate_fwd_config(config, inputs._replace(pack_gqa=True))
+    with pytest.raises(ValueError, match="MXFP8 forward requires 128 x 128 tiles"):
+        validate_fwd_config(replace(config, tile_n=64), inputs)
+    with pytest.raises(ValueError, match="MXFP8 forward requires 128 x 128 tiles"):
+        validate_fwd_config(replace(config, pack_gqa=True), inputs)
+    with pytest.raises(ValueError, match="num_splits"):
+        validate_fwd_config(replace(config, num_splits=2), inputs)
+    assert sm80_fwd_smem_bytes(inputs, tile_m=128, tile_n=128) <= 99 * 1024
+
+
+def test_sm120_mxfp8_qk_smem_bytes_and_rejections():
+    inputs = make_inputs(
+        dtype="torch.float8_e4m3fn",
+        device_arch=120,
+        head_dim=128,
+        head_dim_v=128,
+        num_heads=24,
+        num_heads_kv=8,
+        mxfp8_path="qk",
+    )
+    assert sm80_fwd_smem_bytes(inputs, tile_m=128, tile_n=128) == 66560
+    assert (
+        sm80_fwd_smem_bytes(inputs._replace(head_dim=64, head_dim_v=64), tile_m=128, tile_n=128)
+        == 33792
+    )
+    with pytest.raises(ValueError, match="Native MXFP8 PV forward requires SM10x"):
+        select_fwd_config(inputs._replace(mxfp8_path="pv"))
+    with pytest.raises(ValueError, match="MXFP8 forward requires SM10x"):
+        select_fwd_config(inputs._replace(device_arch=90))
+    config = select_fwd_config(inputs)
+    for head_dim, head_dim_v in [(256, 256), (96, 96)]:
+        bad_inputs = inputs._replace(head_dim=head_dim, head_dim_v=head_dim_v)
+        with pytest.raises(ValueError, match="supports head dims 64 and 128"):
+            select_fwd_config(bad_inputs)
+        with pytest.raises(ValueError, match="supports head dims 64 and 128"):
+            validate_fwd_config(config, bad_inputs)
+
+
+@pytest.mark.parametrize("arch", [120, 121])
+@pytest.mark.parametrize("requested_num_splits", [1, None])
+@pytest.mark.parametrize(
+    "hq,hkv,window_left",
+    [(24, 8, -1), (24, 8, 1023), (32, 2, -1), (32, 2, 2047)],
+)
+def test_sm12x_mxfp8_qk_gqa_and_auto_splits(arch, requested_num_splits, hq, hkv, window_left):
+    causal, local, left, right = interface._resolve_causal_local_window(
+        True, None if window_left < 0 else window_left, 0
+    )
+    inputs = make_inputs(
+        dtype="torch.float8_e4m3fn",
+        device_arch=arch,
+        head_dim=128,
+        head_dim_v=128,
+        num_heads=hq,
+        num_heads_kv=hkv,
+        mxfp8_path="qk",
+        causal=causal,
+        local=local,
+        window_size_left=left,
+        window_size_right=right,
+        requested_num_splits=requested_num_splits,
+        pack_gqa=False,
+    )
+    assert (inputs.causal, inputs.local, inputs.window_size_left, inputs.window_size_right) == (
+        (True, False, None, None) if window_left < 0 else (False, True, window_left, 0)
+    )
+    config = select_fwd_config(inputs)
+    assert config.device_capacity == 12
+    assert (config.tile_m, config.tile_n, config.num_splits) == (128, 128, 1)
+    assert not config.pack_gqa
+    validate_fwd_config(config, inputs)
