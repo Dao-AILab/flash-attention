@@ -1342,6 +1342,20 @@ def test_flash_attn_kvcache_rotary_keeps_q(seqlen_q, d, nheads_k, causal, rotary
     assert torch.equal(run(), out)
 
 
+@pytest.mark.parametrize("arg", ["cache_leftpad", "softcap"])
+def test_flash_attn_kvcache_unsupported_args(arg):
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, seqlen_k, nheads, d = 2, 256, 2, 64
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    value = torch.tensor([3, 7], device=device, dtype=torch.int32) if arg == "cache_leftpad" else 30.0
+
+    with pytest.raises(RuntimeError, match=f"does not support {arg}"):
+        flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=seqlen_k, **{arg: value})
+
+
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("d", [32, 40, 59, 64, 80, 96, 111, 128, 160, 192, 224, 256])

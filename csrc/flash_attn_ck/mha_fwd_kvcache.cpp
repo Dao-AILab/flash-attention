@@ -279,7 +279,7 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
                 std::optional<const at::Tensor> &rotary_cos_,       // seqlen_ro x (rotary_dim / 2)
                 std::optional<const at::Tensor> &rotary_sin_,       // seqlen_ro x (rotary_dim / 2)
                 std::optional<const at::Tensor> &cache_batch_idx_, // indices to index into the KV cache
-                std::optional<const at::Tensor> & /*leftpad_k_*/,   // batch_size
+                std::optional<const at::Tensor> &leftpad_k_,        // batch_size
                 std::optional<at::Tensor> &block_table_,            // batch_size x max_num_blocks_per_seq
                 std::optional<at::Tensor> &alibi_slopes_,           // num_heads or batch_size x num_heads
                 std::optional<at::Tensor> &out_,                    // batch_size x seqlen_q x num_heads x head_size
@@ -287,10 +287,13 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
                 bool is_causal,
                 int window_size_left,
                 int window_size_right,
-                const float /*softcap*/,
+                const float softcap,
                 bool is_rotary_interleaved, // if true, rotary combines indices 0 & 1, else indices 0 & rotary_dim / 2
                 int num_splits)
 {
+    TORCH_CHECK(!leftpad_k_.has_value(), "The CK backend does not support cache_leftpad");
+    TORCH_CHECK(softcap <= 0.0, "The CK backend does not support softcap");
+
     auto q_dtype = q.dtype();
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
                 "FlashAttention only support fp16 and bf16 data type");
