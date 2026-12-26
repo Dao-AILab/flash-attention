@@ -2671,6 +2671,115 @@ def test_flash_attn_kvcache_cache_batch_idx_length():
     assert not out.isnan().any()
 
 
+def _kvcache_append_ref(q, k_cache, v_cache, k_new, v_new, cache_seqlens):
+    # fp32 reference for a non-causal kvcache call with an appended k/v. Returns the output and
+    # the caches as the kernel should leave them.
+    b, _, nheads, d = q.shape
+    nheads_k = k_cache.shape[2]
+    seqlen_k, seqlen_knew = k_cache.shape[1], k_new.shape[1]
+    k_upd, v_upd = k_cache.clone(), v_cache.clone()
+    for i in range(b):
+        s = int(cache_seqlens[i])
+        k_upd[i, s : s + seqlen_knew] = k_new[i]
+        v_upd[i, s : s + seqlen_knew] = v_new[i]
+    k = repeat(k_upd.float(), "b s h d -> b s (h g) d", g=nheads // nheads_k)
+    v = repeat(v_upd.float(), "b s h d -> b s (h g) d", g=nheads // nheads_k)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k) / math.sqrt(d)
+    valid = torch.arange(seqlen_k, device=q.device)[None, :] < (cache_seqlens.long() + seqlen_knew)[:, None]
+    scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+    out = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(dim=-1), v)
+    return out, k_upd, v_upd
+
+
+def _kvcache_append_check(q, k_cache, v_cache, k_new, v_new, cache_seqlens, dtype):
+    out_ref, k_ref, v_ref = _kvcache_append_ref(q, k_cache, v_cache, k_new, v_new, cache_seqlens)
+    out = flash_attn_with_kvcache(q, k_cache, v_cache, k=k_new, v=v_new, cache_seqlens=cache_seqlens)
+    torch.cuda.synchronize()
+    assert out.shape == q.shape
+    assert torch.isfinite(out).all()
+    tol = 2e-3 if dtype == torch.float16 else 1.6e-2
+    print(f"Output max diff: {(out.float() - out_ref).abs().max().item()}")
+    torch.testing.assert_close(out.float(), out_ref, atol=tol, rtol=tol)
+    # The append itself must land exactly where the reference put it.
+    assert torch.equal(k_cache, k_ref)
+    assert torch.equal(v_cache, v_ref)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM or torch.version.hip is not None, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize(
+    "nheads,nheads_k,seqlen_k",
+    [
+        (32, 2, 8),  # ngroups = 16 > seqlen_k: rejected before the fix (#3257 repro)
+        (16, 1, 4),  # ngroups = 16 > seqlen_k, single KV head
+        (8, 1, 8),  # ngroups == seqlen_k: accepted before and after
+        (8, 2, 16),  # ngroups = 4 < seqlen_k: accepted before and after
+    ],
+)
+def test_flash_attn_kvcache_gqa_decode_append_small_cache(nheads, nheads_k, seqlen_k, d, dtype):
+    # Regression test for issue #3257. For a one-token GQA decode, mha_fwd_kvcache rewrites
+    # seqlen_q to ngroups = nheads / nheads_k, and the append length check compared that
+    # against seqlen_k, so valid appends were rejected when ngroups > seqlen_k.
+    torch.random.manual_seed(0)
+    device, batch_size = "cuda", 3
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    k_new = torch.randn(batch_size, 1, nheads_k, d, device=device, dtype=dtype)
+    v_new = torch.randn_like(k_new)
+    # Empty, partly filled, and one slot left (the append fills the cache exactly).
+    cache_seqlens = torch.tensor([0, seqlen_k // 2, seqlen_k - 1], device=device, dtype=torch.int32)
+    _kvcache_append_check(q, k_cache, v_cache, k_new, v_new, cache_seqlens, dtype)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM or torch.version.hip is not None, reason="the length check is only in the CUDA extension")
+def test_flash_attn_kvcache_mha_seqlen_q_gt_seqlen_k_append():
+    # Plain MHA (no GQA rewrite) with more queries than cache slots and a short append. Rejected
+    # before the fix for #3257, which checked seqlen_q rather than the length of k.
+    torch.random.manual_seed(0)
+    device, dtype = "cuda", torch.float16
+    batch_size, nheads, d, seqlen_q, seqlen_k = 2, 4, 64, 16, 8
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    k_new = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    v_new = torch.randn_like(k_new)
+    cache_seqlens = torch.tensor([3, 7], device=device, dtype=torch.int32)
+    _kvcache_append_check(q, k_cache, v_cache, k_new, v_new, cache_seqlens, dtype)
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM or torch.version.hip is not None, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("nheads,nheads_k", [(2, 2), (8, 2)])  # MHA, and GQA (ngroups = 4)
+def test_flash_attn_kvcache_knew_longer_than_cache(nheads, nheads_k):
+    # Regression test for issue #3257. A k longer than the cache must be rejected; the old check
+    # compared seqlen_q instead, so it was accepted. The cache is a view into a larger buffer so
+    # that, without the check, an append past the cache lands in a sentinel region of this test's
+    # own memory.
+    torch.random.manual_seed(0)
+    device, dtype = "cuda", torch.float16
+    batch_size, d, seqlen_k, seqlen_knew, extra = 1, 64, 8, 16, 32
+    sentinel = 7.0
+    k_buf = torch.full((batch_size, seqlen_k + extra, nheads_k, d), sentinel, device=device, dtype=dtype)
+    v_buf = torch.full_like(k_buf, sentinel)
+    k_cache, v_cache = k_buf[:, :seqlen_k], v_buf[:, :seqlen_k]
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_new = torch.zeros(batch_size, seqlen_knew, nheads_k, d, device=device, dtype=dtype)
+    v_new = torch.zeros_like(k_new)
+    cache_seqlens = torch.zeros(batch_size, device=device, dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="seqlen <= the seqlen of the KV cache"):
+        flash_attn_with_kvcache(q, k_cache, v_cache, k=k_new, v=v_new, cache_seqlens=cache_seqlens)
+    torch.cuda.synchronize()
+    assert (k_buf[:, seqlen_k:] == sentinel).all() and (v_buf[:, seqlen_k:] == sentinel).all()
+
+    # Positive control at the boundary: k exactly as long as the cache, starting empty.
+    k_new_ok = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=dtype)
+    v_new_ok = torch.randn_like(k_new_ok)
+    _kvcache_append_check(q, k_cache, v_cache, k_new_ok, v_new_ok, cache_seqlens, dtype)
+    assert (k_buf[:, seqlen_k:] == sentinel).all() and (v_buf[:, seqlen_k:] == sentinel).all()
+
+
 @pytest.mark.parametrize("append_knew", [False, True])
 def test_flash_attn_kvcache_paged_cuda_graph(append_knew):
     torch.manual_seed(0)
