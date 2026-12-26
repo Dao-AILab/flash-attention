@@ -475,6 +475,7 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
         CHECK_DEVICE(cache_batch_idx);
         CHECK_CONTIGUOUS(cache_batch_idx);
         TORCH_CHECK(cache_batch_idx.scalar_type() == torch::kInt32, "cache_batch_idx must have dtype int32");
+        CHECK_SHAPE(cache_batch_idx, batch_size);
     }
 
     num_splits = flash::override_num_splits_if_necessary(

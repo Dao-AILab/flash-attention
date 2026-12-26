@@ -1356,6 +1356,31 @@ def test_flash_attn_kvcache_unsupported_args(arg):
         flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=seqlen_k, **{arg: value})
 
 
+def test_flash_attn_kvcache_cache_batch_idx_length():
+    # Same check as test_flash_attn.py::test_flash_attn_kvcache_cache_batch_idx_length.
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, seqlen_k, nheads, d = 4, 256, 2, 64
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    # Slices of one buffer: the memory right after a short slice holds valid indices.
+    buf = torch.tensor([1, 0, 3, 2, 3], device=device, dtype=torch.int32)
+
+    for cache_batch_idx in (buf[:2], buf):  # 2 and 5 indices for 4 sequences
+        with pytest.raises(RuntimeError, match="cache_batch_idx must have shape"):
+            flash_attn_with_kvcache(
+                q, k_cache, v_cache, cache_seqlens=seqlen_k, cache_batch_idx=cache_batch_idx
+            )
+
+    # Positive control: one index per sequence must NOT raise.
+    out = flash_attn_with_kvcache(
+        q, k_cache, v_cache, cache_seqlens=seqlen_k, cache_batch_idx=buf[:batch_size]
+    )
+    assert out.shape == (batch_size, 1, nheads, d)
+    assert not out.isnan().any()
+
+
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("d", [32, 40, 59, 64, 80, 96, 111, 128, 160, 192, 224, 256])
