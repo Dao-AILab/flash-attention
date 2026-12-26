@@ -1301,6 +1301,47 @@ def test_flash_attn_kvcache(
 
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rotary_interleaved", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("nheads_k", [6, 1])
+@pytest.mark.parametrize("d", [59, 64, 128])
+@pytest.mark.parametrize("seqlen_q", [1, 16])
+def test_flash_attn_kvcache_rotary_keeps_q(seqlen_q, d, nheads_k, causal, rotary_interleaved, dtype):
+    # The appendkv kernel rotates q in place, so it must not be given the caller's tensor.
+    device = "cuda"
+    torch.random.manual_seed(0)
+    batch_size, seqlen_k, nheads, rotary_dim = 2, 256, 6, 32
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_q, nheads_k, d, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    cache_seqlens = torch.tensor([5, 100], dtype=torch.int32, device=device)
+    angle = torch.rand(seqlen_k, rotary_dim // 2, device=device) * 2 * math.pi
+    cos, sin = torch.cos(angle).to(dtype=dtype), torch.sin(angle).to(dtype=dtype)
+
+    def run():
+        return flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            k,
+            v,
+            rotary_cos=cos,
+            rotary_sin=sin,
+            cache_seqlens=cache_seqlens,
+            causal=causal,
+            rotary_interleaved=rotary_interleaved,
+        )
+
+    q_orig = q.clone()
+    out = run()
+    assert torch.equal(q, q_orig)
+    # Appending the same k, v at the same positions again leaves the cache as it was.
+    assert torch.equal(run(), out)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("d", [32, 40, 59, 64, 80, 96, 111, 128, 160, 192, 224, 256])

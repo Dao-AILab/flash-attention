@@ -488,6 +488,9 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
     ck_tile::stream_config stream_config{stream};
 
     if (seqlen_knew > 0 || rotary_dim > 0) {
+        // The appendkv kernel stores the rotated query back to q_ptr, so don't pass it the caller's q.
+        if (rotary_dim > 0 && head_size_og % 8 == 0) { q_padded = q.clone(); }
+
         auto appendkv_traits =
             get_ck_fmha_fwd_appendkv_traits(q_dtype_str, head_size_8x, rotary_dim, is_rotary_interleaved);
 
