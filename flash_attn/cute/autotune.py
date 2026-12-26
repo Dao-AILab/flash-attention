@@ -235,14 +235,11 @@ def _compile_barrier(
 def compile_bucket(
     config: FwdConfig, head_dim_v: int
 ) -> tuple[FwdConfig, tuple[int, int, int] | None]:
-    """Deduplicate exact split counts that share main and combine codegen.
-
-    Main kernels key on fwd_codegen_config; the combine kernel keys on its geometry.
-    """
-    combine = (
-        combine_kernel_geometry(head_dim_v, config.num_splits) if config.num_splits > 1 else None
-    )
-    return fwd_codegen_config(config), combine
+    """Deduplicate split counts that share main and combine codegen."""
+    if config.num_splits <= 1:
+        # Keep dynamic varlen distinct until the runtime key can see the semaphore.
+        return config, None
+    return fwd_codegen_config(config), combine_kernel_geometry(head_dim_v, config.num_splits)
 
 
 def _measure_configs(configs: Sequence[FwdConfig], forward_kwargs: Mapping[str, Any]) -> FwdConfig:

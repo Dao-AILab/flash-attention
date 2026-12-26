@@ -10,17 +10,17 @@ import cutlass.utils.hopper_helpers as sm90_utils_basic
 from cutlass.cute.nvgpu import cpasync, warpgroup
 from cutlass.cute import FastDivmodDivisorV2
 from cutlass import Float32, Int32, Boolean, const_expr
-from cutlass.utils import LayoutEnum
 
 from quack import copy_utils
 from quack import layout_utils
 from quack import sm90_utils
 from quack.sm90_utils import gemm_zero_init, gemm_w_idx
 
-from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+from flash_attn.cute.compat import LayoutEnum, SmemAllocator, TensorMapManager, TensorMapUpdateMode
 from flash_attn.cute.config import Sm90BwdRegisters
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute import utils
+from flash_attn.cute import copy_utils as fa_copy_utils
 from flash_attn.cute.mask import AttentionMask
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
@@ -77,12 +77,11 @@ class FlashAttentionBackwardSm90:
         q_subtile_factor: cutlass.Constexpr[int] = 1,
         dQ_single_wg: bool = False,
         *,
+        hdim_multiple_of: int,
         spt: bool,
         registers: Sm90BwdRegisters,
     ):
         self.dtype = dtype
-        # Swapped dK/dV accumulators put head_dim on WGMMA's 64-row M axis.
-        hdim_multiple_of = 64 if dKV_swapAB else 16
         self.tile_hdim = int(math.ceil(head_dim / hdim_multiple_of) * hdim_multiple_of)
         head_dim_v = head_dim_v if head_dim_v is not None else head_dim
         self.same_hdim_kv = head_dim == head_dim_v
@@ -229,7 +228,7 @@ class FlashAttentionBackwardSm90:
             ]
         ]
         wg_d_dQ = self.num_wg_dQ // self.AtomLayoutMdQ
-        # Accomodate both K and K.T
+        # Accommodate both K and K.T
         self.sK_layout = sm90_utils.make_smem_layout(
             self.dtype,
             LayoutEnum.ROW_MAJOR,
@@ -241,7 +240,7 @@ class FlashAttentionBackwardSm90:
         self.sV_layout = sm90_utils.make_smem_layout(
             self.dtype, LayoutEnum.ROW_MAJOR, (self.tile_n, self.tile_hdimv), None
         )
-        # Accomodate both S and S.T
+        # Accommodate both S and S.T
         wg_n_SdP = self.num_wg_mma // self.AtomLayoutMSdP
         wg_n_dKV = self.AtomLayoutNdKV
         self.sPdS_layout = sm90_utils.make_smem_layout(
@@ -272,8 +271,8 @@ class FlashAttentionBackwardSm90:
         tiled_mma_SdP = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            warpgroup.OperandMajorMode.K,
-            warpgroup.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=maybe_swap_mn(atom_layout_SdP, self.SdP_swapAB),
             tiler_mn=(64, tiler_mn_SdP[1] if not self.SdP_swapAB else tiler_mn_SdP[0]),
@@ -286,10 +285,10 @@ class FlashAttentionBackwardSm90:
             sm90_utils_basic.make_trivial_tiled_mma(
                 self.dtype,
                 self.dtype,
-                warpgroup.OperandMajorMode.MN
+                cute.nvgpu.OperandMajorMode.MN
                 if not self.mma_dkv_is_rs
-                else warpgroup.OperandMajorMode.K,
-                warpgroup.OperandMajorMode.MN,
+                else cute.nvgpu.OperandMajorMode.K,
+                cute.nvgpu.OperandMajorMode.MN,
                 Float32,
                 atom_layout_mnk=maybe_swap_mn(atom_layout_dKV, self.dKV_swapAB),
                 tiler_mn=(64, tiler_mn_d[1] if not self.dKV_swapAB else tiler_mn_d[0]),
@@ -306,8 +305,8 @@ class FlashAttentionBackwardSm90:
         tiled_mma_dQ = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            warpgroup.OperandMajorMode.K if not self.dQ_swapAB else warpgroup.OperandMajorMode.MN,
-            warpgroup.OperandMajorMode.MN if not self.dQ_swapAB else warpgroup.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.MN if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=maybe_swap_mn(atom_layout_dQ, self.dQ_swapAB),
             tiler_mn=(64, tiler_mn_dQ[1] if not self.dQ_swapAB else tiler_mn_dQ[0]),
@@ -505,12 +504,12 @@ class FlashAttentionBackwardSm90:
         )
         if const_expr(self.qhead_per_kvhead == 1):
             mdK_tma = (
-                copy_utils.create_ragged_tensor_for_tma(mdK, ragged_dim=0, ptr_shift=True)
+                fa_copy_utils.create_ragged_tensor_for_tma_store(mdK, ragged_dim=0)
                 if self.varlen_k
                 else mdK
             )
             mdV_tma = (
-                copy_utils.create_ragged_tensor_for_tma(mdV, ragged_dim=0, ptr_shift=True)
+                fa_copy_utils.create_ragged_tensor_for_tma_store(mdV, ragged_dim=0)
                 if self.varlen_k
                 else mdV
             )
@@ -569,7 +568,10 @@ class FlashAttentionBackwardSm90:
             softmax_scale_log2 = LOG2_E
 
         fastdiv_mods = None
-        if const_expr(aux_data.tensors is not None):
+        if const_expr(
+            aux_data.tensors is not None
+            and (self.score_mod is not None or self.score_mod_bwd is not None)
+        ):
             seqlen_q = cute.size(mQ.shape[0])
             seqlen_k = cute.size(mK.shape[0])
             seqlen_q_divmod = FastDivmodDivisorV2(seqlen_q)
@@ -702,7 +704,7 @@ class FlashAttentionBackwardSm90:
                 if const_expr(atom is not None):
                     cpasync.prefetch_descriptor(atom)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         pipeline_producer_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread)
@@ -1152,10 +1154,10 @@ class FlashAttentionBackwardSm90:
             self.vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info,
             constant_q_idx=None,
-            qhead_per_kvhead=self.qhead_per_kvhead,
+            # Pack-GQA factor: the backward does not pack GQA, head_idx is the Q head
+            qhead_per_kvhead=1,
             transpose_indices=self.SdP_swapAB,
         )
 
@@ -1199,7 +1201,8 @@ class FlashAttentionBackwardSm90:
             fastdiv_mods,
             seqlen_info,
             constant_q_idx=None,
-            qhead_per_kvhead=self.qhead_per_kvhead,
+            # Pack-GQA factor: the backward does not pack GQA, head_idx is the Q head
+            qhead_per_kvhead=1,
             transpose_indices=self.SdP_swapAB,
         )
 
@@ -1474,7 +1477,6 @@ class FlashAttentionBackwardSm90:
                         mask_local=self.is_local,
                         mask_mod=self.mask_mod,
                         aux_data=aux_data,
-                        fastdiv_mods=fastdiv_mods,
                     )
                     dKV_accumulate = False
                     for m_block in cutlass.range(m_block_min, m_block_max, unroll=1):
@@ -1507,7 +1509,6 @@ class FlashAttentionBackwardSm90:
                         q_subtile_factor=self.q_subtile_factor,
                         m_block_max=m_block_max,
                         aux_data=aux_data,
-                        fastdiv_mods=fastdiv_mods,
                     )
 
                 if const_expr(self.qhead_per_kvhead == 1):

@@ -10,6 +10,7 @@ import cutlass.cute as cute
 from cutlass import Int32, const_expr, Float32
 from cutlass.cute import FastDivmodDivisorV2
 from cutlass.cutlass_dsl import Arch, BaseDSL
+from flash_attn.cute.compat import SmemAllocator
 import flash_attn.cute.utils as utils
 
 
@@ -153,6 +154,7 @@ class FlashPrepareScheduler:
         virtual_batch_idx_ptr: Optional[cute.Tensor],
         num_nheads_in_l2_ptr: Optional[cute.Tensor],
         n_blocks_per_split: Optional[int],  # overrides heuristic
+        decode_window_left: Optional[int],
         stream: cuda.CUstream,
     ):
         tile_m_divmod = FastDivmodDivisorV2(self.tile_m)
@@ -191,6 +193,7 @@ class FlashPrepareScheduler:
             virtual_batch_idx_ptr,
             num_nheads_in_l2_ptr,
             n_blocks_per_split,
+            decode_window_left,
         ).launch(
             grid=grid,
             block=block,
@@ -221,6 +224,7 @@ class FlashPrepareScheduler:
         virtual_batch_idx_ptr: Optional[cute.Tensor],
         num_nheads_in_l2_ptr: Optional[cute.Tensor],
         n_blocks_per_split: Optional[Int32],
+        decode_window_left: Optional[Int32],
     ):
         bidx, _, _ = cute.arch.block_idx()
         # Let a PDL-launched consumer (SwapAB) start while this kernel runs; it waits for the
@@ -232,7 +236,7 @@ class FlashPrepareScheduler:
         warp_idx = cute.arch.warp_idx()
         lane_idx = cute.arch.lane_idx()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         total_blocks_smem = storage.total_blocks_smem.get_tensor((1,))
 
@@ -269,6 +273,7 @@ class FlashPrepareScheduler:
             mLeftPadK,
             tile_n_divmod,
             num_batch,
+            decode_window_left,
         )
 
         num_splits_dynamic = Int32(1)
@@ -368,6 +373,7 @@ class FlashPrepareScheduler:
         mLeftPadK: Optional[cute.Tensor],
         tile_n_divmod: FastDivmodDivisorV2,
         num_batch: Int32,
+        decode_window_left: Optional[Int32],
     ):
         leftpad_k = (
             mLeftPadK[batch_idx]
@@ -402,10 +408,11 @@ class FlashPrepareScheduler:
         else:
             seqlen_new = seqlen_k_new_static
         seqlen = seqlen - leftpad_k + seqlen_new
+        blocks = (seqlen + self.tile_n - 1) // tile_n_divmod
+        if const_expr(decode_window_left is not None):
+            blocks -= cutlass.max(seqlen - 1 - decode_window_left, 0) // tile_n_divmod
         return (
-            (seqlen + self.tile_n - 1) // tile_n_divmod
-            if batch_idx < num_batch and lane_idx < self.k_num_batch_per_warp
-            else Int32(0)
+            blocks if batch_idx < num_batch and lane_idx < self.k_num_batch_per_warp else Int32(0)
         )
 
     @cute.jit

@@ -148,6 +148,11 @@ def test_compile_barrier_identifies_the_failing_config(monkeypatch):
         _compile_barrier((_BASE_CONFIG, bad), kwargs, workers=2)
 
 
+def test_compile_bucket_distinguishes_dynamic_varlen():
+    dynamic = replace(_BASE_CONFIG, use_dynamic_varlen=True)
+    assert compile_bucket(_BASE_CONFIG, 128) != compile_bucket(dynamic, 128)
+
+
 def test_compile_bucket_deduplicates_exact_split_counts():
     split_two = replace(_BASE_CONFIG, num_splits=2)
     assert compile_bucket(split_two, 128) == compile_bucket(

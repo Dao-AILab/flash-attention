@@ -29,11 +29,12 @@ import cutlass.utils.blockscaled_layout as blockscaled_layout
 from cutlass import pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils import ClcDynamicPersistentTileScheduler
-from cutlass.base_dsl.arch import Arch
-from cutlass.cutlass_dsl import BaseDSL
+from cutlass.cutlass_dsl import Arch, BaseDSL
 
 from quack import copy_utils, layout_utils
 
+from flash_attn.cute.compat import LayoutEnum, SmemAllocator, TmemAllocator
+from flash_attn.cute.copy_utils import store_zero_fp32_row
 from flash_attn.cute.paged_kv import PagedKVManager, resolve_paged_token
 from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
@@ -79,8 +80,10 @@ from flash_attn.cute.utils import AuxData
 from flash_attn.cute.config import (
     SM100_LAUNCH_REGISTERS,
     SM100_MAX_KV_STAGE,
+    SM100_PV_ONES_ALIGN_BYTES,
     SM100_THREADS_PER_CTA,
     FwdConfig,
+    sm100_num_softmax_stats,
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
 )
@@ -146,6 +149,45 @@ def with_stage_stride(layout: cute.ComposedLayout, stage_stride: int) -> cute.Co
     )
 
 
+class OnesSpec(NamedTuple):
+    """One P @ ones MMA and the SMEM layout of its all-ones B tile, for one P dtype."""
+
+    tiled_mma: cute.TiledMma
+    smem_layout: cute.ComposedLayout
+
+
+class OnesMma(NamedTuple):
+    """One P @ ones MMA: the tiled MMA, its TMEM A fragments (last mode: S stage) and SMEM B."""
+
+    tiled_mma: cute.TiledMma
+    tA: cute.Tensor
+    tB: cute.Tensor
+
+
+class PvOnes(NamedTuple):
+    """P @ ones row-sum MMAs: E4M3 P, BF16 P (causal diagonal, sm_107) and the accumulator tiles
+    (last mode: holding stage; see ones_tile)."""
+
+    fp8: OnesMma
+    bf16: OnesMma | None
+    acc: cute.Tensor
+
+
+class OnesLoad(NamedTuple):
+    """TMEM -> RMEM load of the ones MMA's row sum: thread copy, TMEM source, RMEM shape."""
+
+    thr_copy: cute.TiledCopy
+    src: cute.Tensor
+    dst_shape: tuple
+
+
+class DelayedRowSum(NamedTuple):
+    """A row sum the ones MMA supplies some steps late: its load and the per-tile pending registers."""
+
+    load: OnesLoad
+    pending: cute.Tensor
+
+
 class BlockScaledSf(NamedTuple):
     """TMEM scale factors of one block-scaled MMA (A and B) and their SMEM -> TMEM copies."""
 
@@ -192,8 +234,16 @@ class FlashAttentionForwardSm100:
         *,
         config: FwdConfig,
         qk_blockscaled: bool = False,
+        pv_blockscaled: bool = False,
+        pv_normalizer: str = "rounded_p",
     ):
         """config is a validated SM100/SM110 FwdConfig; the kernel copies its fields."""
+        self.pv_blockscaled = pv_blockscaled
+        assert pv_normalizer == "rounded_p" or pv_blockscaled
+        self.pv_fp32_normalizer = pv_normalizer == "fp32"
+        self.pv_causal_bf16 = pv_blockscaled and is_causal
+        if pv_blockscaled:
+            assert qk_blockscaled and not is_local
         self.qk_blockscaled = qk_blockscaled
         if qk_blockscaled:
             assert head_dim in (64, 128) and head_dim_v in (None, 64, 128)
@@ -233,8 +283,44 @@ class FlashAttentionForwardSm100:
             "Only SM 10.x and 11.x are supported"
         # sm_107 block-scaled MMAs consume K=64 per instruction (sm_100/sm_103: K=32).
         self.is_sm107 = self.arch.major == 10 and self.arch.minor >= 7
-        # Two Q stages: QK_i's scale factors alias the other stage's S in TMEM (see mma).
-        self.sf_overlap = qk_blockscaled and self.q_stage == 2
+        # Native PV on sm_107 gives its scale factors dedicated TMEM columns (exclusive allocation).
+        self.dedicated_sf = pv_blockscaled and self.is_sm107
+        # Otherwise, with two Q stages, QK_i's scale factors alias the other stage's S in TMEM
+        # (see mma).
+        self.sf_overlap = qk_blockscaled and self.q_stage == 2 and not self.dedicated_sf
+        # sm_107 native PV schedule (config.SM107_MXFP8_PV_TUNING); validate_fwd_config admits
+        # these fields only on this path.
+        assert self.dedicated_sf or not (
+            config.split_p_k64 or config.sm_stats_mbarrier or config.sm_stats_early
+        ), "split_p_k64 / sm_stats_mbarrier / sm_stats_early need sm_107 native PV"
+        self.sm_stats_mbarrier = config.sm_stats_mbarrier
+        self.sm_stats_early = config.sm_stats_early
+        if self.dedicated_sf:
+            # sm_100/sm_103 split P arrival as for BF16. On sm_107 the split point must be a
+            # multiple of the K=64 PV instruction.
+            self.split_P_arrive = 64 if config.split_p_k64 else 0
+        # NOTE [Rounded-P PV row sums in TMEM]
+        # Rounded-P mode normalizes with the sum of the same quantized P that PV reads. The MMA warp
+        # issues P @ ones on PV's TMEM P operand and an all-ones SMEM B tile (N=pv_ones_n), so each
+        # of the 16 accumulator columns holds that row sum. The accumulator tile of stage s:
+        #
+        # sm_100/sm_103 (pv_ones_step_sum, two Q stages, no spare TMEM): the last 16 columns of
+        # S_{1-s}, dead from softmax_{1-s}'s S load until QK_{1-s}(i+1). Stage s's sum MMA follows
+        # that load (the sf_overlap acquire) and precedes QK_s(i+1), so softmax_s reads it with
+        # S_s(i+1), one step late, before its own sf_overlap release. The tile's last PV has no
+        # next QK to precede, and BF16-band P covers the borrowed columns, so those steps sum P in
+        # software; the first E4M3 step after the band, with nothing pending, does not read them.
+        # E4M3 sums are exact in FP32, so O is bitwise unchanged.
+        #     S_t columns: [0,8) SF of QK_{1-t} | [64,96) E4M3 P_t | [96,104) SF of P_t/V
+        #                  | [112,128) sum(P_{1-t})
+        #
+        # sm_107 (pv_ones_acc_sum): dedicated 16 columns after the scale factors. Every PV,
+        # BF16 band included, accumulates its sum there as it accumulates O, so the correction
+        # warps rescale column 0 with O; column 0 is then the running sum they normalize by.
+        self.pv_ones_step_sum = pv_blockscaled and self.sf_overlap and not self.pv_fp32_normalizer
+        self.pv_ones_acc_sum = self.dedicated_sf and not self.pv_fp32_normalizer
+        self.pv_ones_sum = self.pv_ones_step_sum or self.pv_ones_acc_sum
+        self.pv_ones_n = 16
 
         self.cta_group_size = 2 if self.use_2cta_instrs else 1
         # cta_tiler M covers one CTA; a scheduler work tile spans cta_group_size CTAs (work_q_block).
@@ -367,7 +453,8 @@ class FlashAttentionForwardSm100:
         self.epilogue_warp_ids = (13,)
         self.load_warp_ids = (14,)
         self.empty_warp_ids = (15,)
-        self.tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
+        self.tmem_arch = "sm_107" if self.dedicated_sf else "sm_100"
+        self.tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.tmem_arch)
 
         self.threads_per_cta = cute.arch.WARP_SIZE * len(
             (
@@ -435,6 +522,19 @@ class FlashAttentionForwardSm100:
             for i in range(self.q_stage)
         ]  # e.g., 256, 384
         self.tmem_total = self.tmem_o_offset[-1] + self.head_dim_v_padded
+        self.tmem_sf_base = self.tmem_total
+        # P @ ones accumulator tiles, indexed by the TMEM stage holding them (ones_tile maps a
+        # stage to its tile; NOTE [Rounded-P PV row sums in TMEM]): the first column of holder 0,
+        # then (number of holders, column stride between them).
+        if self.pv_ones_step_sum:
+            self.tmem_ones_offset = self.tmem_s_offset[0] + self.n_block_size - self.pv_ones_n
+            self.tmem_ones_stages = (2, self.tmem_s_offset[1] - self.tmem_s_offset[0])
+        if self.dedicated_sf:
+            self.tmem_total += 16
+        if self.pv_ones_acc_sum:
+            self.tmem_ones_offset = self.tmem_total
+            self.tmem_ones_stages = (self.q_stage, self.pv_ones_n)
+            self.tmem_total += self.q_stage * self.pv_ones_n
         assert self.tmem_total <= self.tmem_alloc_cols
         self.tmem_s_to_p_offset = self.n_block_size // 2
         self.tmem_p_offset = [
@@ -483,6 +583,8 @@ class FlashAttentionForwardSm100:
         tensormap_workspace: Optional[cute.Tensor] = None,  # (num_ctas, 16) Int64, one TMA descriptor per CTA
         mSFQ: cute.Tensor | None = None,
         mSFK: cute.Tensor | None = None,
+        mSFV: cute.Tensor | None = None,
+        mV_bf16: cute.Tensor | None = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -530,16 +632,36 @@ class FlashAttentionForwardSm100:
         # (s, d, h, b) -> (d, s, h, b)
         V_layout_transpose = [1, 0, 2, 3] if const_expr(mCuSeqlensK is None) else [1, 0, 2]
         mV = cute.make_tensor(mV.iterator, cute.select(mV.layout, mode=V_layout_transpose))
+        if const_expr(self.pv_causal_bf16):
+            assert mV_bf16 is not None and mCuSeqlensQ is None and mCuSeqlensK is None
+            mV_bf16 = assume_tensor_aligned(mV_bf16)
+            mV_bf16 = cute.make_tensor(mV_bf16.iterator, cute.select(mV_bf16.layout, mode=[3, 1, 2, 0]))
+        else:
+            mV_bf16 = None
 
         if const_expr(self.qk_blockscaled):
             self.mma_tiler_sf = (*self.mma_tiler_qk[:2], max(128, self.head_dim_padded))
             sf_atom = blockscaled_layout.BlockScaledBasicChunk(MXFP8_SF_VEC_SIZE).layout
             mSFQ = cute.make_tensor(mSFQ.iterator, cute.tile_to_shape(sf_atom, mQ.shape, (2, 1, 3, 4)))
             mSFK = cute.make_tensor(mSFK.iterator, cute.tile_to_shape(sf_atom, mK.shape, (2, 1, 3, 4)))
-            # SFs for QK_i alias the other stage's S, below its BF16 P columns.
-            # The softmax load fence + sf_overlap barrier protects this reuse.
-            self.tmem_sfq_offset = [self.tmem_s_offset[1 - i] for i in range(self.q_stage)]
+            # Without dedicated columns, QK_i's SFs reuse the other S slot below P.
+            # With two Q stages, the softmax load fence + sf_overlap barrier protects reuse;
+            # with one stage, that S slot is unused.
+            self.tmem_sfq_offset = [
+                self.tmem_sf_base if self.dedicated_sf else self.tmem_s_offset[1 - i]
+                for i in range(self.q_stage)
+            ]
             self.tmem_sfk_offset = [offset + 4 for offset in self.tmem_sfq_offset]
+        if const_expr(self.pv_blockscaled):
+            mSFV = cute.make_tensor(mSFV.iterator, cute.tile_to_shape(sf_atom, mV.shape, (2, 1, 3, 4)))
+            # Without dedicated columns, E4M3 P leaves S[96:104] free until the next QK.
+            # The first P-ready arrival already follows all S loads, so SF copies need not
+            # wait for the last P split; same-warp issue order protects their MMA lifetime.
+            self.tmem_sfp_offset = [
+                self.tmem_sf_base + 8 if self.dedicated_sf else self.tmem_s_offset[i] + 96
+                for i in range(self.q_stage)
+            ]
+            self.tmem_sfv_offset = [offset + 4 for offset in self.tmem_sfp_offset]
 
         # check type consistency
         if const_expr(self.q_dtype != self.k_dtype):
@@ -551,7 +673,7 @@ class FlashAttentionForwardSm100:
         q_major_mode = cute.nvgpu.OperandMajorMode.K
         k_major_mode = cute.nvgpu.OperandMajorMode.K
         v_major_mode = cute.nvgpu.OperandMajorMode.MN
-        self.o_layout = cutlass.utils.LayoutEnum.from_tensor(mO)
+        self.o_layout = LayoutEnum.from_tensor(mO)
         # the intermediate tensor p is from tmem & mK-major
         p_source = tcgen05.OperandSource.TMEM
         p_major_mode = cute.nvgpu.OperandMajorMode.K
@@ -576,20 +698,74 @@ class FlashAttentionForwardSm100:
                 )
             else:
                 tiled_mma_qk = sm100_utils_basic.make_blockscaled_trivial_tiled_mma(
-                    self.q_dtype, q_major_mode, k_major_mode,
+                    self.q_dtype, self.q_dtype, q_major_mode, k_major_mode,
                     cutlass.Float8E8M0FNU, MXFP8_SF_VEC_SIZE, cta_group,
                     self.mma_tiler_qk[:2],
                 )
-        tiled_mma_pv = sm100_utils_basic.make_trivial_tiled_mma(
-            self.v_dtype,
-            self.v_dtype,
-            p_major_mode,
-            v_major_mode,
-            self.pv_acc_dtype,
-            cta_group,
-            self.mma_tiler_pv[:2],
-            p_source,
-        )
+        if const_expr(self.pv_blockscaled):
+            if const_expr(self.is_sm107):
+                from cutlass.utils import rubin_helpers
+                tiled_mma_pv = rubin_helpers.make_blockscaled_trivial_tiled_mma(
+                    self.v_dtype, self.v_dtype, p_major_mode, v_major_mode,
+                    cutlass.Float8E8M0FNU, 32, cta_group,
+                    (*self.mma_tiler_pv[:2], 64), a_source=p_source,
+                )
+            else:
+                tiled_mma_pv = sm100_utils_basic.make_blockscaled_trivial_tiled_mma(
+                    self.v_dtype, self.v_dtype, p_major_mode, v_major_mode,
+                    cutlass.Float8E8M0FNU, 32, cta_group,
+                    self.mma_tiler_pv[:2], a_source=p_source,
+                )
+        else:
+            tiled_mma_pv = sm100_utils_basic.make_trivial_tiled_mma(
+                self.v_dtype,
+                self.v_dtype,
+                p_major_mode,
+                v_major_mode,
+                self.pv_acc_dtype,
+                cta_group,
+                self.mma_tiler_pv[:2],
+                p_source,
+            )
+
+        # P @ ones for the tensor-core row sum: a non-scaled MMA with the same TMEM A operand as PV
+        # and a K-major all-ones B tile (PV's P scale is the constant 2^0).
+        ones_fp8, ones_bf16 = None, None
+        if const_expr(self.pv_ones_sum):
+            ones_tiler = (self.mma_tiler_pv[0], self.pv_ones_n, self.n_block_size)
+            if const_expr(self.dedicated_sf):
+                from cutlass.utils import rubin_helpers
+                tiled_mma_ones = rubin_helpers.make_trivial_tiled_mma(
+                    self.v_dtype, self.v_dtype, p_major_mode, k_major_mode, self.pv_acc_dtype,
+                    cta_group, (*ones_tiler[:2], 64), a_source=p_source,
+                )
+            else:
+                tiled_mma_ones = sm100_utils_basic.make_trivial_tiled_mma(
+                    self.v_dtype, self.v_dtype, p_major_mode, k_major_mode, self.pv_acc_dtype,
+                    cta_group, ones_tiler[:2], p_source,
+                )
+            ones_fp8 = OnesSpec(
+                tiled_mma_ones,
+                sm100_utils_basic.make_smem_layout_b(tiled_mma_ones, ones_tiler, self.v_dtype, 1),
+            )
+            if const_expr(self.pv_ones_acc_sum and self.pv_causal_bf16):
+                tiled_mma_ones_bf16 = sm100_utils_basic.make_trivial_tiled_mma(
+                    cutlass.BFloat16, cutlass.BFloat16, p_major_mode, k_major_mode, self.pv_acc_dtype,
+                    cta_group, ones_tiler[:2], p_source,
+                )
+                ones_bf16 = OnesSpec(
+                    tiled_mma_ones_bf16,
+                    sm100_utils_basic.make_smem_layout_b(
+                        tiled_mma_ones_bf16, ones_tiler, cutlass.BFloat16, 1
+                    ),
+                )
+
+        tiled_mma_pv_bf16 = None
+        if const_expr(self.pv_causal_bf16):
+            tiled_mma_pv_bf16 = sm100_utils_basic.make_trivial_tiled_mma(
+                cutlass.BFloat16, cutlass.BFloat16, p_major_mode, v_major_mode, self.pv_acc_dtype,
+                cta_group, self.mma_tiler_pv[:2], p_source,
+            )
 
         self.cluster_shape_mnk = (*self.cluster_shape_mn, 1)
         cta_layout_vmnk = cute.tiled_divide(
@@ -614,15 +790,27 @@ class FlashAttentionForwardSm100:
         sO_layout = sm100_utils_basic.make_smem_layout_epi(
             self.o_dtype, self.o_layout, self.epi_tile, self.q_stage
         )
+        sV_bf16_layout, tP_bf16_layout = None, None
+        if const_expr(self.pv_causal_bf16):
+            sV_bf16_layout = sm100_utils_basic.make_smem_layout_b(
+                tiled_mma_pv_bf16, self.mma_tiler_pv, cutlass.BFloat16, self.kv_stage,
+            )
+            tP_bf16_layout = sm100_utils_basic.make_smem_layout_a(
+                tiled_mma_pv_bf16, self.mma_tiler_pv, cutlass.BFloat16, self.s_stage,
+            )
         if const_expr(self.qk_blockscaled):
             # K and V share one SMEM ring whose stages are counted in bytes: E4M3 K and its V
             # (possibly wider, possibly another head dim) get the same stage stride in bytes.
             kv_stage_bytes = max(
                 sK_layout.outer.stride[-1] * self.k_dtype.width // 8,
                 sV_layout.outer.stride[-1] * self.v_dtype.width // 8,
+                # Causal PV's BF16 V for the diagonal blocks uses the same ring.
+                sV_bf16_layout.outer.stride[-1] * 2 if const_expr(self.pv_causal_bf16) else 0,
             )
             sK_layout = with_stage_stride(sK_layout, kv_stage_bytes * 8 // self.k_dtype.width)
             sV_layout = with_stage_stride(sV_layout, kv_stage_bytes * 8 // self.v_dtype.width)
+            if const_expr(self.pv_causal_bf16):
+                sV_bf16_layout = with_stage_stride(sV_bf16_layout, kv_stage_bytes // 2)
         if const_expr(not self.same_hdim_kv_padded and not self.qk_blockscaled):
             # sK and sV are using the same physical smem so we need to adjust the stride so that they line up
             stride_sK = const_expr(
@@ -664,9 +852,10 @@ class FlashAttentionForwardSm100:
                 ("Q", mQ, sQ_layout),
                 ("K", mK, sK_layout),
                 ("V", mV, sV_layout),
+                *([("V_bf16", mV_bf16, sV_bf16_layout)] if const_expr(self.pv_causal_bf16) else []),
             ]
         }
-        for name in ("Q", "K", "V"):
+        for name in self.tma_copy_bytes:
             self.tma_copy_bytes[name] *= self.cta_group_size
 
         # TMA load for Q
@@ -729,6 +918,13 @@ class FlashAttentionForwardSm100:
                 cta_layout_vmnk.shape,
             )
 
+        tma_atom_V_bf16 = None
+        if const_expr(self.pv_causal_bf16):
+            tma_atom_V_bf16, mV_bf16 = cute.nvgpu.make_tiled_tma_atom_B(
+                tma_load_op, mV_bf16, cute.select(sV_bf16_layout, mode=[0, 1, 2]),
+                self.mma_tiler_pv, tiled_mma_pv_bf16, cta_layout_vmnk.shape,
+            )
+
         sSFQ_layout, sSFK_layout, tma_atom_SFQ, tma_atom_SFK = None, None, None, None
         if const_expr(self.qk_blockscaled):
             sSFQ_layout = blockscaled_layout.make_smem_layout_sfa(
@@ -754,7 +950,31 @@ class FlashAttentionForwardSm100:
                 cutlass.Float8E8M0FNU, cute.select(sSFK_layout, mode=[0, 1, 2]),
             )
 
+        sSFP_layout, sSFV_layout, tma_atom_SFV = None, None, None
+        if const_expr(self.pv_blockscaled):
+            self.mma_tiler_sfv = (self.mma_tiler_pv[0], 128, self.n_block_size)
+            sSFP_layout = blockscaled_layout.make_smem_layout_sfa(
+                tiled_mma_pv, self.mma_tiler_sfv, 32, 1,
+            )
+            # SFV transfers a complete 128-channel chunk even when PV has N=64.
+            # QK's N=128 thread map describes that physical box (same scale K).
+            sSFV_layout = blockscaled_layout.make_smem_layout_sfb(
+                tiled_mma_qk, self.mma_tiler_sfv, 32, self.kv_stage,
+            )
+            tma_atom_SFV, mSFV = cute.nvgpu.make_tiled_tma_atom_B(
+                tma_load_op, mSFV, cute.select(sSFV_layout, mode=[0, 1, 2]),
+                self.mma_tiler_sfv, tiled_mma_qk, cta_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
+            self.tma_copy_bytes["V"] += cute.size_in_bytes(
+                cutlass.Float8E8M0FNU, cute.select(sSFV_layout, mode=[0, 1, 2]),
+            )
+
         self.num_epilogue_threads = cute.arch.WARP_SIZE * len(self.epilogue_warp_ids)
+        # Empty sink-only splits store directly from the correction warpgroup, not via TMA.
+        mO_gmem = mO if const_expr(
+            self.use_tma_O and self.is_split_kv and blocksparse_tensors is None and learnable_sink is not None
+        ) else None
         if const_expr(self.use_tma_O):
             tma_atom_O, mO = cpasync.make_tiled_tma_atom(
                 tma_store_op, mO, cute.select(sO_layout, mode=[0, 1]), self.epi_tile
@@ -843,6 +1063,16 @@ class FlashAttentionForwardSm100:
         sched_mbar_size = self.sched_stages * 2 if self.dynamic_persistent else 0
         load_epi_mbar_size = 2 if const_expr(self.overlap_sO_sQ) else 0
         sf_overlap_mbar_size = 4 if const_expr(self.sf_overlap) else 0
+        sfp_size = 512 if const_expr(self.pv_blockscaled) else 0
+        ones_size = cute.cosize(ones_fp8.smem_layout) if const_expr(ones_fp8 is not None) else 0
+        onesb_size = cute.cosize(ones_bf16.smem_layout) if const_expr(ones_bf16 is not None) else 0
+        ones_align = SM100_PV_ONES_ALIGN_BYTES if const_expr(self.pv_ones_sum) else 128
+        # Track the FP32 sum for LSE or the FP32 normalizer.
+        self.track_unquantized_sum = self.pv_blockscaled and (mLSE is not None or self.pv_fp32_normalizer)
+        self.num_stats = sm100_num_softmax_stats(
+            native_pv=self.pv_blockscaled, has_lse=mLSE is not None,
+            fp32_normalizer=self.pv_fp32_normalizer, dedicated_sf=self.dedicated_sf,
+        )
 
         @cute.struct
         class SharedStorage:
@@ -864,7 +1094,7 @@ class FlashAttentionForwardSm100:
             tmem_holding_buf: Int32
             # Smem tensors
             # store row max and row sum
-            sScale: cute.struct.MemRange[Float32, self.s_p_o_stage * self.m_block_size * 2]
+            sScale: cute.struct.MemRange[Float32, self.s_p_o_stage * self.m_block_size * self.num_stats]
             # Scheduler buffers placed here to utilize padding before sO's 1024-byte
             # alignment. This avoids adding bytes at the end when we're at the smem limit.
             # PipelineClcFetchAsync / PipelineAsync both expect
@@ -886,6 +1116,9 @@ class FlashAttentionForwardSm100:
 
             sSFQ: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E8M0FNU, sSFQ_size], 128]
             sSFK: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E8M0FNU, sSFK_size], 128]
+            sSFP: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E8M0FNU, sfp_size], 128]
+            sOnes: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E4M3FN, ones_size], ones_align]
+            sOnesB: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, onesb_size], ones_align]
 
         self.shared_storage = SharedStorage
         smem_capacity = sm100_smem_capacity(self.arch.major * 10 + self.arch.minor)
@@ -897,7 +1130,9 @@ class FlashAttentionForwardSm100:
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(softmax_scale, self.score_mod)
         window_size_left = Int32(window_size_left) if window_size_left is not None else None
         window_size_right = Int32(window_size_right) if window_size_right is not None else None
-        fastdiv_mods = utils.compute_fastdiv_mods(mQ, mK, self.qhead_per_kvhead, self.pack_gqa, aux_data.tensors, mPageTable)
+        fastdiv_mods = None
+        if const_expr(self.mask_mod is not None):
+            fastdiv_mods = utils.compute_fastdiv_mods(mQ, mK, self.qhead_per_kvhead, self.pack_gqa, aux_data.tensors, mPageTable)
 
         head_divmod = None
         if cutlass.const_expr(self.pack_gqa):
@@ -956,6 +1191,10 @@ class FlashAttentionForwardSm100:
             fastdiv_mods,
             head_divmod,
             mSFQ, mSFK, tma_atom_SFQ, tma_atom_SFK, sSFQ_layout, sSFK_layout,
+            mSFV, tma_atom_SFV, sSFP_layout, sSFV_layout,
+            mV_bf16, tma_atom_V_bf16, sV_bf16_layout, tP_bf16_layout, tiled_mma_pv_bf16,
+            ones_fp8, ones_bf16,
+            mO_gmem=mO_gmem,
         ).launch(
             grid=grid_dim,
             block=[self.threads_per_cta, 1, 1],
@@ -1027,6 +1266,18 @@ class FlashAttentionForwardSm100:
         tma_atom_SFK: cute.CopyAtom | None = None,
         sSFQ_layout: cute.Layout | None = None,
         sSFK_layout: cute.Layout | None = None,
+        mSFV: cute.Tensor | None = None,
+        tma_atom_SFV: cute.CopyAtom | None = None,
+        sSFP_layout: cute.Layout | None = None,
+        sSFV_layout: cute.Layout | None = None,
+        mV_bf16: cute.Tensor | None = None,
+        tma_atom_V_bf16: cute.CopyAtom | None = None,
+        sV_bf16_layout: cute.ComposedLayout | None = None,
+        tP_bf16_layout: cute.ComposedLayout | None = None,
+        tiled_mma_pv_bf16: cute.TiledMma | None = None,
+        ones_fp8: OnesSpec | None = None,
+        ones_bf16: OnesSpec | None = None,
+        mO_gmem: Optional[cute.Tensor] = None,
     ):
         """The device kernel implementation of the Fused Multi-Head Attention.
 
@@ -1046,7 +1297,7 @@ class FlashAttentionForwardSm100:
 
         # Prefetch tma descriptor
         if warp_idx == 0:
-            for tma_atom in (tma_atom_Q, tma_atom_K, tma_atom_V, tma_atom_O, tma_atom_SFQ, tma_atom_SFK):
+            for tma_atom in (tma_atom_Q, tma_atom_K, tma_atom_V, tma_atom_O, tma_atom_SFQ, tma_atom_SFK, tma_atom_V_bf16):
                 if const_expr(tma_atom is not None):
                     cpasync.prefetch_descriptor(tma_atom)
 
@@ -1062,7 +1313,7 @@ class FlashAttentionForwardSm100:
         is_leader_cta = mma_tile_coord_v == 0
 
         # Alloc
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # TMEM handoffs span warp-role branches, so all waits and arrivals must be unaligned.
@@ -1076,12 +1327,13 @@ class FlashAttentionForwardSm100:
             ),
         )
         # Tensor memory dealloc barrier init
-        tmem = cutlass.utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.mma_warp_id,
             is_two_cta=self.use_2cta_instrs,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
+            arch=self.tmem_arch,
         )
 
         ThreadCooperativeGroup = partial(pipeline.CooperativeGroup, pipeline.Agent.Thread)
@@ -1255,6 +1507,12 @@ class FlashAttentionForwardSm100:
         # (MMA, MMA_K, MMA_D, PIPE)
         # Strip swizzle info to reuse smem
         sV = cute.make_tensor(cute.recast_ptr(sK.iterator, sV_layout.inner, self.v_dtype), sV_layout.outer)
+        sV_bf16 = None
+        if const_expr(self.pv_causal_bf16):
+            sV_bf16 = cute.make_tensor(
+                cute.recast_ptr(sK.iterator, sV_bf16_layout.inner, cutlass.BFloat16),
+                sV_bf16_layout.outer,
+            )
         sSFQ, sSFK = None, None
         if const_expr(self.qk_blockscaled):
             sSFQ = storage.sSFQ.get_tensor(sSFQ_layout)
@@ -1264,7 +1522,22 @@ class FlashAttentionForwardSm100:
         else:
             sO = cute.make_tensor(cute.recast_ptr(sQ.iterator, sO_layout.inner, self.o_dtype), sO_layout.outer)
 
-        sScale = storage.sScale.get_tensor(cute.make_layout(self.s_p_o_stage * self.m_block_size * 2))
+        sSFP, sSFV = None, None
+        if const_expr(self.pv_blockscaled):
+            sSFP = storage.sSFP.get_tensor(sSFP_layout)
+            sSFV = storage.sSFK.get_tensor(sSFV_layout)
+            # Each CTA thread writes one unit E8M0 scale (0x7F); fence before pipeline_init_wait.
+            sfp_bytes = cute.make_tensor(cute.recast_ptr(sSFP.iterator, dtype=cutlass.Uint8), cute.make_layout(512))
+            sfp_bytes[cute.arch.thread_idx()[0]] = cutlass.Uint8(0x7F)
+            if const_expr(self.pv_ones_sum):
+                # Every element is 1.0 (E4M3 0x38, BF16 0x3F80), so the swizzle does not matter.
+                self.fill_smem_words(storage.sOnes.data_ptr(), cute.cosize(ones_fp8.smem_layout) // 4, 0x38383838)
+                if const_expr(ones_bf16 is not None):
+                    self.fill_smem_words(
+                        storage.sOnesB.data_ptr(), cute.cosize(ones_bf16.smem_layout) // 2, 0x3F803F80
+                    )
+            cute.arch.fence_view_async_shared()
+        sScale = storage.sScale.get_tensor(cute.make_layout(self.s_p_o_stage * self.m_block_size * self.num_stats))
 
         thr_mma_qk = tiled_mma_qk.get_slice(mma_tile_coord_v)
         thr_mma_pv = tiled_mma_pv.get_slice(mma_tile_coord_v)
@@ -1276,16 +1549,40 @@ class FlashAttentionForwardSm100:
         pv_acc_shape = thr_mma_pv.partition_shape_C(self.mma_tiler_pv[:2])
         tOtO = thr_mma_pv.make_fragment_C(cute.append(pv_acc_shape, self.q_stage))
         tOtO = cute.make_tensor(tOtO.iterator + self.tmem_o_offset[0], tOtO.layout)
-        tP = cute.make_tensor(tStS.iterator, tP_layout.outer)
-        tOrP = thr_mma_pv.make_fragment_A(tP)[None, None, None, 0]
-        # Need to multiply by width ratio bc tP is in v_dtype but tmem offsets are in FP32
-        tP_width_ratio = Float32.width // self.v_dtype.width
-        # Need to adjust the stage stride manually since the two stages aren't contiguous in tmem
-        tP_stage_stride = (self.tmem_p_offset[1] - self.tmem_p_offset[0]) * tP_width_ratio
-        tOrP = cute.make_tensor(
-            tOrP.iterator + self.tmem_p_offset[0] * tP_width_ratio,
-            cute.append(tOrP.layout, cute.make_layout((self.s_stage,), stride=(tP_stage_stride,)))
-        )
+        tOrP = self.staged_p_fragment_A(thr_mma_pv, tStS, tP_layout, self.v_dtype)
+
+        thr_mma_pv_bf16, tOrP_bf16 = None, None
+        if const_expr(self.pv_causal_bf16):
+            thr_mma_pv_bf16 = tiled_mma_pv_bf16.get_slice(mma_tile_coord_v)
+            tOrP_bf16 = self.staged_p_fragment_A(thr_mma_pv_bf16, tStS, tP_bf16_layout, cutlass.BFloat16)
+
+        pv_ones = None
+        if const_expr(self.pv_ones_sum):
+
+            def ones_mma(spec: OnesSpec, smem, p_layout: cute.ComposedLayout, p_dtype) -> OnesMma:
+                sB = smem.get_tensor(spec.smem_layout.outer, swizzle=spec.smem_layout.inner)
+                return OnesMma(
+                    spec.tiled_mma,
+                    self.staged_p_fragment_A(
+                        spec.tiled_mma.get_slice(mma_tile_coord_v), tStS, p_layout, p_dtype
+                    ),
+                    spec.tiled_mma.make_fragment_B(sB)[None, None, None, 0],
+                )
+
+            thr_mma_ones = ones_fp8.tiled_mma.get_slice(mma_tile_coord_v)
+            ones_acc = thr_mma_ones.make_fragment_C(
+                thr_mma_ones.partition_shape_C((self.mma_tiler_pv[0], self.pv_ones_n))
+            )
+            num_ones_stages, ones_stage_stride = self.tmem_ones_stages
+            pv_ones = PvOnes(
+                ones_mma(ones_fp8, storage.sOnes, tP_layout, self.v_dtype),
+                ones_mma(ones_bf16, storage.sOnesB, tP_bf16_layout, cutlass.BFloat16)
+                if const_expr(ones_bf16 is not None) else None,
+                cute.make_tensor(
+                    ones_acc.iterator + self.tmem_ones_offset,
+                    cute.append(ones_acc.layout, cute.make_layout(num_ones_stages, stride=ones_stage_stride)),
+                ),
+            )
 
         block_info = BlockInfo(
             # A 2CTA pair shares one cluster-wide K/V range.
@@ -1437,6 +1734,9 @@ class FlashAttentionForwardSm100:
                 tile_scheduler=tile_scheduler,
                 mSFQ=mSFQ, mSFK=mSFK, sSFQ=sSFQ, sSFK=sSFK,
                 tma_atom_SFQ=tma_atom_SFQ, tma_atom_SFK=tma_atom_SFK,
+                mSFV=mSFV, sSFV=sSFV, tma_atom_SFV=tma_atom_SFV,
+                mV_bf16=mV_bf16, sV_bf16=sV_bf16, tma_atom_V_bf16=tma_atom_V_bf16,
+                thr_mma_pv_bf16=thr_mma_pv_bf16,
             )
 
         # ///////////////////////////////////////////////////////////////////////////////
@@ -1445,7 +1745,7 @@ class FlashAttentionForwardSm100:
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
             # Alloc tensor memory buffer
-            tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
+            tmem.allocate(self.tmem_alloc_cols)
             tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             self.mma(
@@ -1469,6 +1769,9 @@ class FlashAttentionForwardSm100:
                 blocksparse_tensors,
                 tile_scheduler=tile_scheduler,
                 sSFQ=sSFQ, sSFK=sSFK, tmem_ptr=tmem_ptr,
+                sSFP=sSFP, sSFV=sSFV,
+                tiled_mma_pv_bf16=tiled_mma_pv_bf16, sV_bf16=sV_bf16, tOrP_bf16=tOrP_bf16,
+                pv_ones=pv_ones,
                 pipeline_sf_overlap=pipeline_sf_overlap,
             )
             # Dealloc the tensor memory buffer
@@ -1533,6 +1836,7 @@ class FlashAttentionForwardSm100:
                 head_divmod=head_divmod,
                 blocksparse_tensors=blocksparse_tensors,
                 tile_scheduler=tile_scheduler,
+                tOnes=None if const_expr(pv_ones is None) else pv_ones.acc,
             )
 
             if const_expr(not self.s0_s1_barrier):
@@ -1584,6 +1888,8 @@ class FlashAttentionForwardSm100:
                 SeqlenInfoCls,
                 blocksparse_tensors,
                 tile_scheduler=tile_scheduler,
+                mO_gmem=mO_gmem,
+                tOnes=None if const_expr(pv_ones is None) else pv_ones.acc,
             )
             tmem_alloc_barrier.arrive_unaligned()
 
@@ -1621,6 +1927,13 @@ class FlashAttentionForwardSm100:
         sSFK: cute.Tensor | None = None,
         tma_atom_SFQ: cute.CopyAtom | None = None,
         tma_atom_SFK: cute.CopyAtom | None = None,
+        mSFV: cute.Tensor | None = None,
+        sSFV: cute.Tensor | None = None,
+        tma_atom_SFV: cute.CopyAtom | None = None,
+        mV_bf16: cute.Tensor | None = None,
+        sV_bf16: cute.Tensor | None = None,
+        tma_atom_V_bf16: cute.CopyAtom | None = None,
+        thr_mma_pv_bf16: cute.ThrMma | None = None,
     ):
         num_load_threads = len(self.load_warp_ids) * cute.arch.WARP_SIZE
         tidx = cute.arch.thread_idx()[0] % num_load_threads
@@ -1786,9 +2099,21 @@ class FlashAttentionForwardSm100:
                     self.head_dim_v_padded,
                     num_load_threads,
                     mK.element_type,
+                    same_hdim_kv=self.same_hdim_kv,
                 )
                 tKsK, tKgK = None, None
                 tVsV, tVgV = None, None
+
+            tVsSFV, tVgSFV = None, None
+            if const_expr(self.pv_blockscaled):
+                gSFV = cute.local_tile(
+                    mSFV[None, None, head_idx_kv, batch_idx],
+                    cute.select(self.mma_tiler_sfv, mode=[1, 2]), (0, None),
+                )
+                _, tVsSFV, tVgSFV = copy_utils.tma_get_copy_fn(
+                    tma_atom_SFV, 0, cute.make_layout(1), thr_mma_qk.partition_B(gSFV), sSFV,
+                    filter_zeros=True,
+                )
 
             load_K = partial(
                 self.load_KV,
@@ -1811,7 +2136,23 @@ class FlashAttentionForwardSm100:
                 pipeline_kv=pipeline_kv,
                 K_or_V="V",
                 tma_desc_ptr=v_desc_ptr,
+                tma_atom_SF=tma_atom_SFV, tXgSF=tVgSFV, tXsSF=tVsSFV,
             )
+
+            if const_expr(self.pv_causal_bf16):
+                gV_bf16 = cute.local_tile(
+                    mV_bf16[None, None, head_idx_kv, batch_idx],
+                    cute.select(self.mma_tiler_pv, mode=[1, 2]), (0, None),
+                )
+                tVsV_bf16, tVgV_bf16 = cpasync.tma_partition(
+                    tma_atom_V_bf16, 0, cute.make_layout(1),
+                    cute.group_modes(sV_bf16, 0, 3),
+                    cute.group_modes(thr_mma_pv_bf16.partition_B(gV_bf16), 0, 3),
+                )
+                load_V_bf16 = partial(
+                    self.load_KV, tma_atom_V_bf16, tVgV_bf16, tVsV_bf16, None, sV_bf16,
+                    pipeline_kv=pipeline_kv, K_or_V="V_bf16",
+                )
 
             if const_expr(not self.use_block_sparsity):
                 n_block_min, n_block_max = block_info.get_n_block_min_max(
@@ -1822,6 +2163,11 @@ class FlashAttentionForwardSm100:
                 )
                 if const_expr(self.is_split_kv and block_info.pack_split_idx):
                     split_idx = split_idx & 0xFFFF
+                if const_expr(self.pv_causal_bf16):
+                    load_V = partial(
+                        self.load_V_causal, load_V, load_V_bf16,
+                        self.get_n_block_min_bf16(block_info, seqlen, work_m, n_block_min, n_block_max),
+                    )
                 if self.process_work_tile(block_info, seqlen, n_block_min, n_block_max):
                     n_block_first = n_block_max - 1 if n_block_max > 0 else 0
                     page_idx = (
@@ -1963,10 +2309,17 @@ class FlashAttentionForwardSm100:
         sSFK: cute.Tensor | None = None,
         tmem_ptr: cute.Pointer | None = None,
         pipeline_sf_overlap: pipeline.PipelineAsync | None = None,
+        sSFP: cute.Tensor | None = None,
+        sSFV: cute.Tensor | None = None,
+        tiled_mma_pv_bf16: cute.TiledMma | None = None,
+        sV_bf16: cute.Tensor | None = None,
+        tOrP_bf16: cute.Tensor | None = None,
+        pv_ones: PvOnes | None = None,
     ):
         tSrQ = tiled_mma_qk.make_fragment_A(sQ)
         tSrK = tiled_mma_qk.make_fragment_B(sK)
         tOrV = tiled_mma_pv.make_fragment_B(sV)
+        tOrV_bf16 = tiled_mma_pv_bf16.make_fragment_B(sV_bf16) if const_expr(self.pv_causal_bf16) else None
         if const_expr(self.q_stage == 2):
             tSrQs = (tSrQ[None, None, None, 0], tSrQ[None, None, None, 1])
         else:
@@ -2034,14 +2387,28 @@ class FlashAttentionForwardSm100:
                 tStS[None, None, None, stage], tSrQ[None, None, None, stage],
                 tCtSFA=sf_copies[stage].tSFA, tCtSFB=sf_copies[stage].tSFB,
             ) for stage in range(self.q_stage)]
-            sm100_utils.declare_ptx_idesc(pv_mma_op, var_name="fa_fwd_pv_mma_idesc")
+            if const_expr(not self.pv_blockscaled):
+                sm100_utils.declare_ptx_idesc(pv_mma_op, var_name="fa_fwd_pv_mma_idesc")
+        pv_sf_copies = None
+        if const_expr(self.pv_blockscaled):
+            pv_sf_copies = [
+                self.make_sf_tmem_copies(
+                    tmem_ptr, tiled_mma_pv, self.mma_tiler_pv, sSFP, sSFV,
+                    self.tmem_sfp_offset[stage], self.tmem_sfv_offset[stage],
+                )
+                for stage in range(self.q_stage)
+            ]
+        # Causal native PV's non-scaled PV is its BF16 band: BF16 P with the original V.
+        pv_dense_op, tOrP_dense = (
+            (tiled_mma_pv_bf16.op, tOrP_bf16) if const_expr(self.pv_causal_bf16) else (pv_mma_op, tOrP)
+        )
         gemm_Pi = [
             partial(
                 # sm100_utils.gemm_ptx_precomputed,
                 sm100_utils.gemm_ptx_partial,
-                pv_mma_op,
+                pv_dense_op,
                 self.tmem_o_offset[stage % self.q_stage],
-                tOrP[None, None, None, stage],
+                tOrP_dense[None, None, None, stage],
                 sA=None,
                 split_arrive=self.split_P_arrive if self.split_P_arrive > 0 else None,
                 # smem_desc_start_a=tOrP[None, None, None, stage].iterator.toint(),
@@ -2079,6 +2446,7 @@ class FlashAttentionForwardSm100:
             seqlen = SeqlenInfoCls(batch_idx)
             block_iter_count = Int32(0)
             process_tile = False
+            n_block_min_bf16 = Int32(0)
 
             if const_expr(self.use_block_sparsity):
                 # See the load warp: unpack dynamic num_splits packed by the scheduler.
@@ -2108,6 +2476,10 @@ class FlashAttentionForwardSm100:
                 )
                 block_iter_count = n_block_max - n_block_min
                 process_tile = self.process_work_tile(block_info, seqlen, n_block_min, n_block_max)
+                if const_expr(self.pv_causal_bf16):
+                    n_block_min_bf16 = self.get_n_block_min_bf16(
+                        block_info, seqlen, work_m, n_block_min, n_block_max
+                    )
 
             if process_tile and is_leader_cta:
                 if const_expr(self.use_s_ping_pong):
@@ -2201,8 +2573,6 @@ class FlashAttentionForwardSm100:
                         # 1. wait for V0
                         pipeline_kv.consumer_wait(mma_kv_consumer_state)
                         mma_kv_release_state = mma_kv_consumer_state.clone()
-                        Vi_index, Vi_phase = mma_kv_consumer_state.index, mma_kv_consumer_state.phase
-                        tOrVi = tOrV[None, None, None, Vi_index]
                         for stage in cutlass.range_constexpr(self.q_stage):
                             # 2. acquire corrected O0/O1_partial and P0 / P1
                             # For the first iteration in this work tile, waiting for O0/O1_partial
@@ -2212,16 +2582,13 @@ class FlashAttentionForwardSm100:
                             # 3. gemm
                             # sm100_utils.gemm(tiled_mma_pv, tOtO0, tOrP0, tOrVi, zero_init=True)
                             # gemm_Pi[stage](tCrB=tOrVi, sB=sV[None, None, None, Vi_index], zero_init=not O_should_accumulate)
-                            sV_cur = sV[None, None, None, Vi_index]
-                            if const_expr(self.uneven_kv_smem):
-                                sV_cur = self.offset_kv_smem(sV_cur, Vi_index, Vi_phase)
-                            gemm_Pi[stage](
-                                tCrB=tOrVi,
-                                sB=sV_cur,
-                                # smem_desc_start_b=sm100_desc.make_smem_desc_start_addr(sV_cur.iterator),
-                                zero_init=not O_should_accumulate,
-                                mbar_ptr=pipeline_p_lastsplit.sync_object_full.get_barrier(stage) if self.split_P_arrive > 0 else None,
-                                mbar_phase=P_full_O_rescaled_phase,
+                            self.gemm_pv(
+                                gemm_Pi, tiled_mma_pv, tOtO, tOrP, tOrV, sV, pv_sf_copies,
+                                pipeline_p_lastsplit, stage, mma_kv_release_state,
+                                const_expr(self.pv_causal_bf16)
+                                and n_block_max - 1 - i >= n_block_min_bf16,
+                                not O_should_accumulate, P_full_O_rescaled_phase,
+                                tV_bf16=tOrV_bf16, sV_bf16=sV_bf16, ones=pv_ones,
                             )
                             # Don't need to signal O_full to the correction warps since the
                             # correction warps wait for the softmax warps anyway. By the time the softmax
@@ -2252,6 +2619,15 @@ class FlashAttentionForwardSm100:
                             if const_expr(self.qk_blockscaled):
                                 if const_expr(self.sf_overlap):
                                     pipeline_sf_overlap.producer_acquire_w_index_phase(stage, sf_overlap_phase ^ stage)
+                                if const_expr(self.pv_ones_step_sum):
+                                    # For stage 0, softmax has finished reading stage 1's scores. Store
+                                    # stage 0's row sum in the last 16 columns of stage 1 before the next
+                                    # QK overwrites stage 0's P. Swap the stages for stage 1. BF16-band
+                                    # PVs have no sum MMA (NOTE [Rounded-P PV row sums in TMEM]).
+                                    if const_expr(not self.pv_causal_bf16) or n_block_max - 1 - i < n_block_min_bf16:
+                                        self.gemm_p_ones(
+                                            pv_ones.fp8, self.ones_tile(pv_ones.acc, stage), stage, True
+                                        )
                                 self.copy_sf_to_tmem(sf_copies[stage], stage, Ki_index)
                                 gemm_Si[stage](tCrB=tSrK[None, None, None, Ki_index])
                             else:
@@ -2278,24 +2654,18 @@ class FlashAttentionForwardSm100:
                     # GEMM_PV00 (P0 * V0 -> O0_partial), O0 needs to be accumulated in the seqlen_kv loop
                     # 1. wait for V0
                     pipeline_kv.consumer_wait(mma_kv_consumer_state)
-                    Vi_index, Vi_phase = mma_kv_consumer_state.index, mma_kv_consumer_state.phase
-                    tOrVi = tOrV[None, None, None, Vi_index]
                     for stage in cutlass.range_constexpr(self.q_stage):
                         # 2. acquire corrected Oi_partial and Pi
                         pipeline_s_p_o.producer_acquire_w_index_phase(stage, P_full_O_rescaled_phase)
                         # 3. gemm
                         # sm100_utils.gemm(tiled_mma_pv, tOtO0, tOrP0, tOrVi, zero_init=True)
                         # gemm_Pi[stage](tCrB=tOrVi, sB=sV[None, None, None, Vi_index], zero_init=not O_should_accumulate)
-                        sV_cur = sV[None, None, None, Vi_index]
-                        if const_expr(self.uneven_kv_smem):
-                            sV_cur = self.offset_kv_smem(sV_cur, Vi_index, Vi_phase)
-                        gemm_Pi[stage](
-                            tCrB=tOrVi,
-                            sB=sV_cur,
-                            # smem_desc_start_b=sm100_desc.make_smem_desc_start_addr(sV_cur.iterator),
-                            zero_init=not O_should_accumulate,
-                            mbar_ptr=pipeline_p_lastsplit.sync_object_full.get_barrier(stage) if self.split_P_arrive > 0 else None,
-                            mbar_phase=P_full_O_rescaled_phase,
+                        self.gemm_pv(
+                            gemm_Pi, tiled_mma_pv, tOtO, tOrP, tOrV, sV, pv_sf_copies,
+                            pipeline_p_lastsplit, stage, mma_kv_consumer_state,
+                            const_expr(self.pv_causal_bf16) and n_block_min >= n_block_min_bf16,
+                            not O_should_accumulate, P_full_O_rescaled_phase,
+                            tV_bf16=tOrV_bf16, sV_bf16=sV_bf16, ones=pv_ones,
                         )
                         # 4. release accumulated O0_partial
                         # We do need O_full here since for the last tile, by the time the softmax warp
@@ -2438,6 +2808,7 @@ class FlashAttentionForwardSm100:
         head_divmod=None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         tile_scheduler=None,
+        tOnes: cute.Tensor | None = None,
     ):
         """Compute softmax on attention scores from QK matrix multiplication.
 
@@ -2465,12 +2836,6 @@ class FlashAttentionForwardSm100:
         tScS = tScS[(None, None), 0, 0]  # (128, 128)
         tScScale = cute.composition(tScS, cute.make_layout((self.m_block_size, 1)))
 
-        tilePlikeFP32 = self.mma_tiler_qk[1] // Float32.width * self.v_dtype.width
-        tStP_layout = cute.composition(
-            tSAcc.layout, cute.make_layout((self.m_block_size, tilePlikeFP32))
-        )
-        tStP = cute.make_tensor(tSAcc.iterator + self.tmem_s_to_p_offset, tStP_layout)
-
         tmem_load_op = (
             tcgen05.copy.LdRed32x32bOp(tcgen05.copy.Repetition(32))
             if const_expr(self.use_ldred_rowmax)
@@ -2487,14 +2852,23 @@ class FlashAttentionForwardSm100:
             tidx
         )
         tStScale_r2t = thr_tmem_store_scale.partition_D(tStScale)
-        tmem_store_atom = cute.make_copy_atom(
-            tcgen05.copy.St32x32bOp(
-                tcgen05.copy.Repetition(8 if const_expr(self.v_dtype.width == 8) else 16)
-            ),
-            Float32,
+        thr_tmem_store, tStP_r2t = self.tmem_p_store(tSAcc, tidx, self.v_dtype)  # (((16,32),1),1,4)
+        thr_tmem_store_bf16, tStP_bf16_r2t = (
+            self.tmem_p_store(tSAcc, tidx, cutlass.BFloat16) if const_expr(self.pv_causal_bf16)
+            else (None, None)
         )
-        thr_tmem_store = tcgen05.make_tmem_copy(tmem_store_atom, tStP).get_slice(tidx)
-        tStP_r2t = thr_tmem_store.partition_D(tStP)  # (((16,32),1),1,4)
+
+        ones_load = None
+        if const_expr(self.pv_ones_step_sum):
+            # This stage's per-step sum(P) (stage is a run-time value here).
+            tStOnes = self.ones_sum_column(tOnes, stage)
+            thr_tmem_load_ones = tcgen05.make_tmem_copy(
+                cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(1)), Float32), tStOnes
+            ).get_slice(tidx)
+            ones_load = OnesLoad(
+                thr_tmem_load_ones, thr_tmem_load_ones.partition_S(tStOnes),
+                thr_tmem_load_ones.partition_D(tScScale).shape,
+            )
 
         s_p_o_consumer_count = Int32(0)
         sm_stats_producer_phase = Int32(1)
@@ -2555,6 +2929,8 @@ class FlashAttentionForwardSm100:
             mask_fn = partial(
                 mask.apply_mask_sm100,
                 mask_mod=mask_mod,
+                # Sparse traversal overrides this for interior Q tiles.
+                check_q_boundary=True,
                 fastdiv_mods=fastdiv_mods,
                 head_divmod=head_divmod,
                 **shared_mask_kwargs,
@@ -2593,8 +2969,16 @@ class FlashAttentionForwardSm100:
                 rescale_threshold=rescale_threshold,
                 softmax_scale=softmax_scale_eff,
                 max_offset=max_offset,
+                track_unquantized_sum=self.track_unquantized_sum,
             )
             softmax.reset()
+            delayed_sum = None
+            if const_expr(self.pv_ones_step_sum):
+                # (pending, scale): a step whose sum comes from the ones MMA adds it one step later.
+                ones_pend = cute.make_rmem_tensor(2, Float32)
+                ones_pend[0] = Float32(0.0)
+                ones_pend[1] = Float32(1.0)
+                delayed_sum = DelayedRowSum(ones_load, ones_pend)
 
             if const_expr(self.use_block_sparsity):
                 tile_block_count = get_total_block_count(
@@ -2637,9 +3021,17 @@ class FlashAttentionForwardSm100:
                 m_block=self._q_block(work_m, stage),
                 seqlen=seqlen,
                 aux_data=aux_data,
-                fastdiv_mods=fastdiv_mods,
                 head_divmod=head_divmod,
+                delayed_sum=delayed_sum,
+                n_block_min=n_block_min,
             )
+
+            softmax_step_masked = softmax_step
+            if const_expr(self.pv_causal_bf16):
+                softmax_step_masked = partial(
+                    softmax_step, p_dtype=cutlass.BFloat16,
+                    thr_tmem_store=thr_tmem_store_bf16, tStP_r2t=tStP_bf16_r2t,
+                )
 
             if const_expr(not self.use_s_ping_pong):
                 if const_expr(self.use_block_sparsity) or has_work:
@@ -2697,7 +3089,7 @@ class FlashAttentionForwardSm100:
                     # if tidx == 0: cute.printf("softmax row sum stage %d: %f\n", stage, softmax.row_sum[0])
             else:
                 if has_work:
-                    s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
+                    s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step_masked(
                         s_p_o_consumer_count,
                         sm_stats_producer_phase,
                         s0_s1_sequence_phase,
@@ -2714,7 +3106,7 @@ class FlashAttentionForwardSm100:
                         for n_tile in cutlass.range(n_block_max - n_block_min_causal_local_mask, unroll=1):
                             n_block = n_block_max - 1 - n_tile
                             s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = (
-                                softmax_step(
+                                softmax_step_masked(
                                     s_p_o_consumer_count,
                                     sm_stats_producer_phase,
                                     s0_s1_sequence_phase,
@@ -2727,9 +3119,19 @@ class FlashAttentionForwardSm100:
                     n_block_min_before_local_mask = block_info.get_n_block_min_before_local_mask(
                         seqlen, work_m, n_block_min
                     )
-                    for n_tile in cutlass.range(n_block_max - n_block_min_before_local_mask, unroll=1):
+                    n_unmasked = n_block_max - n_block_min_before_local_mask
+                    if const_expr(self.pv_ones_step_sum):
+                        # Peel the tile's last step (it sums its own P): a runtime last-step
+                        # branch in the loop body is measurably slower.
+                        n_unmasked -= 1
+                    for n_tile in cutlass.range(n_unmasked, unroll=1):
                         n_block = n_block_max - n_tile - 1
-                        if const_expr(self.mask_mod is not None):
+                        if const_expr(self.pv_ones_step_sum):
+                            s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
+                                s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
+                                tile_last=False,
+                            )
+                        elif const_expr(self.mask_mod is not None):
                             s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
                                 s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
                                 mask_fn=partial(mask_fn, mask_seqlen=False),
@@ -2737,6 +3139,12 @@ class FlashAttentionForwardSm100:
                         else:
                             s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
                                 s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
+                            )
+                    if const_expr(self.pv_ones_step_sum):
+                        if n_unmasked >= 0:
+                            s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
+                                s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase,
+                                n_block_max - n_unmasked - 1, tile_last=True,
                             )
                     # Separate iterations with local masking on the left
                     if const_expr(self.is_local and block_info.window_size_left is not None):
@@ -2760,12 +3168,13 @@ class FlashAttentionForwardSm100:
                     else:
                         sm_stats_index = stage
                     sScale[tidx + sm_stats_index * self.m_block_size] = softmax.row_sum[0]
+                    if const_expr(self.num_stats == 3):
+                        sScale[tidx + (stage + 2 * self.q_stage) * self.m_block_size] = softmax.row_sum_unquantized[0]
                     if const_expr(mLSE is not None or learnable_sink is not None):
                         sScale[
                             tidx + sm_stats_index * self.m_block_size + self.s_p_o_stage * self.m_block_size
                         ] = softmax.row_max[0]
-                    # pipeline_sm_stats.producer_commit_w_index(stage)
-                    sm_stats_barrier.arrive_w_index(index=sm_stats_index * 4 + warp_idx)
+                    self.sm_stats_commit(pipeline_sm_stats, sm_stats_barrier, sm_stats_index, warp_idx)
 
             # # Write LSE to gmem
             # if const_expr(mLSE is not None):
@@ -2830,31 +3239,24 @@ class FlashAttentionForwardSm100:
         m_block: Int32,
         seqlen,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=(None, None),
         head_divmod=None,
         mask_fn: Optional[Callable] = None,
         is_first: bool = False,
+        p_dtype: cutlass.Constexpr = None,
+        delayed_sum: DelayedRowSum | None = None,
+        n_block_min: Int32 | None = None,
+        tile_last: cutlass.Constexpr[bool | None] = None,
     ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
-        """Perform a single step of the softmax computation on a block of attention scores.
+        """Update online-softmax statistics and publish P for one KV block.
 
-        This method processes one block of the attention matrix, computing numerically stable
-        softmax by first finding the row maximum, subtracting it from all elements, applying
-        exponential function, and then normalizing by the sum of exponentials. It also handles
-        optional masking of attention scores.
-
-        The method involves several key operations:
-        1. Loading attention scores from tensor memory
-        2. Applying optional masking based on position
-        3. Computing row-wise maximum values for numerical stability
-        4. Transforming scores using exp2(x*scale - max*scale)
-        5. Computing row sums for normalization
-        6. Coordinating pipeline synchronization between different processing stages
-
-        A None mask_fn means the tcgen05.ld.red hardware max is valid.
-        s_p_o_consumer_count is a global block count with S ping-pong, else the S consumer phase bit.
+        mask_fn=None permits the tcgen05.ld.red maximum when enabled.
+        s_p_o_consumer_count is the block count with S ping-pong, otherwise the S phase.
+        tile_last (pv_ones_step_sum): this block is the tile's last, so its softmax sums its own
+        P; None decides at run time from n_block == n_block_min.
         """
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
-        tilePlikeFP32 = self.mma_tiler_qk[1] // Float32.width * self.v_dtype.width
+        p_dtype = self.v_dtype if const_expr(p_dtype is None) else p_dtype
+        tilePlikeFP32 = self.mma_tiler_qk[1] // Float32.width * p_dtype.width
         tScS = thr_mma_qk.partition_C(cute.make_identity_tensor(self.mma_tiler_qk[:2]))
         tScS = tScS[(None, None), 0, 0]  # (128, 128)
         # tScScale = cute.composition(tScS, cute.make_layout((self.m_block_size, 1)))
@@ -2883,29 +3285,54 @@ class FlashAttentionForwardSm100:
                 hw_row_max = cute.arch.fmax(hw_row_max, tSrS_red[i])
         else:
             cute.copy(thr_tmem_load, tStS_t2r, tSrS_t2r)
+        tSrOnes = None
+        if const_expr(self.pv_ones_step_sum and not is_first and p_dtype.width == 8):
+            # The previous step's sum(P), valid iff pending. Read before the sf_overlap release
+            # below, which lets the other stage's next QK overwrite these columns.
+            ones_load = delayed_sum.load
+            tStOnes = ones_load.src
+            if const_expr(self.pv_causal_bf16):
+                # After the BF16 band nothing is pending, and the other stage may still write P
+                # here. The discarded read is harmless, but we guard it regardless: read this
+                # stage's own S columns (a branch was slower). NOTE [Rounded-P PV row sums in TMEM].
+                idle = Int32(delayed_sum.pending[0] == Float32(0.0))
+                tStOnes = cute.make_tensor(
+                    tStOnes.iterator + idle * (2 * stage - 1) * self.tmem_ones_stages[1], tStOnes.layout
+                )
+            tSrOnes = cute.make_rmem_tensor(ones_load.dst_shape, Float32)
+            cute.copy(ones_load.thr_copy, tStOnes, tSrOnes)
         if const_expr(self.sf_overlap):
             # All lanes must finish the asynchronous S load before tcgen05.cp can reuse it.
             cute.arch.fence_view_async_tmem_load()
             pipeline_sf_overlap.consumer_release_w_index(1 - stage)
         # tSrS_t2r = copy_utils.load_t2r(thr_tmem_load, tScS_shape, tStS_t2r)
-        if cutlass.const_expr(self.score_mod is not None):
-            self.apply_score_mod(
-                tSrS_t2r,
-                thr_tmem_load,
-                thr_mma_qk,
-                batch_idx,
-                head_idx,
-                m_block,
-                n_block,
-                softmax,
-                seqlen,
-                aux_data,
-                fastdiv_mods,
-                head_divmod,
-            )
-
-        if const_expr(mask_fn is not None):
-            mask_fn(tSrS_t2r, n_block=n_block)
+        # A dummy tile advances the pipeline but has no valid auxiliary callback indices.
+        check_empty = const_expr(
+            aux_data.tensors is not None
+            and (self.score_mod is not None or self.mask_mod is not None)
+            and (self.use_block_sparsity or (is_first and not self.is_split_kv))
+        )
+        valid = (n_block >= 0 and seqlen.seqlen_q > 0 and seqlen.seqlen_k > 0) if check_empty else True
+        if const_expr(self.mask_mod is None) or valid:
+            if const_expr(self.score_mod is not None):
+                self.apply_score_mod(
+                    tSrS_t2r,
+                    thr_tmem_load,
+                    thr_mma_qk,
+                    batch_idx,
+                    head_idx,
+                    m_block,
+                    n_block,
+                    softmax,
+                    seqlen,
+                    aux_data,
+                    head_divmod,
+                    valid=valid if const_expr(self.mask_mod is None) else True,
+                )
+            if const_expr(mask_fn is not None):
+                mask_fn(tSrS_t2r, n_block=n_block)
+        else:
+            tSrS_t2r.fill(-Float32.inf)
         # Masked iterations reduce over post-mask values in software.
         if const_expr(self.use_ldred_rowmax and mask_fn is None):
             row_max, acc_scale = softmax.update_row_max_precomputed(hw_row_max, is_first)
@@ -2917,17 +3344,14 @@ class FlashAttentionForwardSm100:
         else:
             sm_stats_index = s_p_o_index
         if const_expr(not is_first):
-            # tSrScale_r2t = cute.make_rmem_tensor(thr_tmem_store_scale.partition_S(tScScale).shape, Float32)
-            # tSrScale_r2t[0] = acc_scale
-            # cute.copy(thr_tmem_store_scale, tSrScale_r2t, tStScale_r2t)
-            # cute.arch.fence_view_async_tmem_store()
             thread_idx = thr_tmem_load.thr_idx
             sScale[thread_idx + sm_stats_index * self.m_block_size] = acc_scale
-            # if thread_idx == 0: cute.printf("softmax acc_scale stage %d: %f, row_max = %f\n", stage, acc_scale, row_max)
-        # Notify correction wg that row_max is ready
-        # pipeline_sm_stats.producer_commit_w_index(stage)
+        # Publish the rescale factor; the first signal requires no correction.
         if const_expr(not self.use_s_ping_pong or not is_first):
-            sm_stats_barrier.arrive_w_index(index=sm_stats_index * 4 + warp_idx)
+            self.sm_stats_commit(pipeline_sm_stats, sm_stats_barrier, sm_stats_index, warp_idx)
+        if const_expr(self.sm_stats_early and not is_first):
+            # Non-first blocks have 0 <= n_block < 2**30; the shift supplies an opaque zero.
+            row_max = utils.order_after(row_max, acc_scale, n_block >> 30)
 
         # if thread_idx == 0 and stage == 0: cute.print_tensor(tSrS_t2r)
         softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
@@ -2938,14 +3362,20 @@ class FlashAttentionForwardSm100:
             thr_tmem_store.partition_S(cute.make_identity_tensor(tScP_shape)).shape, Float32
         )
         tSrP_r2t = cute.make_tensor(
-            cute.recast_ptr(tSrP_r2t_f32.iterator, dtype=self.v_dtype), tSrS_t2r.layout
+            cute.recast_ptr(tSrP_r2t_f32.iterator, dtype=p_dtype), tSrS_t2r.layout
         )
+        unquantized_sum_init = None
+        if const_expr(self.track_unquantized_sum):
+            unquantized_sum_init = Float32(0.0)
+            if const_expr(not is_first):
+                unquantized_sum_init = softmax.row_sum_unquantized[0] * acc_scale
         # softmax.scale_apply_exp2_convert(tSrS_t2r, row_max, tSrP_r2t)
         softmax.apply_exp2_convert(
             tSrS_t2r,
             tSrP_r2t,
             ex2_emu_freq=self.ex2_emu_freq,
             ex2_emu_start_frg=self.ex2_emu_start_frg,
+            unquantized_sum_init=unquantized_sum_init,
         )
         # Sequence barrier arrive
         if const_expr(self.s0_s1_barrier):
@@ -2974,7 +3404,34 @@ class FlashAttentionForwardSm100:
             )
         else:
             pipeline_sm_stats.producer_acquire_w_index_phase(stage, sm_stats_producer_phase)
-        softmax.update_row_sum(tSrS_t2r.load(), acc_scale, is_first)
+        if const_expr(self.pv_fp32_normalizer):
+            # O and LSE share the FP32 sum reduced per fragment in apply_exp2_convert.
+            softmax.row_sum[0] = softmax.row_sum_unquantized[0]
+        elif const_expr(self.pv_ones_acc_sum):
+            pass  # The correction warps read the tensor-core sum of the quantized P.
+        elif const_expr(self.pv_ones_step_sum and p_dtype.width == 8):
+            # row_sum = row_sum * acc_scale + sum(P), as update_row_sum_quantized_streaming, but one
+            # step late when the ones MMA supplies sum(P) (NOTE [Rounded-P PV row sums in TMEM]).
+            # BF16 diagonal steps precede every E4M3 step and keep the software sum (next branch).
+            ones_pend = delayed_sum.pending
+            if const_expr(is_first):
+                softmax.row_sum[0] = Float32(0.0)
+            else:
+                if ones_pend[0] != Float32(0.0):
+                    softmax.row_sum[0] = softmax.row_sum[0] * ones_pend[1] + tSrOnes[0]
+            # The tile's last PV has no ones MMA, so that step sums its own P.
+            sums_own_p = n_block == n_block_min if const_expr(tile_last is None) else tile_last
+            if sums_own_p:
+                ones_pend[0] = Float32(0.0)
+                ones_pend[1] = Float32(1.0)
+                softmax.update_row_sum_quantized_streaming(tSrP_r2t_f32, p_dtype, acc_scale, False)
+            else:
+                ones_pend[0] = Float32(1.0)
+                ones_pend[1] = acc_scale
+        elif const_expr(self.pv_blockscaled):
+            softmax.update_row_sum_quantized_streaming(tSrP_r2t_f32, p_dtype, acc_scale, is_first)
+        else:
+            softmax.update_row_sum(tSrS_t2r.load(), acc_scale, is_first)
         # acc_scale = cute.math.exp2(acc_scale_, fastmath=True)
         if const_expr(self.use_s_ping_pong):
             return s_p_o_consumer_count + 1, sm_stats_producer_phase, s0_s1_sequence_phase ^ 1
@@ -3007,6 +3464,8 @@ class FlashAttentionForwardSm100:
         SeqlenInfoCls: Callable,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         tile_scheduler=None,
+        mO_gmem: Optional[cute.Tensor] = None,
+        tOnes: cute.Tensor | None = None,
     ):
         tidx = cute.arch.thread_idx()[0] % (cute.arch.WARP_SIZE * len(self.correction_warp_ids))
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
@@ -3026,6 +3485,16 @@ class FlashAttentionForwardSm100:
 
         tStScales_t2r = [thr_tmem_load_vec.partition_S(tStScales[stage]) for stage in range(self.q_stage)]
         tSrScale_t2r_shape = thr_tmem_load_vec.partition_D(tScScale).shape
+        tStOnes_t2r, tStOnes_r2t, thr_tmem_store_vec = None, None, None
+        if const_expr(self.pv_ones_acc_sum):
+            # This thread's running row sum of P (NOTE [Rounded-P PV row sums in TMEM]).
+            tStOnes = [self.ones_sum_column(tOnes, stage) for stage in range(self.q_stage)]
+            tmem_store_v_atom = cute.make_copy_atom(
+                tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(1)), self.qk_acc_dtype
+            )
+            thr_tmem_store_vec = tcgen05.make_tmem_copy(tmem_store_v_atom, tStOnes[0]).get_slice(tidx)
+            tStOnes_t2r = [thr_tmem_load_vec.partition_S(t) for t in tStOnes]
+            tStOnes_r2t = [thr_tmem_store_vec.partition_D(t) for t in tStOnes]
 
         # First iter: no correction is required
         # Notify mma warp that O has been rescaled
@@ -3104,8 +3573,9 @@ class FlashAttentionForwardSm100:
                 # Ignore first signal from softmax as no correction is required
                 if const_expr(not self.use_s_ping_pong):
                     for stage in cutlass.range_constexpr(self.q_stage):
-                        # pipeline_sm_stats.consumer_wait_w_index_phase(stage, sm_stats_consumer_phase)
-                        sm_stats_barrier.arrive_and_wait_w_index(index=stage * 4 + warp_idx)
+                        self.sm_stats_wait(
+                            pipeline_sm_stats, sm_stats_barrier, stage, sm_stats_consumer_phase, warp_idx
+                        )
                         # See NOTE [softmax stats release order]: cross-stage holds slot 1 until
                         # after the next O0 rescale.
                         if const_expr(stage == 0 or not self.sm_stats_cross_stage):
@@ -3120,11 +3590,10 @@ class FlashAttentionForwardSm100:
                         else:
                             sm_stats_index = stage
                         # wait for S0 / S1
-                        # pipeline_sm_stats.consumer_wait_w_index_phase(stage, sm_stats_consumer_phase)
-                        sm_stats_barrier.arrive_and_wait_w_index(index=sm_stats_index * 4 + warp_idx)
-                        # cute.copy(tiled_tmem_load_vec, tStScales_t2r[stage], tSrScale_t2r)
-                        # cute.arch.fence_view_async_tmem_load()
-                        # scale = tSrScale_t2r[0]
+                        self.sm_stats_wait(
+                            pipeline_sm_stats, sm_stats_barrier, sm_stats_index, sm_stats_consumer_phase,
+                            warp_idx,
+                        )
                         scale = sScale[tidx + sm_stats_index * self.m_block_size]
                         # Same-stage frees the slot once this thread has loaded its scale; see
                         # NOTE [softmax stats release order].
@@ -3143,6 +3612,14 @@ class FlashAttentionForwardSm100:
                                     o_acc_consumer_count & 1, (o_acc_consumer_count >> 1) & 1
                                 )
                             self.correction_rescale(thr_mma_pv, tOtO[None, None, None, stage], tidx, scale)
+                            if const_expr(self.pv_ones_acc_sum):
+                                # The P row sum accumulates like O, so it takes the same rescale
+                                # (NOTE [Rounded-P PV row sums in TMEM]).
+                                tSrOnes = cute.make_rmem_tensor(tSrScale_t2r_shape, Float32)
+                                cute.copy(thr_tmem_load_vec, tStOnes_t2r[stage], tSrOnes)
+                                tSrOnes[0] = tSrOnes[0] * scale
+                                cute.copy(thr_tmem_store_vec, tSrOnes, tStOnes_r2t[stage])
+                                cute.arch.fence_view_async_tmem_store()
                         # Notify mma warp that O has been rescaled
                         if const_expr(self.use_s_ping_pong):
                             pipeline_s_p_o.consumer_release_w_index((o_acc_consumer_count + 1) & 1)
@@ -3179,38 +3656,53 @@ class FlashAttentionForwardSm100:
                         sm_stats_index = o_acc_consumer_count & 1
                     else:
                         sm_stats_index = stage
-                    # pipeline_sm_stats.consumer_wait_w_index_phase(stage, sm_stats_consumer_phase)
-                    sm_stats_barrier.arrive_and_wait_w_index(index=sm_stats_index * 4 + warp_idx)
-                    # cute.copy(tiled_tmem_load_vec, tStScales_t2r[stage], tSrScale_t2r)
-                    # cute.arch.fence_view_async_tmem_load()
-                    # scale = tSrScale_t2r[0]
+                    self.sm_stats_wait(
+                        pipeline_sm_stats, sm_stats_barrier, sm_stats_index, sm_stats_consumer_phase,
+                        warp_idx,
+                    )
                     row_sum = sScale[tidx + sm_stats_index * self.m_block_size]
                     if const_expr(mLSE is not None or learnable_sink is not None):
                         row_max = sScale[tidx + sm_stats_index * self.m_block_size + self.s_p_o_stage * self.m_block_size]
                     else:
                         row_max = None
+                    if const_expr(self.num_stats == 3):
+                        row_sum_lse = sScale[tidx + (stage + 2 * self.q_stage) * self.m_block_size]
+                    else:
+                        row_sum_lse = row_sum
                     pipeline_sm_stats.consumer_release_w_index(sm_stats_index)
+                    row_max_log2 = row_max * softmax_scale_log2_eff if const_expr(row_max is not None) else None
+                    output_correction = Float32(1.0)
+                    if const_expr(self.pv_ones_acc_sum):
+                        # Normalize by the running sum of the quantized P once the last PV is done
+                        # (NOTE [Rounded-P PV row sums in TMEM]).
+                        pipeline_o_acc.consumer_wait_w_index_phase(stage, o_corr_consumer_phase)
+                        tSrOnes = cute.make_rmem_tensor(tSrScale_t2r_shape, Float32)
+                        cute.copy(thr_tmem_load_vec, tStOnes_t2r[stage], tSrOnes)
+                        row_sum = tSrOnes[0]
                     if const_expr(learnable_sink is not None):
                         # Only the first split owns the sink column; empty rows occur with splitKV.
                         if const_expr(not self.is_split_kv) or split_idx == 0:
-                            row_max, row_sum = apply_learnable_sink(
-                                row_max,
+                            row_max_log2, row_sum, output_correction = apply_learnable_sink(
+                                row_max_log2,
                                 row_sum,
                                 learnable_sink_val[stage],
-                                softmax_scale_log2_eff,
                                 max_offset=max_offset,
                                 empty_row_sum=max_offset_scale,
                             )
                     acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
-                    stats[stage] = (row_sum, row_max, acc_O_mn_row_is_zero_or_nan)
+                    stats[stage] = (
+                        row_sum_lse if const_expr(self.pv_blockscaled) else row_sum,
+                        row_max_log2,
+                        acc_O_mn_row_is_zero_or_nan,
+                    )
                     scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0)
-                    scale = scale * v_descale
+                    scale = scale * output_correction * v_descale
                     # Wait for the last O to be ready from the MMA warp
                     if const_expr(self.use_s_ping_pong):
                         pipeline_o_acc.consumer_wait_w_index_phase(
                             o_acc_consumer_count & 1, (o_acc_consumer_count >> 1) & 1
                         )
-                    else:
+                    elif const_expr(not self.pv_ones_acc_sum):
                         pipeline_o_acc.consumer_wait_w_index_phase(stage, o_corr_consumer_phase)
                     if const_expr(not self.use_correction_warps_for_epi):
                         pipeline_o_epi.producer_acquire_w_index_phase(stage, corr_epi_producer_phase)
@@ -3285,7 +3777,6 @@ class FlashAttentionForwardSm100:
                         sm_stats_consumer_phase,
                         o_corr_consumer_phase,
                         corr_epi_producer_phase,
-                        softmax_scale_log2_eff,
                         max_offset,
                         max_offset_scale,
                         mO_cur,
@@ -3309,12 +3800,10 @@ class FlashAttentionForwardSm100:
                         mLSE_cur = cute.domain_offset((offset,), mLSE[None, head_idx])
                 for stage in cutlass.range_constexpr(self.q_stage):
                     q_block = self._q_block(work_m, stage, mma_tile_coord_v)
-                    row_sum, row_max, acc_O_mn_row_is_zero_or_nan = stats[stage]
-                    # if tidx == 0 and stage <= 1:
-                    #     cute.printf("row_sum = {}, row_max = {}, acc_O_mn_row_is_zero_or_nan = {}\n", row_sum, row_max, acc_O_mn_row_is_zero_or_nan)
+                    row_sum, row_max_log2, acc_O_mn_row_is_zero_or_nan = stats[stage]
                     LN2 = math.log(2.0)
                     lse = (
-                        (row_max * softmax_scale_log2_eff + (cute.math.log2(row_sum, fastmath=True) - max_offset)) * LN2
+                        (row_max_log2 + (cute.math.log2(row_sum, fastmath=True) - max_offset)) * LN2
                         if not acc_O_mn_row_is_zero_or_nan
                         else -Float32.inf
                     )
@@ -3323,16 +3812,30 @@ class FlashAttentionForwardSm100:
                         if const_expr(not self.pack_gqa)
                         else seqlen.seqlen_q * self.qhead_per_kvhead
                     )
-                    if const_expr(not self.pack_gqa or self.m_block_size % self.qhead_per_kvhead == 0):
-                        gLSE = cute.local_tile(mLSE_cur, (self.m_block_size,), (q_block,))
-                        if tidx < seqlen_q - q_block * self.m_block_size:
+                    packed_row = q_block * self.m_block_size + tidx
+                    if packed_row < seqlen_q:
+                        if const_expr(self.is_split_kv and not self.use_block_sparsity and learnable_sink is not None):
+                            if not has_work and split_idx == 0:
+                                # A finite LSE makes combine consume this row's O partial.
+                                # No other warp writes O for a dense split with no KV work.
+                                lse = load_learnable_sink(
+                                    learnable_sink, head_idx, packed_row, self.qhead_per_kvhead, self.pack_gqa
+                                )
+                                mO_empty = mO_cur
+                                if const_expr(mO_gmem is not None):
+                                    mO_empty = seqlen.offset_batch_Q(mO_gmem, batch_idx, dim=3)[None, None, head_idx, split_idx]
+                                row = (
+                                    (packed_row % self.qhead_per_kvhead, packed_row // self.qhead_per_kvhead)
+                                    if const_expr(self.pack_gqa) else packed_row
+                                )
+                                store_zero_fp32_row(mO_empty[row, None])
+                        if const_expr(not self.pack_gqa or self.m_block_size % self.qhead_per_kvhead == 0):
+                            gLSE = cute.local_tile(mLSE_cur, (self.m_block_size,), (q_block,))
                             # This actually just works with PackGQA too
                             gLSE[tidx] = lse
-                    else:
-                        idx = q_block * self.m_block_size + tidx
-                        if idx < seqlen_q:
-                            m_idx = idx // self.qhead_per_kvhead
-                            h_idx = idx - m_idx * self.qhead_per_kvhead
+                        else:
+                            m_idx = packed_row // self.qhead_per_kvhead
+                            h_idx = packed_row - m_idx * self.qhead_per_kvhead
                             lse_ptr_i64 = utils.elem_pointer(mLSE_cur, ((h_idx, m_idx),)).toint()
                             lse_gmem_ptr = cute.make_ptr(
                                 mLSE_cur.element_type, lse_ptr_i64, cute.AddressSpace.gmem, assumed_align=4
@@ -3743,7 +4246,7 @@ class FlashAttentionForwardSm100:
         block: Int32,
         pipeline_kv: pipeline.PipelineAsync,
         producer_state: pipeline.PipelineState,
-        K_or_V: Literal["K", "V"],
+        K_or_V: Literal["K", "V", "V_bf16"],
         page_idx: Optional[Int32] = None,
         extra_tx_count: Optional[Int32] = None,
         tma_desc_ptr: Optional[cute.Pointer] = None,
@@ -3751,7 +4254,7 @@ class FlashAttentionForwardSm100:
         tXgSF: cute.Tensor | None = None,
         tXsSF: cute.Tensor | None = None,
     ):
-        assert K_or_V in ("K", "V")
+        assert K_or_V in ("K", "V", "V_bf16")
         stage, phase = producer_state.index, producer_state.phase
         extra_tx_count_kv = self.tma_copy_bytes[K_or_V] - self.tma_copy_bytes["K"]
         extra_tx_count = (
@@ -3791,6 +4294,187 @@ class FlashAttentionForwardSm100:
             paged_kv_manager.load_KV(block, sX_cur, K_or_V)
             cute.arch.cp_async_commit_group()
             pipeline_kv.sync_object_full.arrive_cp_async_mbarrier(stage)
+
+    @cute.jit
+    def sm_stats_commit(
+        self,
+        pipeline_sm_stats: pipeline_custom.PipelineAsync,
+        sm_stats_barrier: pipeline_custom.NamedBarrier,
+        index: int | Int32,
+        warp_idx: Int32,
+    ):
+        """Signal the correction warps that softmax stats slot index is written."""
+        if const_expr(self.sm_stats_mbarrier):
+            pipeline_sm_stats.producer_commit_w_index(index)
+        else:
+            sm_stats_barrier.arrive_w_index(index=index * 4 + warp_idx)
+
+    @cute.jit
+    def sm_stats_wait(
+        self,
+        pipeline_sm_stats: pipeline_custom.PipelineAsync,
+        sm_stats_barrier: pipeline_custom.NamedBarrier,
+        index: int | Int32,
+        phase: Int32,
+        warp_idx: Int32,
+    ):
+        """Wait for the softmax warps' signal on stats slot index (phase: mbarrier transport)."""
+        if const_expr(self.sm_stats_mbarrier):
+            pipeline_sm_stats.consumer_wait_w_index_phase(index, phase)
+        else:
+            sm_stats_barrier.arrive_and_wait_w_index(index=index * 4 + warp_idx)
+
+    @cute.jit
+    def get_n_block_min_bf16(self, block_info: BlockInfo, seqlen, m_block, n_block_min, n_block_max):
+        """First KV block of causal native PV's BF16 band.
+
+        This block and later ones may hold a key that some row of the work tile masks, so they
+        run BF16 P with the original V. These are the blocks the softmax warps mask, including
+        the single block of an entirely masked tile (n_block_max - 1).
+        """
+        return cutlass.min(
+            block_info.get_n_block_min_causal_local_mask(seqlen, m_block, n_block_min),
+            n_block_max - 1,
+        )
+
+    @cute.jit
+    def load_V_causal(self, load_V_fp8, load_V_bf16, n_block_min_bf16, block, producer_state, page_idx=None):
+        """Load the original V for the BF16 band (block >= n_block_min_bf16), else MXFP8 V.
+
+        An entirely masked tile's block is negative; its TMA is zero-filled.
+        """
+        if block >= n_block_min_bf16:
+            load_V_bf16(block=block, producer_state=producer_state)
+        else:
+            load_V_fp8(block=block, producer_state=producer_state, page_idx=page_idx)
+
+    @cute.jit
+    def gemm_pv(
+        self, gemm_Pi: list, tiled_mma, tO, tP, tV, sV, sf_copies, pipeline_p_lastsplit,
+        stage: cutlass.Constexpr, v_state: pipeline.PipelineState, use_bf16, zero_init, mbar_phase,
+        tV_bf16=None, sV_bf16=None, ones: PvOnes | None = None,
+    ):
+        """O[stage] (+)= P[stage] @ V for the V stage v_state, on native MXFP8 or gemm_Pi.
+
+        Causal native PV runs its BF16 band (use_bf16) on gemm_Pi with the original V
+        (tV_bf16, sV_bf16). With split P arrival, the MMA waits on the stage's last-split
+        barrier at mbar_phase. With pv_ones_acc_sum, each native PV is followed by P @ ones
+        (ones) into the stage's row-sum columns, in the P dtype of that block.
+        """
+        mbar_ptr = (
+            pipeline_p_lastsplit.sync_object_full.get_barrier(stage)
+            if const_expr(self.split_P_arrive > 0) else None
+        )
+        gemm_dense = partial(gemm_Pi[stage], zero_init=zero_init, mbar_ptr=mbar_ptr, mbar_phase=mbar_phase)
+        if const_expr(self.pv_causal_bf16):
+            if use_bf16:
+                gemm_dense(
+                    tCrB=tV_bf16[None, None, None, v_state.index],
+                    sB=sV_bf16[None, None, None, v_state.index],
+                )
+                if const_expr(self.pv_ones_acc_sum):
+                    self.gemm_p_ones(ones.bf16, self.ones_tile(ones.acc, stage), stage, zero_init)
+            else:
+                self.gemm_pv_native(
+                    tiled_mma, tO, tP, tV, sf_copies[stage], stage, v_state.index, zero_init,
+                    mbar_ptr=mbar_ptr, mbar_phase=mbar_phase, ones=ones,
+                )
+        elif const_expr(self.pv_blockscaled):
+            self.gemm_pv_native(
+                tiled_mma, tO, tP, tV, sf_copies[stage], stage, v_state.index, zero_init,
+                mbar_ptr=mbar_ptr, mbar_phase=mbar_phase, ones=ones,
+            )
+        else:
+            gemm_dense(tCrB=tV[None, None, None, v_state.index], sB=self.kv_smem_stage(sV, v_state))
+
+    @cute.jit
+    def gemm_pv_native(
+        self, tiled_mma, tO, tP, tV, sf: BlockScaledSf, stage: cutlass.Constexpr, v_index,
+        zero_init, mbar_ptr=None, mbar_phase=None, ones: PvOnes | None = None,
+    ):
+        """O[stage] (+)= P[stage] @ V[v_index] with E4M3 P and MXFP8 V.
+
+        With split P arrival, mbar_ptr is the stage's last-split barrier. With pv_ones_acc_sum,
+        P[stage] @ ones follows into the stage's row-sum columns.
+        """
+        self.copy_sf_to_tmem(sf, 0, v_index)
+        sm100_utils.gemm_blockscaled(
+            tiled_mma, tO[None, None, None, stage], tP[None, None, None, stage],
+            tV[None, None, None, v_index], sf.tSFA, sf.tSFB, zero_init=zero_init,
+            mbar_ptr=mbar_ptr, mbar_phase=mbar_phase,
+            split_k=self.split_P_arrive // tiled_mma.op.shape_mnk[2],
+        )
+        if const_expr(self.pv_ones_acc_sum):
+            self.gemm_p_ones(ones.fp8, self.ones_tile(ones.acc, stage), stage, zero_init)
+
+    def staged_p_fragment_A(
+        self, thr_mma: cute.ThrMma, tStS: cute.Tensor, tP_layout: cute.ComposedLayout,
+        p_dtype: type[cutlass.Numeric],
+    ) -> cute.Tensor:
+        """P in TMEM as thr_mma's A operand, with the S stage appended as the last mode.
+
+        TMEM offsets count FP32 columns, hence the p_dtype width ratio; the P stages are not
+        contiguous in TMEM, so the stage stride is set by hand.
+        """
+        tOrP = thr_mma.make_fragment_A(cute.make_tensor(tStS.iterator, tP_layout.outer))[None, None, None, 0]
+        width_ratio = Float32.width // p_dtype.width
+        stage_stride = (self.tmem_p_offset[1] - self.tmem_p_offset[0]) * width_ratio
+        return cute.make_tensor(
+            tOrP.iterator + self.tmem_p_offset[0] * width_ratio,
+            cute.append(tOrP.layout, cute.make_layout((self.s_stage,), stride=(stage_stride,))),
+        )
+
+    def tmem_p_store(self, tSAcc: cute.Tensor, tidx: Int32, p_dtype: type[cutlass.Numeric]):
+        """This thread's TMEM store of P (p_dtype) into S stage tSAcc: (thread copy, TMEM dest).
+
+        P is packed into tile_n * p_dtype.width / 32 FP32 columns from tmem_s_to_p_offset.
+        """
+        p_cols = self.mma_tiler_qk[1] // Float32.width * p_dtype.width
+        tStP = cute.make_tensor(
+            tSAcc.iterator + self.tmem_s_to_p_offset,
+            cute.composition(tSAcc.layout, cute.make_layout((self.m_block_size, p_cols))),
+        )
+        atom = cute.make_copy_atom(
+            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(8 if p_dtype.width == 8 else 16)), Float32
+        )
+        thr_tmem_store = tcgen05.make_tmem_copy(atom, tStP).get_slice(tidx)
+        return thr_tmem_store, thr_tmem_store.partition_D(tStP)
+
+    def ones_tile(self, tOnes: cute.Tensor, stage: int | Int32) -> cute.Tensor:
+        """Stage's slice of tOnes, whose last mode is the TMEM stage holding each P @ ones tile:
+        S_{1-stage} on sm_100/sm_103, the stage's own dedicated tile on sm_107
+        (NOTE [Rounded-P PV row sums in TMEM])."""
+        holder = stage if const_expr(self.pv_ones_acc_sum) else 1 - stage
+        return tOnes[(None,) * (cute.rank(tOnes) - 1) + (holder,)]
+
+    def ones_sum_column(self, tOnes: cute.Tensor, stage: int | Int32) -> cute.Tensor:
+        """(m_block_size, 1) TMEM view of column 0 of stage's P @ ones tile: each row's sum(P)."""
+        tile = self.ones_tile(tOnes, stage)
+        return cute.make_tensor(
+            tile.iterator, cute.composition(tile.layout, cute.make_layout((self.m_block_size, 1)))
+        )
+
+    @cute.jit
+    def gemm_p_ones(self, ones: OnesMma, acc, stage: cutlass.Constexpr, zero_init):
+        """Add this P block's row sum to each accumulator column (zero_init: store it).
+
+        On sm_107, correction rescales only column 0, so that's the column to read for normalization.
+        """
+        tA = ones.tA[None, None, None, stage]
+        for k in cutlass.range(cute.size(tA.shape[2]), unroll_full=True):
+            ones.tiled_mma.set(tcgen05.Field.ACCUMULATE, not zero_init or k != 0)
+            cute.gemm(ones.tiled_mma, acc, tA[None, None, k], ones.tB[None, None, k], acc)
+
+    @cute.jit
+    def fill_smem_words(self, ptr: cute.Pointer, num_words: cutlass.Constexpr, value: cutlass.Constexpr):
+        """All CTA threads fill num_words 32-bit words at ptr with value (caller fences)."""
+        assert num_words % self.threads_per_cta == 0, (num_words, self.threads_per_cta)
+        words = cute.make_tensor(cute.recast_ptr(ptr, dtype=cutlass.Uint32), cute.make_layout(num_words))
+        # (threads_per_cta, tiles): each thread stores one word per threads_per_cta-word tile.
+        tiles = cute.zipped_divide(words, (self.threads_per_cta,))
+        thread_words = tiles[cute.arch.thread_idx()[0], None]
+        for w in cutlass.range_constexpr(cute.size(thread_words)):
+            thread_words[w] = cutlass.Uint32(value)
 
     @cute.jit
     def offset_kv_smem(self, sX: cute.Tensor, stage: Int32, phase: Int32):
@@ -3840,8 +4524,8 @@ class FlashAttentionForwardSm100:
         softmax,
         seqlen: SeqlenInfoQK,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=(None, None),
         head_divmod=None,
+        valid=True,
     ):
         """Apply score modification for SM100 (constant q_idx)."""
         # Prepare index tensor with extra partition
@@ -3862,10 +4546,6 @@ class FlashAttentionForwardSm100:
             q_idx_logical, head_offset = divmod(q_physical, head_divmod)
             head_idx = head_idx * self.qhead_per_kvhead + head_offset
 
-        if cutlass.const_expr(aux_data.tensors is not None):
-            seqlen_q_divmod, _ = fastdiv_mods
-            q_idx_logical = utils.clamp_index(q_idx_logical, seqlen_q_divmod)
-
         apply_score_mod_inner(
             tSrS_t2r,
             tScS_t2r,
@@ -3876,9 +4556,9 @@ class FlashAttentionForwardSm100:
             self.score_vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info=seqlen,
             constant_q_idx=q_idx_logical,
+            valid=valid,
             qhead_per_kvhead=self.qhead_per_kvhead if cutlass.const_expr(self.pack_gqa) else 1,
         )
 

@@ -14,6 +14,7 @@ from cutlass import Float32, Int32, Boolean, const_expr
 
 from quack.cute_dsl_utils import ParamsBase
 
+from flash_attn.cute.compat import SmemAllocator
 from flash_attn.cute import utils
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute.seqlen_info import SeqlenInfo
@@ -89,6 +90,10 @@ class FlashAttentionForwardCombine:
             return False
         if (tile_m * max_splits) % num_threads != 0:
             return False
+        # The O_partial copy gives each thread 128 bits of one row, so num_threads must cover
+        # exactly tile_m rows of k_block_size elements (sO, sLSE and sMaxValidSplit hold tile_m rows).
+        if tile_m * k_block_size * dtype_partial.width != num_threads * 128:
+            return False
         return True
 
     def _setup_attributes(self):
@@ -102,10 +107,11 @@ class FlashAttentionForwardCombine:
         )
         gmem_threads_per_row = k_block_gmem // async_copy_elems
         assert self.num_threads % gmem_threads_per_row == 0
+        assert self.num_threads // gmem_threads_per_row == self.tile_m
 
         # Async copy atom for O partial load
         atom_async_copy_partial = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
             self.dtype_partial,
             num_bits_per_copy=universal_copy_bits,
         )
@@ -122,7 +128,8 @@ class FlashAttentionForwardCombine:
         atom_universal_copy = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(),
             self.dtype,
-            num_bits_per_copy=async_copy_elems * self.dtype.width,
+            # O is only 16-byte aligned: 8 fp32 values per thread (16-bit partials) go as 2 stores
+            num_bits_per_copy=min(async_copy_elems * self.dtype.width, universal_copy_bits),
         )
         self.gmem_tiled_copy_O = cute.make_tiled_copy_tv(
             atom_universal_copy,
@@ -146,7 +153,7 @@ class FlashAttentionForwardCombine:
 
         # Async copy atom for LSE load
         atom_async_copy_lse = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.ALWAYS),
+            cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.ALWAYS),
             Float32,
             num_bits_per_copy=lse_copy_bits,
         )
@@ -391,7 +398,7 @@ class FlashAttentionForwardCombine:
         # ///////////////////////////////////////////////////////////////////////////////
         # Get shared memory buffer
         # ///////////////////////////////////////////////////////////////////////////////
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sLSE = storage.sLSE.get_tensor(smem_layout_lse)
         sMaxValidSplit = storage.sMaxValidSplit.get_tensor((self.tile_m,))

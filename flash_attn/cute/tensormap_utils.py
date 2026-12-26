@@ -7,7 +7,7 @@ past the end then arrive zero-filled from a bounded footprint (#3071).
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+from flash_attn.cute.compat import TensorMapManager, TensorMapUpdateMode
 
 
 @cute.jit
@@ -29,10 +29,10 @@ def cta_tensormap_slot(workspace: cute.Tensor):
     return manager, gmem_ptr, desc_ptr
 
 
-def bound_rows(mX: cute.Tensor, rows_end) -> cute.Tensor:
-    """mX with its rows mode (mode 1) cut at rows_end; descriptor extents must stay >= 1."""
+def bound_rows(mX: cute.Tensor, rows_end, mode: int = 1) -> cute.Tensor:
+    """mX with its rows mode (default mode 1) cut at rows_end; descriptor extents must stay >= 1."""
     shape = list(mX.shape)
-    shape[1] = cutlass.max(rows_end, 1)
+    shape[mode] = cutlass.max(rows_end, 1)
     return cute.make_tensor(mX.iterator, cute.make_layout(tuple(shape), stride=mX.stride))
 
 

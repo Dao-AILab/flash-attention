@@ -108,6 +108,34 @@ def _get_sm100_backend_override() -> Optional[bool]:
     return overrides[value]
 
 
+def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
+    """Parse `FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES` on each call.
+
+        unset, "", or "auto" -> default
+        "0" or "none"        -> None (no cap)
+        "4294967296"         -> 4294967296 (4 GiB)
+    """
+    raw_value = os.getenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES")
+    if raw_value is None:
+        return default
+
+    normalized = raw_value.strip().lower()
+    if normalized in ("", "auto"):
+        return default
+
+    if normalized == "none":
+        return None
+
+    if normalized.isascii() and normalized.isdigit():
+        parsed = int(normalized)
+        return None if parsed == 0 else parsed
+
+    raise ValueError(
+        "FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES must be a positive integer, 0, none, "
+        f"or auto, got {raw_value!r}"
+    )
+
+
 # The backward env knobs below are read once per process (the backward builds its selection
 # inputs on every call); code that changes one at runtime calls its cache_clear().
 
@@ -259,14 +287,9 @@ def compute_softmax_scale_log2(softmax_scale, score_mod):
 
 
 @cute.jit
-def clamp_index(idx, seqlen_divmod: FastDivmodDivisorV2):
-    """Clamp a tile index into [0, seqlen) so aux_tensors loads from a partial tile stay in bounds.
-
-    Scores and mask values at clamped (out-of-bounds) positions are masked afterwards, so any
-    in-bounds index works; a min is one instruction per element where a modulo is a fastdivmod.
-    Requires seqlen >= 1, which holds wherever a tile is processed.
-    """
-    return cutlass.min(idx, seqlen_divmod.divisor - 1)
+def clamp_index(idx, seqlen):
+    """Upper-bound a nonnegative callback index for a nonempty sequence."""
+    return cutlass.min(idx, seqlen - 1)
 
 
 def compute_fastdiv_mods(mQ, mK, qhead_per_kvhead, pack_gqa, aux_tensors, mPageTable=None):
@@ -908,6 +931,46 @@ def e2e_asm2(x: Float32, y: Float32, *, loc=None, ip=None) -> Tuple[Float32, Flo
 
 
 @dsl_user_op
+def add_packed_p_to_f32x4(
+    word: Float32, acc: Tuple[Float32, ...], p_dtype: cutlass.Constexpr, *, loc=None, ip=None
+) -> Tuple[Float32, ...]:
+    """Add one packed 32-bit P word to FP32 accumulators.
+
+    Four E4M3 values map to acc[0..3]; two BF16 values map to acc[0..1].
+    SM100 mixed FP32+FP16/BF16 adds (FHADD) avoid widening each value to FP32 first.
+    """
+    if const_expr(p_dtype.width == 8):
+        asm = (
+            "{\n\t.reg .b32 w, x, y;\n\t.reg .b16 a, b, x0, x1, y0, y1;\n\t"
+            "mov.b32 w, $4;\n\tmov.b32 {a, b}, w;\n\t"
+            "cvt.rn.f16x2.e4m3x2 x, a;\n\tcvt.rn.f16x2.e4m3x2 y, b;\n\t"
+            "mov.b32 {x0, x1}, x;\n\tmov.b32 {y0, y1}, y;\n\t"
+            "add.rn.f32.f16 $0, x0, $5;\n\tadd.rn.f32.f16 $1, x1, $6;\n\t"
+            "add.rn.f32.f16 $2, y0, $7;\n\tadd.rn.f32.f16 $3, y1, $8;\n\t}\n"
+        )
+        n = 4
+    else:
+        assert p_dtype == cutlass.BFloat16
+        asm = (
+            "{\n\t.reg .b32 w;\n\t.reg .b16 a, b;\n\t"
+            "mov.b32 w, $2;\n\tmov.b32 {a, b}, w;\n\t"
+            "add.rn.f32.bf16 $0, a, $3;\n\tadd.rn.f32.bf16 $1, b, $4;\n\t}\n"
+        )
+        n = 2
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * n),
+        [Float32(word).ir_value(loc=loc, ip=ip)]
+        + [Float32(a).ir_value(loc=loc, ip=ip) for a in acc[:n]],
+        asm,
+        ",".join(["=f"] * n + ["f"] * (n + 1)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(n))
+
+
+@dsl_user_op
 def domain_offset_aligned(
     coord: cute.Coord, tensor: cute.Tensor, *, loc=None, ip=None
 ) -> cute.Tensor:
@@ -1036,3 +1099,27 @@ def get_batch_from_cu_tensor(idx: Int32, cu_tensor: cute.Tensor) -> Int32:
             hi = mid
 
     return lo
+
+
+@dsl_user_op
+def order_after(x: Float32, dep: Float32, zero: cutlass.Int32, *, loc=None, ip=None) -> Float32:
+    """Return x bitwise unchanged with a data dependency on dep.
+
+    zero must be 0 at runtime without being provably constant to the compiler.
+    This orders dependent computation, not stores or barrier arrivals.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(x).ir_value(loc=loc, ip=ip),
+                Float32(dep).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(zero).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n.reg .b32 t;\nand.b32 t, $2, $3;\nor.b32 $0, $1, t;\n}",
+            "=f,f,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )

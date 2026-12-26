@@ -525,3 +525,33 @@ def test_explicit_mla_config_round_trip_and_wrong_type_rejection(capture_key, mo
         q = torch.empty(2, 128, 16, 64, dtype=torch.bfloat16)
         with pytest.raises(ValueError, match="FwdConfig without qv"):
             interface._flash_attn_fwd(q, q, q, _arch=100, config=config)
+
+
+@pytest.mark.parametrize("dtype", ["torch.bfloat16", "torch.float16"])
+@pytest.mark.parametrize(
+    "batch_size,heads,heads_kv,num_splits",
+    [(4, 16, 2, 4), (4, 32, 4, 4), (4, 64, 64, 4), (20, 96, 2, 0)],
+)
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_single_token_gqa_decode_kernel(head_dim, batch_size, heads, heads_kv, num_splits, dtype):
+    """Single-token 16-bit GQA decode routes to kb64 for both head_dim=64 and head_dim=128,
+    including head ratios that do not divide 128 (e.g. 96/2 with 40 tiles)."""
+    fwd = FwdHeuristicInputs(
+        device_arch=103,
+        num_sms=152,
+        dtype=dtype,
+        head_dim=head_dim,
+        head_dim_v=512,
+        num_heads=heads,
+        num_heads_kv=heads_kv,
+        batch_size=batch_size,
+        total_q=batch_size,
+        total_k=batch_size * 8192,
+        max_seqlen_q=1,
+        max_seqlen_k=8192,
+        requested_num_splits=None if num_splits == 0 else num_splits,
+    )
+    cfg = select_mla_fwd_config(MlaFwdHeuristicInputs(fwd=fwd))
+    assert cfg.kernel == "1cta_kb64"
+    if num_splits == 0:
+        assert cfg.num_splits > 1

@@ -246,6 +246,28 @@ def test_per_sequence_splits(changes, per_sequence, num_splits):
     )
 
 
+@pytest.mark.parametrize(
+    "changes,splits,prepare",
+    [
+        ({}, 1, False),
+        ({"requested_num_splits": 8}, 8, True),
+        ({"window_size_left": 3840}, 1, False),
+        ({"window_size_left": 3841}, 19, True),
+        ({"has_cu_seqlens_q": True, "total_q": 1}, 5, True),
+        ({"batch_size": 4, "total_q": 4}, 5, True),
+    ],
+)
+def test_windowed_decode_splits(changes, splits, prepare):
+    inputs = decode(**(dict(
+        batch_size=8, total_q=8, num_heads=16, num_heads_kv=8, page_size=128,
+        max_seqlen_k=16448, seqlen_k_capacity=32768, has_seqused_k=True,
+        local=True, window_size_left=1023, window_size_right=0,
+    ) | changes))
+    config = select_fwd_config(inputs)
+    assert config.use_swapab
+    assert (config.num_splits, needs_split_metadata(config, inputs)) == (splits, prepare)
+
+
 def swapab_grid_shape(num_heads_kv: int, batch: int, num_splits: int, split_major: bool):
     """The SwapAB kernel's SingleTileScheduler launch grid, traced on the host (no launch)."""
     grid = []
@@ -373,3 +395,17 @@ def test_explicit_swapab_config_validation(changes, config_changes, match):
 
     with pytest.raises(ValueError, match=match):
         validate_fwd_config(swapab, decode(**changes))
+
+
+def test_swapab_honors_max_splitkv_partial_bytes():
+    """SwapAB automatic split selection respects FwdHeuristicInputs.max_splitkv_partial_bytes."""
+    inputs = decode(
+        batch_size=16, total_q=16, num_heads=32, num_heads_kv=2,
+        head_dim=256, head_dim_v=256, max_seqlen_k=16384,
+    )
+    default_cfg = select_fwd_config(inputs)
+    assert default_cfg.use_swapab and default_cfg.num_splits >= 2
+
+    # 1 split uses 16 * 32 * 256 * 4 = 512 KiB; capping at 512 KiB forces num_splits = 1.
+    tight_cfg = select_fwd_config(inputs._replace(max_splitkv_partial_bytes=512 << 10))
+    assert tight_cfg.use_swapab and tight_cfg.num_splits == 1

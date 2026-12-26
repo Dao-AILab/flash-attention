@@ -13,6 +13,8 @@
 #   pytest test_mask_mod.py                            # Run all tests
 
 import math
+import os
+from functools import partial
 from unittest import mock
 
 import pytest
@@ -26,6 +28,7 @@ from flash_attn.cute.interface import (
     _flash_attn_fwd,
     _flash_attn_bwd,
     flash_attn_func,
+    flash_attn_varlen_func,
 )
 from flash_attn.cute.block_sparsity import (
     BlockSparseTensorsTorch,
@@ -42,6 +45,7 @@ from flash_attn.cute.config import (
     select_bwd_config,
 )
 from flash_attn.cute.compute_block_sparsity import compute_block_sparsity
+from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 from flash_attn.cute import utils
 from mask_mod_definitions import (
     get_mask_pair,
@@ -51,6 +55,7 @@ from mask_mod_definitions import (
     make_packed_mask_aux_tensor,
 )
 COMPUTE_CAPABILITY = torch.cuda.get_device_capability()[0]
+USE_FAKE_TENSOR = os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1"
 
 
 @cute.jit
@@ -975,6 +980,313 @@ def test_cute_mask_mod_vectorized(
         assert torch.equal(out, out_ref), (
             f"{mask_name} vec_size={vec_size}: output mismatch vs scalar reference"
         )
+
+
+@cute.jit
+def even_key_mask(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return kv_idx % 2 == 0
+
+
+@cute.jit
+def record_sparse_mask_keys(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+    if q_idx[0] == 0:
+        utils.atomic_add_i32(1, utils.elem_pointer(aux_tensors[0], kv_idx[0]))
+    return kv_idx >= 0
+
+
+@pytest.mark.parametrize("used_k", [129, 0])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sparse_mask_callback_respects_used_keys(used_k):
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    q = torch.zeros(1, 128, 1, 64, device="cuda", dtype=torch.float16)
+    k = torch.zeros(4, 64, 1, 64, device="cuda", dtype=q.dtype)
+    v = torch.ones_like(k)
+    index = partial(torch.tensor, device="cuda", dtype=torch.int32)
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=index([[[1]]]), mask_block_idx=index([[[[1]]]]), block_size=(128, 128),
+    )
+    # The selected block spans keys 128..255, but only key 128 can be valid.
+    visited = torch.zeros(256, device="cuda", dtype=torch.int32)
+    out, lse, *_ = _flash_attn_fwd(
+        q, k, v, page_table=index([[0, 1, 2, 3]]), seqused_k=index([used_k]),
+        block_sparse_tensors=sparse, mask_mod=record_sparse_mask_keys, aux_tensors=[visited],
+        tile_mn=(128, 64), return_lse=True,
+    )
+    if not is_fake_mode():
+        assert visited.nonzero().flatten().tolist() == ([128] if used_k else [])
+        torch.testing.assert_close(out, torch.full_like(out, 1 if used_k else 0), rtol=0, atol=0)
+        torch.testing.assert_close(lse, torch.full_like(lse, 0 if used_k else -torch.inf), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["packed-heads", "paged-per-head"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm80_sparse_attention_skips_blocks(paged):
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    torch.manual_seed(42)
+    qlen, klen, capacity, dim = 529, 427, 448, 64
+    q = torch.randn((1, qlen, 2, dim), dtype=torch.float16, device="cuda")
+    k, v = torch.randn((2, 1, capacity, 1, dim), dtype=q.dtype, device=q.device)
+    indices = partial(torch.tensor, dtype=torch.int32, device=q.device)
+    # Full blocks bypass mask_mod. Only their indices, not counts, vary by head when paged.
+    full_indices = [[[3], [0], [0]]]
+    if paged:
+        full_indices.append([[3], [1], [0]])
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=indices([[[2, 0, 0]]]),
+        mask_block_idx=indices([[[[2, 0], [0, 0], [0, 0]]]]),
+        full_block_cnt=indices([[[1, 1, 0]]]),
+        full_block_idx=indices([full_indices]),
+        block_size=(256, 128),
+    )
+    qi = torch.arange(qlen, device=q.device)[:, None]
+    ki = torch.arange(klen, device=q.device)[None, :]
+    second_block = torch.arange(2, device=q.device)[:, None, None] if paged else 0
+    visible = ((qi < 256) & ((ki >= 384) | ((ki // 128 != 1) & (ki % 2 == 0)))) | (
+        (qi >= 256) & (qi < 512) & (ki // 128 == second_block)
+    )
+    scores = (q[0].transpose(0, 1).float() @ k[0, :klen, 0].float().T) / math.sqrt(dim)
+    scores = scores.masked_fill(~visible, -torch.inf)
+    out_ref = (scores.softmax(-1).nan_to_num() @ v[0, :klen, 0].float()).transpose(0, 1)
+    lse_ref = scores.logsumexp(-1)
+    v[:, klen:] = torch.nan
+    page_table = None
+    if paged:
+        page_size = 16
+        perm = torch.randperm(capacity // page_size, device=q.device)
+        k, v = [x.reshape(-1, page_size, 1, dim)[perm] for x in (k, v)]
+        page_table = perm.argsort().int()[None]
+    out, lse = flash_attn_varlen_func(
+        q, k, v, page_table=page_table, seqused_k=indices([klen]), block_sparse_tensors=sparse,
+        mask_mod=even_key_mask, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    torch.testing.assert_close(out[0].float(), out_ref, rtol=1e-3, atol=3e-4)
+    torch.testing.assert_close(lse[0], lse_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("attention", [flash_attn_func, flash_attn_varlen_func])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm80_sparse_backward_rejected(attention):
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    q = torch.zeros((1, 32, 1, 64), device="cuda", dtype=torch.float16, requires_grad=True)
+    k = torch.zeros_like(q)
+    v = torch.ones_like(q)
+    counts = torch.ones((1, 1, 1), device=q.device, dtype=torch.int32)
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=counts, mask_block_idx=torch.zeros_like(counts[..., None]),
+        block_size=(128, 128),
+    )
+    with torch.no_grad():
+        inference, _ = attention(q, k, v, block_sparse_tensors=sparse)
+    out, _ = attention(q, k, v, block_sparse_tensors=sparse)
+    with pytest.raises(NotImplementedError, match="block sparsity supports forward only"):
+        out.sum().backward()
+    if attention is flash_attn_func:
+        out_bwd_only, _ = attention(q, k, v, block_sparse_tensors_bwd=sparse)
+        with pytest.raises(NotImplementedError, match="block sparsity supports forward only"):
+            out_bwd_only.sum().backward()
+    if not is_fake_mode():
+        torch.testing.assert_close(inference, v)
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm80_sparse_varlen_batch_offsets():
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    torch.manual_seed(43)
+    indices = partial(torch.tensor, dtype=torch.int32, device="cuda")
+
+    q = torch.zeros((73 + 139, 1, 64), dtype=torch.float16, device="cuda")
+    k = q.new_zeros((55 + 257, 1, 64))
+    v = torch.randn_like(k)
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=indices([[1, 1, 1]]),
+        mask_block_idx=indices([[0, 4, 0, 0, 0, 0, 2, 0, 0, 0, 0]]),
+        cu_total_m_blocks=indices([0, 1, 3]),
+        cu_block_idx_offsets=indices([0, 1, 11]),
+    )
+    out, lse = flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q=indices([0, 73, 212]), cu_seqlens_k=indices([0, 55, 312]),
+        block_sparse_tensors=sparse, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    # Zero logits give uniform attention over precisely the selected logical tokens.
+    groups = ((slice(0, 73), v[:55]), (slice(73, 201), v[-1:]), (slice(201, 212), v[183:247]))
+    for q_rows, v_rows in groups:
+        expected = v_rows.float().mean(0).expand_as(out[q_rows])
+        torch.testing.assert_close(out[q_rows].float(), expected, rtol=6e-4, atol=1e-6)
+        torch.testing.assert_close(lse[0, q_rows], torch.full_like(lse[0, q_rows], math.log(len(v_rows))))
+
+
+@cute.jit
+def upper_block_mask_128(batch, head, q_idx, kv_idx, seqlen_info, aux_data):
+    return kv_idx // 128 >= q_idx // 128
+
+
+@cute.jit
+def upper_block_mask_256(batch, head, q_idx, kv_idx, seqlen_info, aux_data):
+    return kv_idx // 256 >= q_idx // 256
+
+
+def _make_asymmetric_block_sparse_problem(varlen: bool):
+    """Build an asymmetric 2x2 upper-triangular block-sparse problem (kv_blk >= q_blk).
+
+    Forward lists keep KV blocks [0, 1] for Q block 0 and [1] for Q block 1.
+    Transposed backward lists keep Q blocks [0] for KV block 0 and [0, 1] for KV block 1.
+    Because the layout is asymmetric, reusing forward lists in backward or falling back to
+    dense backward both leak a non-zero gradient into KV block 0 when only Q block 1 has
+    non-zero dO.
+    """
+    block = 256 if COMPUTE_CAPABILITY in (10, 11) else 128
+    seqlen = 2 * block
+    shape = (seqlen,) if varlen else (1, seqlen)
+    labels = partial(torch.tensor, device="cuda", dtype=torch.int32)
+
+    q = torch.zeros((*shape, 4, 128), dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros((*shape, 1, 128), dtype=torch.bfloat16, device="cuda")
+    v = torch.full_like(k, 2.0)
+    v.view(seqlen, 1, 128)[block:] = -4.0
+    v.requires_grad_()
+
+    fwd_counts, fwd_indices = labels([2, 1]), labels([[0, 1], [1, 0]])
+    if varlen:
+        fwd_counts, fwd_indices = fwd_counts.view(1, 2), fwd_indices.view(1, 4)
+        cu = labels([0, seqlen])
+        fwd_sparse = BlockSparseTensorsTorch(
+            mask_block_cnt=torch.zeros_like(fwd_counts),
+            mask_block_idx=torch.zeros_like(fwd_indices),
+            full_block_cnt=fwd_counts,
+            full_block_idx=fwd_indices,
+            block_size=(block, block),
+            cu_total_m_blocks=labels([0, 2]),
+            cu_block_idx_offsets=labels([0, 4]),
+        )
+        bwd_sparse = None
+        varlen_kwargs = dict(
+            cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=seqlen, max_seqlen_k=seqlen,
+        )
+    else:
+        fwd_counts, fwd_indices = fwd_counts.view(1, 1, 2), fwd_indices.view(1, 1, 2, 2)
+        bwd_counts = labels([1, 2]).view(1, 1, 2)
+        bwd_indices = labels([[0, 0], [0, 1]]).view(1, 1, 2, 2)
+        fwd_sparse = BlockSparseTensorsTorch(
+            mask_block_cnt=torch.zeros_like(fwd_counts),
+            mask_block_idx=torch.zeros_like(fwd_indices),
+            full_block_cnt=fwd_counts,
+            full_block_idx=fwd_indices,
+            block_size=(block, block),
+        )
+        bwd_sparse = BlockSparseTensorsTorch(
+            mask_block_cnt=torch.zeros_like(bwd_counts),
+            mask_block_idx=torch.zeros_like(bwd_indices),
+            full_block_cnt=bwd_counts,
+            full_block_idx=bwd_indices,
+            block_size=(block, block),
+        )
+        varlen_kwargs = {}
+
+    complete_mask = upper_block_mask_256 if block == 256 else upper_block_mask_128
+    return block, q, k, v, fwd_sparse, bwd_sparse, complete_mask, varlen_kwargs
+
+
+@pytest.mark.parametrize(
+    "varlen,mode,causal,expected_msg",
+    [
+        (False, "fwd_only", False, "forward-only block_sparse_tensors"),
+        (False, "fwd_only", True, "forward-only block_sparse_tensors"),
+        (False, "bwd_only", False, "backward-only block_sparse_tensors_bwd"),
+        (True, "fwd_only", False, "Varlen block-sparse backward requires a mask_mod"),
+        (True, "fwd_only", True, "Varlen block-sparse backward requires a mask_mod"),
+    ],
+    ids=[
+        "fixed-fwd-only",
+        "fixed-fwd-only-causal",
+        "fixed-bwd-only",
+        "varlen-fwd-only",
+        "varlen-fwd-only-causal",
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_block_sparse_backward_requires_mask_or_paired_metadata(varlen, mode, causal, expected_msg):
+    if COMPUTE_CAPABILITY not in (9, 10, 11):
+        pytest.skip("SM90/SM100/SM110 block-sparse backward contract")
+
+    block, q, k, v, fwd_sparse, bwd_sparse, _, varlen_kwargs = _make_asymmetric_block_sparse_problem(varlen)
+    attention = flash_attn_varlen_func if varlen else flash_attn_func
+    kwargs = dict(varlen_kwargs, causal=causal)
+    if mode == "fwd_only":
+        kwargs["block_sparse_tensors"] = fwd_sparse
+    else:
+        kwargs["block_sparse_tensors_bwd"] = bwd_sparse
+
+    if mode == "fwd_only" and not causal:
+        # Forward-only inference under torch.no_grad() remains valid without backward metadata.
+        with torch.no_grad():
+            infer_out, _ = attention(q, k, v, **kwargs)
+        if not is_fake_mode():
+            infer_rows = infer_out.view(2 * block, 4, 128)
+            torch.testing.assert_close(infer_rows[:block], torch.full_like(infer_rows[:block], -1.0), rtol=0, atol=1e-3)
+            torch.testing.assert_close(infer_rows[block:], torch.full_like(infer_rows[block:], -4.0), rtol=0, atol=1e-3)
+
+    out, _ = attention(q, k, v, **kwargs)
+    with pytest.raises(ValueError, match=expected_msg):
+        out.sum().backward()
+
+
+@pytest.mark.parametrize(
+    "varlen,mode",
+    [
+        (False, "paired_asymmetric"),
+        (False, "fwd_with_mask"),
+        (False, "bwd_with_mask"),
+        (True, "fwd_with_mask"),
+    ],
+    ids=[
+        "fixed-paired-asymmetric",
+        "fixed-fwd-with-mask",
+        "fixed-bwd-with-mask",
+        "varlen-fwd-with-mask",
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_block_sparse_backward_valid_contract_matches_exact_grad(varlen, mode):
+    if COMPUTE_CAPABILITY not in (9, 10, 11):
+        pytest.skip("SM90/SM100/SM110 block-sparse backward contract")
+
+    block, q, k, v, fwd_sparse, bwd_sparse, complete_mask, varlen_kwargs = _make_asymmetric_block_sparse_problem(varlen)
+    attention = flash_attn_varlen_func if varlen else flash_attn_func
+    kwargs = dict(varlen_kwargs)
+    if mode == "paired_asymmetric":
+        kwargs["block_sparse_tensors"] = fwd_sparse
+        kwargs["block_sparse_tensors_bwd"] = bwd_sparse
+    elif mode == "fwd_with_mask":
+        kwargs["block_sparse_tensors"] = fwd_sparse
+        kwargs["mask_mod"] = complete_mask
+    elif mode == "bwd_with_mask":
+        kwargs["block_sparse_tensors_bwd"] = bwd_sparse
+        kwargs["mask_mod"] = complete_mask
+
+    out, _ = attention(q, k, v, **kwargs)
+    dout = torch.zeros_like(out)
+    dout.view(2 * block, 4, 128)[block:] = 1.0
+    (dv,) = torch.autograd.grad(out, v, dout)
+
+    if is_fake_mode():
+        return
+
+    out_rows = out.view(2 * block, 4, 128)
+    torch.testing.assert_close(out_rows[:block], torch.full_like(out_rows[:block], -1.0), rtol=0, atol=1e-3)
+    torch.testing.assert_close(out_rows[block:], torch.full_like(out_rows[block:], -4.0), rtol=0, atol=1e-3)
+
+    dv_rows = dv.float().view(2 * block, 1, 128)
+    # Only Q block 1 has dO=1, and Q block 1 attends exclusively to KV block 1 (4 Q heads per KV head).
+    torch.testing.assert_close(dv_rows[:block], torch.zeros_like(dv_rows[:block]), rtol=0, atol=5e-3)
+    torch.testing.assert_close(dv_rows[block:], torch.full_like(dv_rows[block:], 4.0), rtol=0, atol=5e-3)
 
 
 def test_sm100_block_sparse_sink_all_masked():
@@ -1963,6 +2275,33 @@ def test_sm90_block_sparse_explicit_192_block_size():
 def test_sm90_block_sparse_fwd_tile_fits_block_size(headdim, block_size, check_bwd):
     """flash_attn_func takes no tile sizes, so the SM90 forward must pick a tile that
     matches the block-sparse block size instead of rejecting it."""
+    _run_sm90_block_sparse_tile_fit(headdim, block_size, check_bwd)
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90-only test")
+@pytest.mark.parametrize(
+    "headdim,block_size",
+    [
+        (64, (64, 128)),  # sparse Q block smaller than the default tile_m=128
+        (64, (128, 64)),  # sparse KV block smaller than the default tile_n=128
+        (64, (128, 96)),
+        (96, (128, 112)),
+        (128, (128, 80)),
+        (128, (64, 48)),
+        (192, (128, 64)),  # default tile_n=96
+        (192, (64, 32)),
+        (256, (128, 48)),  # default block-sparse tile_n=64
+        (256, (64, 32)),
+    ],
+)
+@pytest.mark.parametrize("use_mask_mod", [False, True])
+def test_sm90_block_sparse_bwd_tile_fits_block_size(headdim, block_size, use_mask_mod):
+    """Same as the forward test: the SM90 backward must fit its tile to the block-sparse
+    block size instead of rejecting it."""
+    _run_sm90_block_sparse_tile_fit(headdim, block_size, True, use_mask_mod)
+
+
+def _run_sm90_block_sparse_tile_fit(headdim, block_size, check_bwd, use_mask_mod=False):
     torch.manual_seed(0)
     batch_size, nheads, seqlen = 1, 4, 512
     dtype = torch.bfloat16
@@ -1972,8 +2311,12 @@ def test_sm90_block_sparse_fwd_tile_fits_block_size(headdim, block_size, check_b
         # Block-aligned: every block is fully kept or fully dropped, so no mask_mod is needed.
         return (kv_idx // block_kv) * block_kv <= (q_idx // block_q) * block_q + block_q - 1
 
+    mask_mod_cute, mask_mod_flex = None, block_causal
+    if use_mask_mod:
+        # Partial diagonal blocks run mask_mod inside the kernel.
+        mask_mod_cute, mask_mod_flex = get_mask_pair("causal", seqlen_q=seqlen, seqlen_k=seqlen)
     bm = create_block_mask(
-        block_causal, batch_size, nheads, seqlen, seqlen, device="cuda", BLOCK_SIZE=block_size
+        mask_mod_flex, batch_size, nheads, seqlen, seqlen, device="cuda", BLOCK_SIZE=block_size
     )
     (
         _seq_q,
@@ -2012,6 +2355,7 @@ def test_sm90_block_sparse_fwd_tile_fits_block_size(headdim, block_size, check_b
         k,
         v,
         softmax_scale=1.0 / math.sqrt(headdim),
+        mask_mod=mask_mod_cute,
         block_sparse_tensors=block_sparse_fwd,
         block_sparse_tensors_bwd=block_sparse_bwd,
         return_lse=True,

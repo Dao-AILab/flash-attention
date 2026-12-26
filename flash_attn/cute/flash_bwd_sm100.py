@@ -1,6 +1,7 @@
 # Copyright (c) 2025, Ted Zadouri, Markus Hoehnerbach, Jay Shah, Tri Dao.
 import enum
 import math
+from dataclasses import replace
 from typing import Callable, NamedTuple, Optional
 from functools import partial
 
@@ -10,12 +11,18 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute import FastDivmodDivisorV2
 from cutlass import Float32, Int32, Int64, const_expr
-from cutlass.utils import LayoutEnum, TensorMapManager, TensorMapUpdateMode
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils_basic
 from cutlass.pipeline import PipelineAsync
 
 from quack import layout_utils
+from flash_attn.cute.compat import (
+    LayoutEnum,
+    SmemAllocator,
+    TensorMapManager,
+    TensorMapUpdateMode,
+    TmemAllocator,
+)
 from flash_attn.cute import utils
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute import copy_utils
@@ -503,6 +510,14 @@ class FlashAttentionBackwardSm100:
         dKVaccum_order = AccumTileOrder.ROW_MAJOR if acc_m64 else AccumTileOrder.TMEM_FRAG_1CTA
         return dQaccum_order, dKVaccum_order
 
+    def _dkv_stage_ncol(self, tile_hdim: int) -> int:
+        """TMEM columns per load from one warpgroup's half of a padded dK or dV tile."""
+        ncol = math.gcd(32, tile_hdim // 2)
+        if self.use_2cta_instrs and self.dKV_postprocess and not self.acc_m64:
+            # The two warpgroups stage fp32 columns in one fp16/bf16 K or V tile.
+            ncol = min(ncol, tile_hdim // 4)
+        return ncol
+
     def _check_accum_tile_orders(self):
         """The reduce epilogues stream fixed-width column stages of a TMEM fragment with 1-D
         copies (dQacc_reduce, epilogue_dK_or_dV_reduce_ncol); check on sample coordinates that
@@ -548,10 +563,10 @@ class FlashAttentionBackwardSm100:
             assert self.dKVaccum_order == AccumTileOrder.TMEM_FRAG_1CTA
             # M=128 dK / dV: warpgroup w owns columns [w * hdim / 2, (w + 1) * hdim / 2) of
             # the tile_n rows as the flat block w * tile_n * hdim / 2, streamed as
-            # dK_reduce_ncol-column stages, thread t holding row t, 4 columns per copy.
+            # column stages, thread t holding row t, 4 columns per copy.
             assert self.tile_n == 128
-            ncol = self.dK_reduce_ncol
             for hd in (self.tile_hdim, self.tile_hdimv):
+                ncol = self._dkv_stage_ncol(hd)
                 layout = accum_tile_layout(self.dKVaccum_order, self.tile_n, hd)
                 for w in range(2):
                     for s in range(hd // 2 // ncol):
@@ -604,8 +619,6 @@ class FlashAttentionBackwardSm100:
         self.dQaccum_reduce_stage = self.tile_hdim // self.dQ_reduce_ncol
         self.dQaccum_reduce_stage_t2r = self.tile_hdim // self.dQ_reduce_ncol_t2r
         self.cluster_reduce_dQ = False and cute.size(self.cluster_shape_mn) > 1
-        # number of tma reduce adds for dKacc and dVacc epilogue (must divide hdim_per_wg)
-        self.dK_reduce_ncol = math.gcd(32, self.tile_hdim // 2)
         self._check_accum_tile_orders()
         # CTA group for MMA operations
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -784,11 +797,18 @@ class FlashAttentionBackwardSm100:
             self.tile_n,
             math.gcd(128 // (self.dk_dtype.width // 8), self.tile_hdimv // 2),  # 64 or 32
         )  # subtiles mma_tiler_dsq[:2] = mma_tiler_pdo[:2]
-        # headdim_64 gets 1 stage
+        if const_expr(self.dKV_postprocess and not self.acc_m64):
+            self.sdK_epi_tile = (self.tile_n, self._dkv_stage_ncol(self.tile_hdim))
+            self.sdV_epi_tile = (self.tile_n, self._dkv_stage_ncol(self.tile_hdimv))
         self.num_epi_stages = max(1, (self.tile_hdim // 2) // self.sdK_epi_tile[1])
         self.num_epi_stages_v = max(1, (self.tile_hdimv // 2) // self.sdV_epi_tile[1])
         self.sdK_flat_epi_tile = self.tile_n * (self.tile_hdim // 2) // self.num_epi_stages
         self.sdV_flat_epi_tile = self.tile_n * (self.tile_hdimv // 2) // self.num_epi_stages_v
+        # fp32 staging of the dK / dV accumulate variant (dKV_postprocess); the direct-store
+        # variant allocates sdO at this size as well (see sdO_alloc_bytes).
+        self.sdV_accum_layout = cute.make_layout(
+            (self.tile_n * self._dkv_stage_ncol(self.tile_hdimv), 2)
+        )
         if const_expr(not self.dKV_postprocess):
             # One (tile_n, epi) stage per compute warpgroup; with the M=64 layout the whole CTA
             # stages the (tile_n, hdim) tile, i.e. hdim / epi stages (the same bytes for hdim 128).
@@ -810,9 +830,10 @@ class FlashAttentionBackwardSm100:
             self.sdK_layout = cute.make_layout((self.tile_n // 2) * self.tile_hdim)
             self.sdV_layout = cute.make_layout((self.tile_n // 2) * self.tile_hdimv)
         else:
-            self.sdK_layout = cute.make_layout((self.tile_n * self.dK_reduce_ncol, 2))
-            # self.dK_reduce_ncol same for dV
-            self.sdV_layout = cute.make_layout((self.tile_n * self.dK_reduce_ncol, 2))
+            self.sdK_layout = cute.make_layout(
+                (self.tile_n * self._dkv_stage_ncol(self.tile_hdim), 2)
+            )
+            self.sdV_layout = self.sdV_accum_layout
 
     @cute.jit
     def __call__(
@@ -842,7 +863,7 @@ class FlashAttentionBackwardSm100:
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
         tensormap_workspace: Optional[
             cute.Tensor
-        ] = None,  # (num_ctas, 3, 16) Int64: K, V, Kt descriptors per CTA
+        ] = None,  # (num_ctas, n_desc, 16) Int64: ragged K/V and Q/dO descriptors per CTA
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -1017,9 +1038,10 @@ class FlashAttentionBackwardSm100:
         # rows at or past the end and never touches memory beyond it. A descriptor with a
         # per-launch extent cannot do this: TMA prefetches past the footprint it is given (#3068).
         self.ragged_kv_tma = mCuSeqlensK is not None or mSeqUsedK is not None
-        if const_expr(self.ragged_kv_tma):
+        self.ragged_q_tma = mCuSeqlensQ is not None or mSeqUsedQ is not None
+        if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
             assert tensormap_workspace is not None, (
-                "ragged K/V TMA loads need a tensormap workspace"
+                "ragged Q/dO or K/V TMA loads need a tensormap workspace"
             )
         mK_tma, mV_tma = mK, mV
         mK_gmem, mV_gmem = (mK, mV) if const_expr(self.ragged_kv_tma) else (None, None)
@@ -1044,6 +1066,7 @@ class FlashAttentionBackwardSm100:
             self.tiled_mma_S,
             self.cluster_layout_vmnk.shape,
         )
+        mQ_gmem = mQ if const_expr(self.ragged_q_tma) else None
         # dP.T = V @ dO.T
         tma_atom_V, tma_tensor_V = cute.nvgpu.make_tiled_tma_atom_A(
             tma_load_op,
@@ -1065,29 +1088,38 @@ class FlashAttentionBackwardSm100:
             self.tiled_mma_dV,
             self.cluster_layout_vmnk.shape,
         )
+        mdO_gmem = mdO if const_expr(self.ragged_q_tma) else None
         # ------------------------------------------------------------
         # 2-CTA
         # ------------------------------------------------------------
         tma_atom_dOt = tma_tensor_dOt = None
+        mdOt_gmem = None
         if const_expr(self.use_2cta_instrs):
+            mdOt_gmem = layout_utils.select(mdO, mode=transpose_sh_q)
             tma_atom_dOt, tma_tensor_dOt = cute.nvgpu.make_tiled_tma_atom_B(
                 dO_tma_op,
-                layout_utils.select(mdO, mode=transpose_sh_q),
+                mdOt_gmem,
                 cute.select(self.sdOt_layout, mode=[0, 1, 2]),
                 self.mma_tiler_vdo,
                 self.tiled_mma_dP,
                 self.cluster_layout_vmnk.shape,
             )
+            if const_expr(not self.ragged_q_tma):
+                mdOt_gmem = None
         tma_atom_Qt = tma_tensor_Qt = None
+        mQt_gmem = None
         if const_expr(self.use_2cta_instrs):
+            mQt_gmem = layout_utils.select(mQ, mode=transpose_sh_q)
             tma_atom_Qt, tma_tensor_Qt = cute.nvgpu.make_tiled_tma_atom_B(
                 Q_tma_op,
-                layout_utils.select(mQ, mode=transpose_sh_q),
+                mQt_gmem,
                 cute.select(self.sQt_layout, mode=[0, 1, 2]),
                 self.mma_tiler_dsq,
                 self.tiled_mma_dK,
                 self.cluster_layout_vmnk.shape,
             )
+            if const_expr(not self.ragged_q_tma):
+                mQt_gmem = None
         tma_atom_Kt = tma_tensor_Kt = None
         if const_expr(self.use_2cta_instrs):
             Kt_tma_op = sm100_utils_basic.cluster_shape_to_tma_atom_B(
@@ -1118,7 +1150,6 @@ class FlashAttentionBackwardSm100:
         self.tma_copy_bytes["LSE"] = self.tile_m * Float32.width // 8
         self.tma_copy_bytes["dPsum"] = self.tile_m * Float32.width // 8
         self.tma_copy_bytes["dQ"] = self.tile_m * self.dQ_reduce_ncol * Float32.width // 8
-        self.tma_copy_bytes["dKacc"] = self.tile_n * self.dK_reduce_ncol * Float32.width // 8
         self.tma_copy_bytes["dS"] = cute.size_in_bytes(self.ds_dtype, self.sdS_layout)
         self.tma_copy_bytes["sdS_xchg"] = self.tma_copy_bytes["dS"] // 2  # Half of dS for exchange
 
@@ -1173,9 +1204,21 @@ class FlashAttentionBackwardSm100:
             cute.size_in_bytes(self.q_dtype, self.sQ_layout),
             cute.size_in_bytes(self.dk_dtype, self.sdK_layout),
         )
+        # sdO also holds the dV staging. Allocate it at the fp32 staging size of the accumulate
+        # variant in the direct-store variant too, so the buffers behind it (sdS, sLSE, sdPsum,
+        # sdQaccum) sit at the same offsets in both variants. The offsets matter: B200 shared
+        # memory behaves as two 128 KiB halves, and LSU loads (sLSE / sdPsum) and TMA reads (the
+        # dQ reduce from sdQaccum) that land in the same half as the in-flight UMMA operand reads
+        # (sQ / sK / sV / sdO / sdS, all in the lower half) take about twice the wavefronts. With
+        # the 1 KiB reserved smem the line is at CTA offset 130048; the hdim 64 direct-store
+        # layout had sLSE / sdPsum / sdQaccum below it and ran 9-14% slower (measurements and a
+        # microbenchmark in #3065). hdim 96 / 128 are above the line in both variants, and the
+        # 2-CTA kernels stage dK / dV in sK / sV, so only the hdim 64 layout changes (+16 KiB).
+        sdO_layout_floor_bytes = cute.size_in_bytes(Float32, self.sdV_accum_layout)
         sdO_alloc_bytes = max(
             cute.size_in_bytes(self.dv_dtype, self.sdV_layout),
             cute.size_in_bytes(self.do_dtype, self.sdO_layout),
+            sdO_layout_floor_bytes,
         )
 
         sdK_bytes = cute.size_in_bytes(self.dk_dtype, self.sdK_layout)
@@ -1415,7 +1458,11 @@ class FlashAttentionBackwardSm100:
             mK_gmem,
             mV_gmem,
             mKt_gmem,
-            tensormap_workspace if const_expr(self.ragged_kv_tma) else None,
+            mQ_gmem,
+            mdO_gmem,
+            mQt_gmem,
+            mdOt_gmem,
+            tensormap_workspace if const_expr(self.ragged_kv_tma or self.ragged_q_tma) else None,
             mLSE,
             mdPsum,
             tma_tensor_dO,
@@ -1506,7 +1553,11 @@ class FlashAttentionBackwardSm100:
         mK_gmem: Optional[cute.Tensor],  # gmem tensors behind tma_atom_K/V/Kt (ragged K/V only)
         mV_gmem: Optional[cute.Tensor],
         mKt_gmem: Optional[cute.Tensor],
-        tensormap_workspace: Optional[cute.Tensor],  # (num_ctas, 3, 16) Int64 (ragged K/V only)
+        mQ_gmem: Optional[cute.Tensor],
+        mdO_gmem: Optional[cute.Tensor],
+        mQt_gmem: Optional[cute.Tensor],
+        mdOt_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
         mLSE: cute.Tensor,
         mdPsum: cute.Tensor,
         mdO: cute.Tensor,
@@ -1597,16 +1648,16 @@ class FlashAttentionBackwardSm100:
         )
 
         # Alloc
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         dQ_cluster_full_mbar_ptr = storage.dQ_cluster_full_mbar_ptr.data_ptr()
         dQ_cluster_empty_mbar_ptr = storage.dQ_cluster_empty_mbar_ptr.data_ptr()
 
         if const_expr(self.use_2cta_instrs):
-            dS_cluster_full_mbar_ptr = storage.dS_cluster_full_mbar_ptr
-            dS_cluster_empty_mbar_ptr = storage.dS_cluster_empty_mbar_ptr
-            dS_cluster_leader_mbar_ptr = storage.dS_cluster_leader_mbar_ptr
+            dS_cluster_full_mbar_ptr = storage.dS_cluster_full_mbar_ptr.ptr
+            dS_cluster_empty_mbar_ptr = storage.dS_cluster_empty_mbar_ptr.ptr
+            dS_cluster_leader_mbar_ptr = storage.dS_cluster_leader_mbar_ptr.ptr
         else:
             dS_cluster_full_mbar_ptr = None
             dS_cluster_empty_mbar_ptr = None
@@ -1614,7 +1665,7 @@ class FlashAttentionBackwardSm100:
         # The dQaccum_empty handshake exists only where sdS_xchg aliases sdQaccum; the roles
         # specialize on this handle (and on sdS_xchg) rather than on the configuration.
         if const_expr(self.xchg_aliases_dQaccum):
-            dQaccum_empty_mbar_ptr = storage.dQaccum_empty_mbar_ptr
+            dQaccum_empty_mbar_ptr = storage.dQaccum_empty_mbar_ptr.ptr
         else:
             dQaccum_empty_mbar_ptr = None
 
@@ -1642,7 +1693,7 @@ class FlashAttentionBackwardSm100:
             num_threads=cute.arch.WARP_SIZE
             * len((self.mma_warp_id, *self.compute_warp_ids, *self.reduce_warp_ids)),
         )
-        tmem = cutlass.utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.mma_warp_id,
@@ -1717,6 +1768,17 @@ class FlashAttentionBackwardSm100:
             )
         else:
             pipeline_P = None
+        if const_expr(self.cta_group_size == 2 and cute.size(cluster_layout_vmnk) == 2):
+            # The only UMMA pair in a two-CTA cluster is ranks (0, 1):
+            # arrivals target leader rank 0, and UMMA commits multicast to both.
+            # Keep these destinations constant so pipeline arrivals need no
+            # runtime rank or multicast-mask arithmetic.
+            pipeline_S_P = replace(pipeline_S_P, producer_mask=Int32(3), consumer_mask=Int32(0))
+            pipeline_dP = replace(pipeline_dP, producer_mask=Int32(3), consumer_mask=Int32(0))
+            pipeline_dKV = replace(pipeline_dKV, producer_mask=Int32(3), consumer_mask=Int32(0))
+            pipeline_dQ = replace(pipeline_dQ, producer_mask=Int32(3), consumer_mask=Int32(0))
+            pipeline_dS = replace(pipeline_dS, producer_mask=Int32(0), consumer_mask=Int32(3))
+
         # B_L / B_D ready for the extra K=16 MMA blocks (one builder thread -> MMA warp)
         pipeline_Lx = pipeline_Dx = None
         fold_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 1)
@@ -1814,6 +1876,13 @@ class FlashAttentionBackwardSm100:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=False,
         )
+
+        if const_expr(self.cta_group_size == 2 and cute.size(cluster_layout_vmnk) == 2):
+            # TMA/UMMA empty-buffer commits also multicast to the whole pair.
+            pipeline_Q = replace(pipeline_Q, producer_mask=Int32(3), consumer_mask=Int32(3))
+            pipeline_Qt = replace(pipeline_Qt, producer_mask=Int32(3), consumer_mask=Int32(3))
+            pipeline_Kt = replace(pipeline_Kt, producer_mask=Int32(3), consumer_mask=Int32(3))
+            pipeline_dO = replace(pipeline_dO, producer_mask=Int32(3), consumer_mask=Int32(3))
 
         sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner, dtype=self.q_dtype)
         if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED):
@@ -2034,6 +2103,10 @@ class FlashAttentionBackwardSm100:
                 mK_gmem,
                 mV_gmem,
                 mKt_gmem,
+                mQ_gmem,
+                mdO_gmem,
+                mQt_gmem,
+                mdOt_gmem,
                 tensormap_workspace,
                 mdO,
                 mQt,
@@ -2295,6 +2368,7 @@ class FlashAttentionBackwardSm100:
         pipeline_Qt,
         q_do_mcast_mask,
         block_in_cluster_coord_vmnk,
+        q_desc_ptrs,
     ) -> "QSideLoaders":
         mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_q]
         if const_expr(not seqlen.has_cu_seqlens_q):
@@ -2328,6 +2402,7 @@ class FlashAttentionBackwardSm100:
             src_tensor=tSgQ,
             dst_tensor=sQ,
             mcast_mask=q_do_mcast_mask,
+            **({"tma_desc_ptr": q_desc_ptrs[0]} if const_expr(self.ragged_q_tma) else {}),
         )
         load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
 
@@ -2345,6 +2420,7 @@ class FlashAttentionBackwardSm100:
                 src_tensor=tdPgdO,
                 dst_tensor=sdOt,
                 mcast_mask=q_do_mcast_mask,
+                **({"tma_desc_ptr": q_desc_ptrs[3]} if const_expr(self.ragged_q_tma) else {}),
             )
             load_dOt = copy_utils.tma_producer_copy_fn(load_dOt, pipeline_dO)
 
@@ -2358,6 +2434,7 @@ class FlashAttentionBackwardSm100:
             src_tensor=tdVgdO,
             dst_tensor=sdO,
             mcast_mask=q_do_mcast_mask,
+            **({"tma_desc_ptr": q_desc_ptrs[1]} if const_expr(self.ragged_q_tma) else {}),
         )
         load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
 
@@ -2373,6 +2450,7 @@ class FlashAttentionBackwardSm100:
                 src_tensor=tdKgQt,
                 dst_tensor=sQt,
                 mcast_mask=q_do_mcast_mask,
+                **({"tma_desc_ptr": q_desc_ptrs[2]} if const_expr(self.ragged_q_tma) else {}),
             )
             load_Qt = copy_utils.tma_producer_copy_fn(load_Qt, pipeline_Qt)
         return QSideLoaders(
@@ -2399,6 +2477,10 @@ class FlashAttentionBackwardSm100:
         mK_gmem: Optional[cute.Tensor],
         mV_gmem: Optional[cute.Tensor],
         mKt_gmem: Optional[cute.Tensor],
+        mQ_gmem: Optional[cute.Tensor],
+        mdO_gmem: Optional[cute.Tensor],
+        mQt_gmem: Optional[cute.Tensor],
+        mdOt_gmem: Optional[cute.Tensor],
         tensormap_workspace: Optional[cute.Tensor],
         mdO: cute.Tensor,
         mQt: Optional[cute.Tensor],
@@ -2471,9 +2553,22 @@ class FlashAttentionBackwardSm100:
 
         tensormap_manager = None
         tensormap_gmem = ()
-        desc_ptrs = (None, None, None)
-        atoms = ()
-        if const_expr(self.ragged_kv_tma):
+        kv_atoms = (
+            (tma_atom_K, tma_atom_V, tma_atom_Kt)[: 3 if self.use_2cta_instrs else 2]
+            if const_expr(self.ragged_kv_tma)
+            else ()
+        )
+        q_atoms = (
+            (tma_atom_Q, tma_atom_dO, tma_atom_Qt, tma_atom_dOt)[: 4 if self.use_2cta_instrs else 2]
+            if const_expr(self.ragged_q_tma)
+            else ()
+        )
+        atoms = kv_atoms + q_atoms
+        kv_desc_count = len(kv_atoms)
+        q_desc_count = len(q_atoms)
+        kv_desc_ptrs = (None, None, None)
+        q_desc_ptrs = (None, None, None, None)
+        if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
             tensormap_manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
             bidx, bidy, bidz = cute.arch.block_idx()
             gdx, gdy, _ = cute.arch.grid_dim()
@@ -2481,23 +2576,24 @@ class FlashAttentionBackwardSm100:
             if cta_linear_idx >= cute.size(tensormap_workspace, mode=[0]):
                 # An undersized workspace would silently corrupt memory: fail loudly instead.
                 cute.arch.inline_ptx("trap;", read_only_args=[])
-            n_desc = 3 if const_expr(self.use_2cta_instrs) else 2
-            atoms = (tma_atom_K, tma_atom_V, tma_atom_Kt)[:n_desc]
             tensormap_gmem = tuple(
                 tensormap_manager.get_tensormap_ptr(
                     tensormap_workspace[(cta_linear_idx, i, None)].iterator
                 )
-                for i in range(n_desc)
+                for i in range(len(atoms))
             )
             desc_ptrs = tuple(
                 tensormap_manager.get_tensormap_ptr(p, cute.AddressSpace.generic)
                 for p in tensormap_gmem
-            ) + (None,) * (3 - n_desc)
+            )
+            kv_desc_ptrs = desc_ptrs[:kv_desc_count] + (None,) * (3 - kv_desc_count)
+            q_desc_ptrs = desc_ptrs[kv_desc_count:] + (None,) * (4 - q_desc_count)
             for atom, gmem_ptr in zip(atoms, tensormap_gmem):
                 tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, self.load_warp_id)
             tensormap_manager.fence_tensormap_initialization()
         # The K/V extent depends on the batch only: rewrite the descriptors when it changes.
         kv_desc_batch_idx = Int32(-1)
+        q_desc_batch_idx = Int32(-1)
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
@@ -2534,9 +2630,45 @@ class FlashAttentionBackwardSm100:
                             )
                         )
                 tensormap_manager.update_tensormap(
-                    tuple(bounded), atoms, tensormap_gmem, self.load_warp_id, (None,) * len(atoms)
+                    tuple(bounded),
+                    kv_atoms,
+                    tensormap_gmem[:kv_desc_count],
+                    self.load_warp_id,
+                    (None,) * kv_desc_count,
                 )
-                for p in tensormap_gmem:
+                for p in tensormap_gmem[:kv_desc_count]:
+                    tensormap_manager.fence_tensormap_update(p)
+                    cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
+            if const_expr(self.ragged_q_tma) and batch_idx != q_desc_batch_idx:
+                q_desc_batch_idx = batch_idx
+                q_rows_end = (
+                    seqlen.offset_q + seqlen.seqlen_q
+                    if const_expr(seqlen.has_cu_seqlens_q)
+                    else seqlen.seqlen_q
+                )
+                q_rows_end = cutlass.max(q_rows_end, 1)
+                bounded_q = []
+                for t, rows_mode in zip(
+                    (mQ_gmem, mdO_gmem, mQt_gmem, mdOt_gmem)[:q_desc_count],
+                    (0, 1, 1, 0)[:q_desc_count],
+                ):
+                    shape = list(t.shape)
+                    shape[rows_mode] = (
+                        (self.pack_factor, q_rows_end) if const_expr(self.pack_gqa) else q_rows_end
+                    )
+                    bounded_q.append(
+                        cute.make_tensor(
+                            t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
+                        )
+                    )
+                tensormap_manager.update_tensormap(
+                    tuple(bounded_q),
+                    q_atoms,
+                    tensormap_gmem[kv_desc_count:],
+                    self.load_warp_id,
+                    (None,) * q_desc_count,
+                )
+                for p in tensormap_gmem[kv_desc_count:]:
                     tensormap_manager.fence_tensormap_update(p)
                     cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
             n_block_sparse = kv_block // self.kv_subtile_factor
@@ -2567,7 +2699,7 @@ class FlashAttentionBackwardSm100:
                 tSgK,
                 sK,
                 single_stage=True,
-                **({"tma_desc_ptr": desc_ptrs[0]} if const_expr(self.ragged_kv_tma) else {}),
+                **({"tma_desc_ptr": kv_desc_ptrs[0]} if const_expr(self.ragged_kv_tma) else {}),
             )
 
             # (2) dP = V @ dO.T: V side
@@ -2580,7 +2712,7 @@ class FlashAttentionBackwardSm100:
                 tdPgV,
                 sV,
                 single_stage=True,
-                **({"tma_desc_ptr": desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
+                **({"tma_desc_ptr": kv_desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
             )
 
             # (5) dQ = dS @ K
@@ -2598,7 +2730,7 @@ class FlashAttentionBackwardSm100:
                     tdQgK,
                     sKt,
                     single_stage=True,
-                    **({"tma_desc_ptr": desc_ptrs[2]} if const_expr(self.ragged_kv_tma) else {}),
+                    **({"tma_desc_ptr": kv_desc_ptrs[2]} if const_expr(self.ragged_kv_tma) else {}),
                 )
 
             # One loader set per query-head (sub-)group of the tile (a single set without
@@ -2635,6 +2767,7 @@ class FlashAttentionBackwardSm100:
                     pipeline_Qt,
                     q_do_mcast_mask,
                     block_in_cluster_coord_vmnk,
+                    q_desc_ptrs,
                 )
                 for g in range(n_groups)
             ]
@@ -3760,7 +3893,6 @@ class FlashAttentionBackwardSm100:
             self.vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info,
             constant_q_idx=None,
             qhead_per_kvhead=self.pack_factor,
@@ -4116,6 +4248,34 @@ class FlashAttentionBackwardSm100:
             # exchange copy below).
             q_half = tScS_t2r[0][1] // (self.tile_m // 2)
 
+        if const_expr(
+            self.is_causal
+            and self.use_2cta_instrs
+            and self.tile_hdim == 128
+            and not self.fold_LSE_dPsum
+            and not self.acc_m64
+        ):
+            # Materialize each complete broadcast address before the loop. On DSL
+            # 4.8 this avoids per-load rematerialization of its uniform offset.
+            lse_base = cute.arch.inline_ptx(
+                "mov.b32 {$w0}, {$r0};",
+                write_only_types=[Int32],
+                read_only_args=[Int32(tSsLSE.iterator.toint())],
+            )
+            dpsum_base = cute.arch.inline_ptx(
+                "mov.b32 {$w0}, {$r0};",
+                write_only_types=[Int32],
+                read_only_args=[Int32(tSsdPsum.iterator.toint())],
+            )
+            tSsLSE = cute.make_tensor(
+                cute.make_ptr(Float32, lse_base, cute.AddressSpace.smem, assumed_align=16),
+                tSsLSE.layout,
+            )
+            tSsdPsum = cute.make_tensor(
+                cute.make_ptr(Float32, dpsum_base, cute.AddressSpace.smem, assumed_align=16),
+                tSsdPsum.layout,
+            )
+
         cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         dS_cluster_empty_phase = Int32(1)
         # 2-CTA: CTA 0 exchanges stage 1 (bottom half), CTA 1 exchanges stage 0 (top half)
@@ -4311,13 +4471,43 @@ class FlashAttentionBackwardSm100:
 
                 #### APPLY MASK (after score_mod, matching forward pass order)
                 check_m_boundary = (m_block + 1) * self.tile_m > seqlen.seqlen_q
-                mask_fn(
-                    tSrS_t2r,
-                    m_block=m_block,
-                    is_full_block=is_full_block,
-                    check_m_boundary=check_m_boundary,
-                    head_idx=head_q,
-                )
+                if const_expr(
+                    self.is_causal
+                    and not self.is_local
+                    and self.mask_mod is None
+                    and not self.use_block_sparsity
+                    and (self.use_2cta_instrs or self.tile_hdim < 128)
+                ):
+                    # Dense causal: only the tiles that touch the diagonal or a sequence
+                    # boundary contain masked elements; skip the mask on the others. This
+                    # pays where the compute warps bound the iteration (2CTA, and the small
+                    # head dims); the 1CTA hdim 128 kernel measured 1.6% slower with it.
+                    # Tile rows are packed query rows (pack_factor per position), so compare
+                    # positions: the tile's first position vs the last KV row of the work tile.
+                    kv_end = (work_n + 1) * self.cluster_tile_n
+                    q_pos_min = (m_block * self.tile_m) // self.pack_factor
+                    q_rows_end = (m_block + 1) * self.tile_m
+                    need_mask = (
+                        (kv_end - 1 > q_pos_min + seqlen.seqlen_k - seqlen.seqlen_q)
+                        or (kv_end > seqlen.seqlen_k)
+                        or (q_rows_end > seqlen.seqlen_q * self.pack_factor)
+                    )
+                    if need_mask:
+                        mask_fn(
+                            tSrS_t2r,
+                            m_block=m_block,
+                            is_full_block=is_full_block,
+                            check_m_boundary=check_m_boundary,
+                            head_idx=head_q,
+                        )
+                else:
+                    mask_fn(
+                        tSrS_t2r,
+                        m_block=m_block,
+                        is_full_block=is_full_block,
+                        check_m_boundary=check_m_boundary,
+                        head_idx=head_q,
+                    )
                 num_stages = cute.size(tScS_t2r, mode=[1])
                 # ---------------------------------------------
                 #### P = exp(S - LSE)
@@ -5508,7 +5698,10 @@ class FlashAttentionBackwardSm100:
         if const_expr(not self.dKV_postprocess):
             sdKV = sdKV[None, None, wg_idx]  # (tile_n, 64) for bf16
         else:
-            sdKV = sdKV[None, wg_idx]  # (tile_n * 32) for fp32
+            sdKV = sdKV[None, wg_idx]
+            assert cute.size(sdKV) == flat_epi_tile, (
+                "dK/dV accumulation must stage exactly one destination tile per warpgroup"
+            )
 
         # (8, tile_n / 128, 64 / 8) = (8, 1, 8) or (4, tile_n * 32 / (128 * 4)) = (4, 8)
         tdKVsdKV_r2s = thr_copy_r2s_dKV.partition_D(sdKV)
@@ -5567,7 +5760,8 @@ class FlashAttentionBackwardSm100:
             )
 
         tmem_load_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.dK_reduce_ncol)), Float32
+            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self._dkv_stage_ncol(tile_hdim))),
+            Float32,
         )
 
         read_flag = const_expr(not deterministic_KV)
@@ -5633,7 +5827,7 @@ class FlashAttentionBackwardSm100:
                         copy_utils.cpasync_reduce_bulk_add_f32(
                             sdKV.iterator,
                             gdKV_epi[None, epi_stage].iterator,
-                            self.tma_copy_bytes["dKacc"],
+                            flat_epi_tile * Float32.width // 8,
                         )
                 if const_expr(epi_stage < num_epi_stages - 1):
                     cute.arch.cp_async_bulk_commit_group()

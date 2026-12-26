@@ -122,6 +122,16 @@ def legacy_bwd_policy(inputs: BwdHeuristicInputs) -> dict:
         )
     elif arch // 10 == 9:
         legacy = legacy_sm90_tile(head_dim, head_dim_v, causal, local, sparse_q)
+        # In this sweep only the explicit 64x64 sparse block needs a smaller tile.
+        # At hdim 256 the old sparse tile already fits.
+        if inputs.use_block_sparsity and block_size == (64, 64):
+            legacy.update({
+                (64, 64): dict(m=64, n=64, MSdP=2, NdKV=1, MdQ=1),
+                (96, 96): dict(n=64, SdP=False, dKV=True, NdKV=1),
+                (128, 128): dict(n=64, SdP=False, dKV=True, NdKV=1),
+                (192, 128): dict(n=64),
+                (256, 256): {},
+            }[head_dim, head_dim_v])
         legacy.update(
             V_in_regs=inputs.requested_V_in_regs,
             num_threads=384,
