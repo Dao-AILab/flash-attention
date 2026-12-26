@@ -66,6 +66,8 @@ from flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
 from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
 from flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
 from flash_attn.cute.flash_fwd_sm120 import FlashAttentionForwardSm120
+from flash_attn.cute.flash_fwd_mxfp8_sm120 import FlashAttentionForwardMxfp8Sm120
+from flash_attn.cute.blockscaled_utils import SF_VEC_SIZE
 from flash_attn.cute.flash_fwd_hd512_sm120 import (
     FlashAttentionDecodeHd512Sm120,
     FlashAttentionForwardHd512Sm120,
@@ -470,7 +472,9 @@ class TensorwiseScales(NamedTuple):
 class BlockScales(NamedTuple):
     """Contiguous interleave_sf buffers of MXFP8 UE8M0 scales.
 
-    q/k: E4M3 Q/K, scaled in 32-element head_dim blocks.
+    q/k: E4M3 Q/K, scaled in 32-element head_dim blocks. Acquire them with
+    quantize_to_fp8_with_sf's default sf_vec_size=32 and pass interleave_sf's rank-7 output.
+    Raw rank-4 scale tensors are not accepted.
     v: optional E4M3 V scales for native PV, in 32-key blocks
        (MN=head_dim_v, K=seqlen_k). Without v, V is BF16.
     v_bf16: the original BF16 V (same shape as V), required exactly for causal native PV.
@@ -483,6 +487,12 @@ class BlockScales(NamedTuple):
     Both bias P by 2^8 and update the running row max at every step. LSE always uses the
     FP32 sum. Causal diagonal blocks use BF16 P and v_bf16; other native PV blocks use E4M3 P
     and MXFP8 V.
+
+    For compatibility, each scale may instead be a contiguous rank-1 UE8M0 view of the exact
+    physical interleave_sf buffer, in its interleaved byte order. Validation checks tensor
+    metadata only (dtype, device, rank, shape, contiguity, and element count) without
+    inspecting device buffer contents, keeping the request path free of CPU-GPU syncs and
+    safe for CUDA graph capture.
     """
 
     q: torch.Tensor
@@ -575,9 +585,13 @@ def _validate_block_scales(
     if v_bf16 is not None and not pv:
         raise ValueError("v_bf16 requires native MXFP8 PV (scales.v)")
     mode = "Native MXFP8 PV" if pv else "QK MXFP8"
-    if softmax_scale is not None and not softmax_scale > 0:
-        # Masked scores are -inf; a zero or negative scale turns them into NaN or +inf.
-        raise ValueError(f"{mode} requires softmax_scale > 0, got {softmax_scale}")
+    if softmax_scale is not None and (
+        not math.isfinite(softmax_scale) or not softmax_scale > 0
+    ):
+        # Masked scores are -inf; non-positive or non-finite scales can produce NaN or +inf.
+        raise ValueError(
+            f"{mode} requires softmax_scale > 0 and a finite value, got {softmax_scale}"
+        )
     if scales.q is None or scales.k is None:
         raise ValueError(f"{mode} requires both scales.q and scales.k")
     if qv is not None or q is None or k is None:
@@ -622,15 +636,30 @@ def _validate_block_scales(
     if pv:  # V is scaled along keys
         sf_layouts.append((scales.v, v, "scales.v", v.shape[3], v.shape[1]))
     for sf, x, name, mn, k_extent in sf_layouts:
-        # interleave_sf stores 512 scales per (batch, head, 128 MN x 128 K tile).
-        num_tiles = math.ceil(mn / 128) * math.ceil(k_extent / 128)
-        expected = x.shape[0] * x.shape[2] * num_tiles * 512
+        # Match interleave_sf's physical chunk shape, including its zero padding.
+        rest_m = math.ceil(mn / 128)
+        rest_k = math.ceil(math.ceil(k_extent / SF_VEC_SIZE) / 4)
+        expected_shape = (
+            x.shape[0], x.shape[2], rest_m, rest_k, SF_VEC_SIZE, 4, 4
+        )
+        expected = math.prod(expected_shape)
         if sf.dtype != torch.float8_e8m0fnu or sf.device != x.device:
             raise ValueError(f"{name} must be UE8M0 on the same device as its operand")
+        if sf.ndim not in (1, 7):
+            raise ValueError(
+                f"{name} must be a rank-7 interleave_sf buffer or a contiguous flat "
+                f"UE8M0 buffer for {SF_VEC_SIZE}-element groups; got rank {sf.ndim}"
+            )
+        if sf.ndim == 7 and tuple(sf.shape) != expected_shape:
+            raise ValueError(
+                f"{name} has layout {tuple(sf.shape)}; expected rank-7 interleave_sf "
+                f"layout {expected_shape} for {SF_VEC_SIZE}-element groups, or a "
+                "contiguous flat buffer"
+            )
         if not sf.is_contiguous() or sf.numel() != expected:
             raise ValueError(
-                f"{name} must be the contiguous interleave_sf buffer with MN={mn}, "
-                f"K={k_extent} ({expected} elements)"
+                f"{name} must be a contiguous interleave_sf buffer with MN={mn}, "
+                f"K={k_extent} and {SF_VEC_SIZE}-element groups ({expected} elements)"
             )
     # Flatten physical chunks; the kernel constructs their logical operand views.
     sfq, sfk, sfv = (t if t is None else maybe_contiguous(t.reshape(-1)) for t in scales[:3])
@@ -855,8 +884,10 @@ def _flash_attn_fwd(
         softcap = None
     qhead_per_kvhead = num_head // num_head_kv
     if qk_blockscaled:
-        if arch // 10 != 10:
-            raise NotImplementedError("QK MXFP8 requires SM100-family hardware")
+        if pv_blockscaled and arch // 10 != 10:
+            raise NotImplementedError("Native MXFP8 PV requires SM100-family hardware")
+        if arch // 10 not in (10, 12):
+            raise NotImplementedError("QK MXFP8 requires SM100-family or SM120-family hardware")
 
     is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     if is_fp8 and requires_grad:
@@ -1008,6 +1039,7 @@ def _flash_attn_fwd(
     use_hd512_2cta = use_hd512 and config.use_2cta_instrs
     use_sm120_hd512 = arch // 10 == 12 and qv is None and head_dim == 512 and head_dim_v == 512
     use_sm120_hd512_mla = arch // 10 == 12 and qv is not None and head_dim == 128 and head_dim_v == 512
+    use_sm120_mxfp8 = arch // 10 == 12 and qk_blockscaled
     if use_sm120_hd512 or use_sm120_hd512_mla:
         if requires_grad:
             raise ValueError("SM120 hd512 backward is not supported yet (forward-only)")
@@ -1184,7 +1216,7 @@ def _flash_attn_fwd(
     has_scheduler_metadata = (
         scheduler_metadata is not None
         and not disable_scheduler_metadata
-        and not (use_hd512 or use_sm120_hd512 or use_sm120_hd512_mla)
+        and not (use_hd512 or use_sm120_hd512 or use_sm120_hd512_mla or use_sm120_mxfp8)
     )
     if has_scheduler_metadata:
         num_m_blocks = scheduler_metadata.num_m_blocks_ptr
@@ -1685,6 +1717,20 @@ def _flash_attn_fwd(
                     is_split_kv=is_split_kv,
                     mask_mod=mask_mod,
                 )
+            elif use_sm120_mxfp8:
+                fa_fwd = FlashAttentionForwardMxfp8Sm120(
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    is_local=local,
+                    tile_m=config.tile_m,
+                    tile_n=config.tile_n,
+                    num_threads=256,
+                    score_mod=score_mod,
+                    mask_mod=mask_mod,
+                    has_aux_tensors=aux_tensors is not None,
+                )
             else:
                 # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
                 fa_fwd = FlashAttentionForwardSm120(
@@ -1745,6 +1791,28 @@ def _flash_attn_fwd(
                 seqused_q_tensor,
                 seqused_k_tensor,
                 page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_sm120_mxfp8:
+            sfq_tensor = to_cute_tensor(sf_operands[0].view(torch.uint8))
+            sfk_tensor = to_cute_tensor(sf_operands[1].view(torch.uint8))
+            sfq_tensor.element_type = cutlass.Float8E8M0FNU
+            sfk_tensor.element_type = cutlass.Float8E8M0FNU
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                sfq_tensor,
+                sfk_tensor,
+                softmax_scale,
+                window_size_left,
+                window_size_right,
                 learnable_sink_tensor,
                 AuxData(cute_aux_tensors, aux_scalars),
                 stream=current_stream,
@@ -1923,6 +1991,21 @@ def _flash_attn_fwd(
                 seqused_q,
                 seqused_k,
                 page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+            )
+        elif use_sm120_mxfp8:
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if out.requires_grad else out,
+                lse,
+                sf_operands[0].view(torch.uint8),
+                sf_operands[1].view(torch.uint8),
+                softmax_scale,
+                window_size_left,
+                window_size_right,
                 learnable_sink,
                 AuxData(aux_tensors, aux_scalars),
             )
@@ -4253,7 +4336,9 @@ def flash_attn_func(
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
         (FP8 then uses descale 1).
         - TensorwiseScales: FP8 Q/K/V.
-        - BlockScales(q, k): MXFP8 Q/K with BF16 V.
+        - BlockScales(q, k): MXFP8 Q/K with BF16 V. Q/K scales are rank-7 interleave_sf
+          outputs or their contiguous flat UE8M0 views, acquired with 32-element groups;
+          raw rank-4 scale tensors are rejected.
         - BlockScales(q, k, v): native MXFP8 PV with e4m3 V. v is the contiguous UE8M0 buffer
           from quantize_v_to_fp8_with_sf (MN=V channels, K=key positions, groups of 32 keys).
         - BlockScales(q, k, v, v_bf16): causal native MXFP8 PV; v_bf16 is the original BF16 V
