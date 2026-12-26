@@ -1366,6 +1366,33 @@ def test_sm120_hd512_wide_gqa_few_query_tokens():
         assert (prefill.tile_m, prefill.pack_gqa, prefill.num_splits) == (64, False, 1)
 
 
+def test_sm120_hd512_paged_verify():
+    verify = make_inputs(
+        device_arch=120, num_sms=110, head_dim=512, head_dim_v=512,
+        num_heads=32, num_heads_kv=4, batch_size=1, total_q=4, total_k=8192,
+        max_seqlen_q=4, max_seqlen_k=8192, requested_num_splits=None,
+        causal=True, has_cu_seqlens_q=True, has_seqused_k=True, page_size=64,
+    )
+
+    def route(**changes):
+        cfg = select_fwd_config(verify._replace(**changes))
+        return cfg.tile_m, cfg.pack_gqa, cfg.num_splits
+
+    assert route(max_seqlen_q=2, total_q=2) == (16, True, 27)
+    assert route(max_seqlen_q=3, total_q=3) == (16, True, 13)
+    assert route(max_seqlen_q=8, total_q=8) == (16, True, 6)
+    assert route(max_seqlen_q=9, total_q=9) == (64, False, 1)
+    assert route(max_splitkv_partial_bytes=2 * 4 * 32 * 512 * 4) == (16, True, 2)
+    assert route(requested_num_splits=1) == (64, False, 1)
+    assert route(requested_num_splits=4) == (16, True, 4)
+    assert route(pack_gqa=False) == (64, False, 1)
+    assert route(pack_gqa=True) == (64, True, 1)
+    assert route(has_max_seqlen_q_hint=False) == (64, False, 1)
+    assert route(seqlen_k_per_split=512) == (64, False, 1)
+    assert route(has_caller_scheduler_metadata=True) == (64, False, 1)
+    assert route(device_arch=121) == (64, False, 1)
+
+
 def test_sm120_hd512_and_mla_strict_config_validation():
     from flash_attn.cute.config import (
         MlaFwdHeuristicInputs,

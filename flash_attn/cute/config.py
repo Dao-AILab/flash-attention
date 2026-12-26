@@ -2008,7 +2008,22 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             tile_m, tile_n = 64, 32
             pack_gqa = True
             use_decode_splits = True
-        elif is_decode or wants_split:
+        elif is_decode or wants_split or (
+            # Short paged verification can fill a few packed decode tiles.
+            # Use the existing SM and partial-memory limits for split-KV.
+            inputs.device_arch == 120
+            and inputs.dtype == "torch.bfloat16"
+            and inputs.causal
+            and inputs.page_size is not None
+            and inputs.has_cu_seqlens_q
+            and inputs.has_max_seqlen_q_hint
+            and not inputs.has_caller_scheduler_metadata
+            and inputs.seqlen_k_per_split is None
+            and inputs.requested_num_splits is None
+            and inputs.pack_gqa is None
+            and h in (4, 8, 16)
+            and inputs.max_seqlen_q * h <= 64
+        ):
             tile_m, tile_n = 16, 32
             pack_gqa = can_pack_16 if inputs.pack_gqa is None else inputs.pack_gqa
             use_decode_splits = True
