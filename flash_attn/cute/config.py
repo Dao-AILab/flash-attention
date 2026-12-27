@@ -62,8 +62,14 @@ class FwdConfig:
     overlap_sO_sQ and kv_stage are the SM100 forward SMEM layout (see
     sm100_fwd_smem_bytes); other architectures carry False and 0.
     use_swapab selects the SM100/SM103 SwapAB decode kernel (flash_fwd_decode_sm100.py), where
-    tile_m is the query-head tile and only num_splits is tunable; see SwapABPolicy.config. The
-    SwapAB kernel sizes its own SMEM stages, so its configs carry the neutral layout.
+    tile_m is the query-head tile and only num_splits and use_cluster_combine are tunable; see
+    SwapABPolicy.config. The SwapAB kernel sizes its own SMEM stages, so its configs carry the
+    neutral layout. use_cluster_combine runs the num_splits CTAs of one (sequence, KV head) as a
+    thread block cluster that merges their partials through distributed shared memory, instead
+    of partial buffers and the combine kernel; every other forward carries False. Selection
+    leaves it off, as it pays only when the device runs all of a call's clusters at once
+    (SwapABPolicy.max_cluster_splits); explicit configs opt in where
+    SwapABPolicy.cluster_combine_rejection allows.
     use_dynamic_varlen runs SM100 varlen on DynamicPersistentVarlenScheduler with a semaphore the
     interface allocates. validate_fwd_config rejects this flag with caller scheduler metadata.
     A caller-provided tile_count_semaphore selects the same scheduler through
@@ -95,6 +101,7 @@ class FwdConfig:
     # SM100 softmax stats release order; see NOTE [softmax stats release order].
     sm_stats_cross_stage: bool
     use_swapab: bool = False
+    use_cluster_combine: bool = False
     use_dynamic_varlen: bool = False
     lpt_global: bool = False
     split_p_k64: bool = False
@@ -1556,6 +1563,11 @@ class SwapABPolicy:
     sm103_hd128_min_heads: int = 16
     max_splits: int = 32
     min_tokens_per_split: int = 512
+    # In-cluster combine (use_cluster_combine): the largest cluster, the non-portable size 16. On
+    # B200 (bf16, paged KV, CUDA graphs, best split counts for both) it ran 1.02-1.37x faster than
+    # the combine kernel at 1K-16K tokens with batch * KV heads <= 32; with more clusters than fit
+    # at once (8 clusters of 16 where 7 fit) 0.67-0.80x.
+    max_cluster_splits: int = 16
     # With per-sequence splits the prepare-scheduler kernel picks each sequence's split count
     # (split_policy) and the grid's split extent only caps it. CTAs past a sequence's count exit
     # at once but still cost a launch each, so the grid holds about grid_ctas_per_sm * num_sms
@@ -1744,6 +1756,19 @@ class SwapABPolicy:
             ctas_per_sm=self.split_ctas_per_sm,
             min_blocks_floor=(self.target_ctas(head_dim), self.split_min_blocks),
         )
+
+    def cluster_combine_rejection(self, inputs: FwdHeuristicInputs, num_splits: int) -> str | None:
+        """Why the splits of this call cannot merge in-cluster (use_cluster_combine), or None.
+
+        One cluster holds all splits of a (sequence, KV head); one split is a cluster of one, the
+        unsplit kernel. Per-sequence split counts keep the combine kernel: their oversized grid
+        relies on CTAs past a sequence's count exiting.
+        """
+        if num_splits > self.max_cluster_splits:
+            return f"num_splits must be at most {self.max_cluster_splits}, the largest cluster"
+        if self.needs_split_metadata(inputs, num_splits):
+            return "per-sequence split counts"
+        return None
 
     def config(self, inputs: FwdHeuristicInputs, num_splits: int) -> FwdConfig:
         """The one SwapAB config for a problem: a power-of-two query-head tile covering the GQA
@@ -2422,6 +2447,8 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
             f"pack_gqa={inputs.pack_gqa} disagrees with config.pack_gqa={config.pack_gqa}"
         )
     inputs = inputs._replace(pack_gqa=config.pack_gqa)
+    if config.use_cluster_combine and not config.use_swapab:
+        raise ValueError("use_cluster_combine needs the SwapAB decode kernel (use_swapab=True)")
     if inputs.device_capacity not in (8, 9, 10, 11, 12):
         raise ValueError(f"Unsupported forward architecture family SM{inputs.device_capacity}")
     if config.device_capacity != inputs.device_capacity:
@@ -2488,9 +2515,19 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         reason = SWAPAB.grid_rejection(inputs, config.num_splits)
         if reason is not None:
             raise ValueError("SwapAB unsupported: " + reason)
-        expected = SWAPAB.config(inputs, config.num_splits)
+        expected = replace(
+            SWAPAB.config(inputs, config.num_splits),
+            use_cluster_combine=config.use_cluster_combine,
+        )
         if config != expected:
-            raise ValueError(f"SwapAB tunes only num_splits: expected {expected}, got {config}")
+            raise ValueError(
+                "SwapAB tunes only num_splits and use_cluster_combine: "
+                f"expected {expected}, got {config}"
+            )
+        if config.use_cluster_combine:
+            reason = SWAPAB.cluster_combine_rejection(inputs, config.num_splits)
+            if reason is not None:
+                raise ValueError("SwapAB in-cluster combine unsupported: " + reason)
         return
     if config.use_dynamic_varlen:
         if not (

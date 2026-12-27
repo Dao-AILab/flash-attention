@@ -7,6 +7,10 @@
 # optional LSE is (splits,B,H) fp32 natural log. Empty splits write O=0 and, when requested, LSE=-inf.
 # The caller launches the shared FA4 combine if splits>1. With per-sequence split counts (from the
 # prepare-scheduler kernel), split CTAs past their sequence's count exit without writing.
+# With cluster_splits > 1 the splits of one (sequence, KV head) instead form a thread block
+# cluster: each stages its normalized fp32 O and LSE in its own SMEM, and after a cluster barrier
+# every split merges a slice of the heads x head_dim_v outputs from all peers' SMEM (DSMEM) and
+# writes the final O and LSE, which then take the unsplit (b, h, d) / (b, h) layouts.
 # One CTA = 16 warps: 0 QK MMA, 1 PV MMA, 2 K/V load + final statistics,
 # 3 Q load + O store, WGs 1/2 alternating softmax, WG3 O correction.
 
@@ -28,6 +32,7 @@ from quack import copy_utils
 from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.block_sparsity import BlockSparseTensors
 from flash_attn.cute.config import FwdConfig
+from flash_attn.cute.copy_utils import load_shared_remote_f32
 from flash_attn.cute.compat import SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute.flash_fwd_sm100 import DescaleTensors
@@ -220,6 +225,18 @@ def gemm_view(mX, order, head_idx=None, qhead_per_kvhead=None, num_heads_kv=None
     return cute.group_modes(select_modes(mX, order), 2, 4)
 
 
+def lane_order_sum(vals):
+    """The sum of vals in cute.arch.warp_reduction_sum's order when lane i holds vals[i] (and
+    zeros the rest): each step adds lane j + width / 2 to lane j and halves width."""
+    width = 1 << (len(vals) - 1).bit_length()
+    while width > 1:
+        width //= 2
+        vals = [
+            vals[j] + vals[j + width] if j + width < len(vals) else vals[j] for j in range(width)
+        ]
+    return vals[0]
+
+
 class _SwapABCore:
     def __init__(
         self,
@@ -232,11 +249,14 @@ class _SwapABCore:
         is_local=False,
         *,
         head_dim_v,
+        cluster_splits=1,
     ):
         self.tile_hq = tile_hq
         self.tile_n = tile_n
         self.head_dim = head_dim
         self.head_dim_v = head_dim_v
+        # > 1: that many splits per (sequence, KV head) merge in-cluster (see the header).
+        self.cluster_splits = cluster_splits
         self.dtype = dtype
         self.qk_acc_dtype = cutlass.Float32
         self.score_mod = score_mod
@@ -410,6 +430,16 @@ class _SwapABCore:
         O_shape = (num_d_tiles * tile_m, tile_hq_mma)
         sO_layout = cute.tile_to_shape(sO_layout_atom, O_shape, order=(1, 0))
         sO_layout = cute.flat_divide(sO_layout, (tile_m, tile_hq_mma))
+        # An in-cluster combine stages instead the fp32 partial its peers read by offset, so no
+        # TMA store and no swizzle: head_dim_v contiguous, which keeps both sides conflict-free.
+        cluster_combine = self.cluster_splits > 1
+        o_stage_dtype = Float32 if cluster_combine else mO_partial_tma.element_type
+        if const_expr(cluster_combine):
+            sO_layout = cute.make_composed_layout(
+                cute.make_swizzle(0, 4, 3),
+                0,
+                cute.make_layout((tile_m, tile_hq_mma, num_d_tiles, 1)),
+            )
 
         sK_layout = self.plan_kv_ring(tiled_mma_qk, sQ_layout, sP_layout)
         sVt_layout = sm100_utils.make_smem_layout_a(
@@ -422,7 +452,7 @@ class _SwapABCore:
         vt_stage_bytes = cute.size_in_bytes(self.dtype, cute.select(sVt_layout, mode=[0, 1, 2]))
         assert vt_stage_bytes == k_stage_bytes
         assert cute.size_in_bytes(self.dtype, sVt_layout) <= ring_bytes
-        o_bytes = cute.size_in_bytes(mO_partial_tma.element_type, sO_layout)
+        o_bytes = cute.size_in_bytes(o_stage_dtype, sO_layout)
         assert o_bytes <= ring_bytes
 
         # TMA atoms; the returned coordinate tensors replace the GEMM views in the kernel.
@@ -463,22 +493,27 @@ class _SwapABCore:
         )
         if const_expr(self.ragged_tma_V):
             assert tensormap_workspace is not None, "ragged V TMA loads need a tensormap workspace"
-        tma_atom_O, mO_tma = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileS2GOp(),
-            mO_partial_tma,
-            cute.select(sO_layout, mode=[0, 1]),
-            (tile_m, tile_hq_mma),
-        )
+        tma_atom_O, mO_tma = None, mO_partial_tma
+        if const_expr(not cluster_combine):
+            tma_atom_O, mO_tma = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileS2GOp(),
+                mO_partial_tma,
+                cute.select(sO_layout, mode=[0, 1]),
+                (tile_m, tile_hq_mma),
+            )
 
         # Shared tile scheduler: one tile per (split, KV head, sequence); tile_hq covers every
         # query head of a KV head (adapter-asserted). With per-sequence split counts it packs
         # the sequence's count into the split index and launches split-major.
         self.num_splits_dynamic = mNumSplitsDynamic is not None
+        # The default grid puts the splits of one (KV head, sequence) at consecutive grid-Y
+        # indices, so a (1, cluster_splits, 1) cluster holds exactly them, with rank = split.
+        num_splits = self.cluster_splits if const_expr(cluster_combine) else mO_partial.shape[0]
         tile_sched_args = TileSchedulerArguments(
             1,
             num_heads_kv,
             batch,
-            mO_partial.shape[0],
+            num_splits,
             problem_size[3],
             hdim,
             hdim_v,
@@ -526,7 +561,7 @@ class _SwapABCore:
         ).launch(
             grid=grid,
             block=(NUM_WG * WG_SIZE, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=(1, self.cluster_splits, 1),
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
@@ -544,7 +579,7 @@ class _SwapABCore:
         mK: cute.Tensor,
         tma_atom_V: cute.CopyAtom,
         mV: cute.Tensor,
-        tma_atom_O: cute.CopyAtom,
+        tma_atom_O: cute.CopyAtom | None,
         mO_partial_tma: cute.Tensor,
         mO_partial_raw: cute.Tensor,  # direct stores; mO_partial_tma holds TMA coordinates
         mLSE_partial: cute.Tensor | None,
@@ -634,7 +669,7 @@ class _SwapABCore:
         mK: cute.Tensor,
         tma_atom_V: cute.CopyAtom,
         mV: cute.Tensor,
-        tma_atom_O: cute.CopyAtom,
+        tma_atom_O: cute.CopyAtom | None,
         mO_partial_tma: cute.Tensor,
         mO_partial_raw: cute.Tensor,
         mLSE_partial: cute.Tensor | None,
@@ -729,9 +764,11 @@ class _SwapABCore:
 
         is_empty_split = num_n_blocks == 0
 
+        cluster_combine = self.cluster_splits > 1
         if warp_idx == load_kv_warp_id:
             for tma_atom in (tma_atom_Q, tma_atom_K, tma_atom_V, tma_atom_O):
-                cpasync.prefetch_descriptor(tma_atom)
+                if const_expr(tma_atom is not None):
+                    cpasync.prefetch_descriptor(tma_atom)
 
         storage = SmemAllocator().allocate(self.shared_storage)
         sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner)
@@ -742,7 +779,7 @@ class _SwapABCore:
         sVt = cute.make_tensor(sVt_iter, sVt_layout.outer)
 
         # The O staging tile is only written after the last PV MMA, so it can reuse the ring.
-        o_dtype = mO_partial_raw.element_type
+        o_dtype = Float32 if const_expr(cluster_combine) else mO_partial_raw.element_type
         sO_iter = cute.recast_ptr(sK.iterator, sO_layout.inner, dtype=o_dtype)
         sO = cute.make_tensor(sO_iter, sO_layout.outer)
 
@@ -899,37 +936,47 @@ class _SwapABCore:
 
         # Every empty split must publish O=0 as well as LSE=-inf: the shared combine
         # may load its O even with a zero weight, and zero times an uninitialized NaN is NaN.
+        # The in-cluster combine never uses the O of a split whose LSE is -inf (it selects it
+        # away), so there only the LSE is due.
         if is_empty_split:
             if wg_idx == correction_wg_id:
                 bar_max_done.arrive()
                 if lane_idx < tile_hq:
                     sRowSumWarp[wg_warp_idx, lane_idx] = Float32(0.0)
                 bar_sum_done.arrive()
-            for o_idx in cutlass.range(thread_id, hdim_v * tile_hq, NUM_WG * WG_SIZE):
-                head = o_idx // hdim_v
-                if head < qhead_per_kvhead and q_row < num_q_rows:
-                    global_head = (bh_idx % num_heads_kv) * qhead_per_kvhead + head
-                    mO_partial_raw[split_id, q_row, global_head, o_idx % hdim_v] = (
-                        mO_partial_raw.element_type(0.0)
-                    )
+            if const_expr(not cluster_combine):
+                for o_idx in cutlass.range(thread_id, hdim_v * tile_hq, NUM_WG * WG_SIZE):
+                    head = o_idx // hdim_v
+                    if head < qhead_per_kvhead and q_row < num_q_rows:
+                        global_head = (bh_idx % num_heads_kv) * qhead_per_kvhead + head
+                        mO_partial_raw[split_id, q_row, global_head, o_idx % hdim_v] = (
+                            mO_partial_raw.element_type(0.0)
+                        )
 
         elif warp_idx == load_q_store_o_warp_id:
             if cutlass.const_expr(setmaxreg):
                 cute.arch.setmaxregister_decrease(num_regs_mma_load)
 
-            # Wait until the correction WG has staged the final O, then TMA-store this split's partial.
+            # Wait until the correction WG has staged the final O, then TMA-store this split's partial
+            # (with an in-cluster combine, the peers read it from SMEM instead).
             bar_o_done.arrive_and_wait()
-            for dm in cutlass.range_constexpr(num_d_tiles):
-                gO = cute.local_tile(
-                    mO_partial_tma, (tile_m, tile_hq_mma), (dm, 0, q_bh_idx, split_id)
-                )
-                store_O, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_O, 0, cute.make_layout(1), sO[None, None, dm, 0], gO, single_stage=True
-                )
-                store_O()
-            cute.arch.cp_async_bulk_commit_group()
-            # The ring SMEM must stay valid until the bulk store has read it.
-            cute.arch.cp_async_bulk_wait_group(0, read=True)
+            if const_expr(not cluster_combine):
+                for dm in cutlass.range_constexpr(num_d_tiles):
+                    gO = cute.local_tile(
+                        mO_partial_tma, (tile_m, tile_hq_mma), (dm, 0, q_bh_idx, split_id)
+                    )
+                    store_O, _, _ = copy_utils.tma_get_copy_fn(
+                        tma_atom_O,
+                        0,
+                        cute.make_layout(1),
+                        sO[None, None, dm, 0],
+                        gO,
+                        single_stage=True,
+                    )
+                    store_O()
+                cute.arch.cp_async_bulk_commit_group()
+                # The ring SMEM must stay valid until the bulk store has read it.
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
 
         elif warp_idx == load_kv_warp_id:
             if cutlass.const_expr(setmaxreg):
@@ -1049,7 +1096,7 @@ class _SwapABCore:
                                     )
                             else:
                                 kv_state, kv_token = load_v(kv_state=kv_state, kv_token=kv_token)
-            # No producer_tail: the cluster is one CTA, and each MMA warp issues its ring releases
+            # No producer_tail: mbarriers stay CTA-local, and each MMA warp issues its ring releases
             # before the S / O commits that the softmax / correction WGs wait on before exit.
 
         elif warp_idx == mma_qk_warp_id:
@@ -1552,7 +1599,9 @@ class _SwapABCore:
             cute.arch.fence_view_async_shared()
             bar_o_done.arrive()
 
-        # After its loads, warp 2 normalizes this split's statistics, not other CTAs'.
+        # After its loads, warp 2 normalizes this split's statistics, not other CTAs'. For an
+        # in-cluster combine it publishes the LSE in the warp-sum mailbox, which it has consumed.
+        sLSE = sRowSumWarp[0, None] if const_expr(cluster_combine) else None
         if warp_idx == split_stats_warp_id:
             self.store_split_stats(
                 tile_hq,
@@ -1564,12 +1613,94 @@ class _SwapABCore:
                 bar_stats_ready,
                 sRowMax,
                 sRowSumWarp,
-                mLSE_partial,
+                mLSE_partial if const_expr(not cluster_combine) else None,
+                sLSE,
             )
 
         # Free TMEM once every role is done with it.
         cute.arch.sync_threads()
         tmem.free(tmem_ptr)
+        if const_expr(cluster_combine):
+            # Release this split's staged O and LSE to the cluster and acquire the peers'.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            self.combine_in_cluster(
+                sO[None, None, None, 0],
+                sLSE,
+                mO_partial_raw,
+                mLSE_partial,
+                split_id,
+                q_row,
+                bh_idx % num_heads_kv,
+                qhead_per_kvhead,
+                thread_id,
+            )
+            # No CTA may exit while a peer can still read its shared memory.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+
+    @cute.jit
+    def combine_in_cluster(
+        self,
+        sO: cute.Tensor,  # (tile_m, tile_hq_mma, d tiles) fp32: this split's normalized O^T
+        sLSE: cute.Tensor,  # (tile_hq,) fp32: this split's natural-log LSE
+        mO: cute.Tensor,  # (1, rows, h, d_v): the final O
+        mLSE: cute.Tensor | None,  # (1, qpk, (h_kv, rows)): the final LSE
+        split_id: Int32,
+        q_row: Int32,
+        kv_head_idx: Int32,
+        qhead_per_kvhead: Int32,
+        thread_id: Int32,
+    ):
+        """Merge the cluster's splits into this split's slice of the (head, d_v) outputs.
+
+        The combine kernel's arithmetic, operation for operation, so the two agree bitwise:
+        split i weighs exp(lse_i - lse), where lse = log(sum_i exp(lse_i)), the sum in the
+        combine kernel's order (lane_order_sum), and O accumulates in split order, skipping
+        splits of weight zero (an empty split stages no O). Every output reads its head's LSE
+        and its O element from each split's SMEM. Slices are contiguous head-major ranges:
+        stores coalesce along d_v.
+        """
+        num_splits = self.cluster_splits
+        hdim_v = self.head_dim_v
+        tile_m = self.mma_tiler[0]
+        log2_e = math.log2(math.e)
+        num_outputs = qhead_per_kvhead * hdim_v
+        slice_size = (num_outputs + num_splits - 1) // num_splits
+        slice_start = split_id * slice_size
+        slice_end = cutlass.min(num_outputs, slice_start + slice_size)
+        if q_row < mO.shape[1]:
+            for idx in cutlass.range(slice_start + thread_id, slice_end, NUM_WG * WG_SIZE):
+                head = idx // hdim_v
+                d = idx - head * hdim_v
+                o_ptr = sO.iterator + sO.layout((d % tile_m, head, d // tile_m))
+                lse_ptr = sLSE.iterator + sLSE.layout(head)
+                # Every remote load is issued before any is used: one DSMEM round trip.
+                lse = [load_shared_remote_f32(lse_ptr, Int32(peer)) for peer in range(num_splits)]
+                o = [load_shared_remote_f32(o_ptr, Int32(peer)) for peer in range(num_splits)]
+                lse_max = lse[0]
+                for i in cutlass.range_constexpr(1, num_splits):
+                    lse_max = cutlass.max(lse_max, lse[i])
+                lse_max_cur = Float32(0.0) if lse_max == -Float32.inf else lse_max
+                scales = [
+                    cute.math.exp2(lse_i * log2_e - (lse_max_cur * log2_e), fastmath=True)
+                    for lse_i in lse
+                ]
+                # The combine kernel holds split i on lane i of a warp_reduction_sum group.
+                scale_sum = lane_order_sum(scales)
+                inv_sum = Float32(0.0)
+                if scale_sum > Float32(0.0):
+                    inv_sum = Float32(1.0) / scale_sum
+                out = Float32(0.0)
+                for i in cutlass.range_constexpr(num_splits):
+                    weight = scales[i] * inv_sum
+                    if weight > Float32(0.0):
+                        out = out + weight * o[i]
+                mO[0, q_row, kv_head_idx * qhead_per_kvhead + head, d] = mO.element_type(out)
+                if const_expr(mLSE is not None):
+                    if d == 0:
+                        lse_final = cute.math.log(scale_sum, fastmath=True) + lse_max
+                        mLSE[0, head, (kv_head_idx, q_row)] = lse_final
 
     @staticmethod
     @cute.jit
@@ -1584,6 +1715,7 @@ class _SwapABCore:
         sRowMax: cute.Tensor,
         sRowSumWarp: cute.Tensor,
         mLSE_partial: cute.Tensor | None,
+        sLSE: cute.Tensor | None = None,
     ):
         split_id, bh_idx = block_idx
         lane_owns_head = lane_idx < tile_hq
@@ -1603,6 +1735,14 @@ class _SwapABCore:
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
             sRowMax[lane_idx] = inv_sum
+            if cutlass.const_expr(sLSE is not None):
+                # The in-cluster combine reads every split's LSE from its SMEM.
+                split_lse = -Float32.inf
+                if row_sum > Float32(0.0):
+                    split_lse = (row_max_lane + cute.math.log2(row_sum, fastmath=True)) * math.log(
+                        2.0
+                    )
+                sLSE[lane_idx] = split_lse
             if cutlass.const_expr(mLSE_partial is not None):
                 if lane_idx < mLSE_partial.shape[1]:
                     lse = -Float32.inf
@@ -1660,7 +1800,9 @@ class FlashAttentionForwardSm100SwapAB:
         self.head_dim_v = head_dim if head_dim_v is None else head_dim_v
         # For one query at the end of seqused_k, causal and noncausal bounds agree.
         # pack_gqa does not alter the external tensor ABI: the core packs heads itself.
-        self.is_split_kv = config.num_splits > 1
+        # An in-cluster combine keeps the unsplit ABI: the core merges its splits itself.
+        self.cluster_splits = config.num_splits if config.use_cluster_combine else 1
+        self.is_split_kv = config.num_splits > 1 and not config.use_cluster_combine
         self.is_varlen_q = is_varlen_q
         self.is_local = is_local
         self.score_mod = score_mod
@@ -1765,6 +1907,7 @@ class FlashAttentionForwardSm100SwapAB:
             mask_mod=self.mask_mod,
             is_local=self.is_local,
             head_dim_v=self.head_dim_v,
+            cluster_splits=self.cluster_splits,
         )
         problem_size = (batch, num_heads, num_heads_kv, seqlen_k)
         # Stock conventions carried through: window sizes as resolved by

@@ -1,5 +1,5 @@
 """CPU tests of the SwapAB decode branch of the forward config selector (config.py) and of
-the launch grid an admitted config gets."""
+the launch grid and compile key an admitted config gets."""
 
 import itertools
 from dataclasses import replace
@@ -15,6 +15,7 @@ from flash_attn.cute.config import (
     needs_split_metadata,
     validate_fwd_config,
 )
+from flash_attn.cute.interface import fwd_codegen_config
 from flash_attn.cute.tile_scheduler import SingleTileScheduler, TileSchedulerArguments
 
 # Dense bf16 decode: 4 sequences of one query token, 8 query heads on 2 KV heads, 4096-token KV.
@@ -395,6 +396,41 @@ def test_explicit_swapab_config_validation(changes, config_changes, match):
 
     with pytest.raises(ValueError, match=match):
         validate_fwd_config(swapab, decode(**changes))
+
+
+def test_explicit_cluster_combine_configs():
+    """Selection leaves use_cluster_combine off; an explicit config may turn it on at any split
+    count up to 16 (one split is the unsplit kernel), but not with per-sequence split counts."""
+    inputs = decode()
+    combine = select_fwd_config(inputs)
+    assert combine.num_splits > 1 and not combine.use_cluster_combine
+    for num_splits in (1, 2, 7, 16):
+        for flag in (True, False):
+            config = replace(combine, num_splits=num_splits, use_cluster_combine=flag)
+            validate_fwd_config(config, inputs)
+    cluster = replace(combine, use_cluster_combine=True)
+    with pytest.raises(ValueError, match="num_splits must be at most 16"):
+        validate_fwd_config(replace(cluster, num_splits=17), inputs)
+    per_sequence = decode(has_seqused_k=True, page_size=256, max_seqlen_k=32768)
+    config = replace(select_fwd_config(per_sequence), num_splits=8, use_cluster_combine=True)
+    with pytest.raises(ValueError, match="per-sequence split counts"):
+        validate_fwd_config(config, per_sequence)
+    standard = select_fwd_config(inputs._replace(requested_use_swapab=False))
+    with pytest.raises(ValueError, match="needs the SwapAB decode kernel"):
+        validate_fwd_config(replace(standard, use_cluster_combine=True), inputs)
+
+
+def test_cluster_combine_compile_keys():
+    """The combine-kernel path compiles one main kernel for every split count; the in-cluster
+    combine one per cluster size, and with one split the unsplit kernel."""
+    combine = select_fwd_config(decode())
+    cluster = replace(combine, use_cluster_combine=True)
+
+    assert fwd_codegen_config(replace(combine, num_splits=3)) == fwd_codegen_config(combine)
+    assert fwd_codegen_config(replace(cluster, num_splits=3)) != fwd_codegen_config(cluster)
+    assert fwd_codegen_config(replace(cluster, num_splits=1)) == fwd_codegen_config(
+        replace(combine, num_splits=1)
+    )
 
 
 def test_swapab_honors_max_splitkv_partial_bytes():
