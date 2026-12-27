@@ -735,15 +735,16 @@ def test_sm120_hd512_wide_gqa_few_tokens_packed_64(heads, seqlen_q):
     _check(results, q, k, v, lens_q, lens_k, causal=True)
 
 
+@pytest.mark.parametrize("num_splits", [0, 1])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_sm120_hd512_paged_verify():
+def test_sm120_hd512_paged_verify(num_splits):
     lens_q, lens_k = [8, 3, 1], [2048, 1027, 0]
     q, k, v = _peaked_inputs(lens_q, [2048] * 3, 32, 4)
     results, config = _call(
-        q, k, v, lens_q, lens_k, "paged", page_size=64, causal=True, num_splits=0,
+        q, k, v, lens_q, lens_k, "paged", page_size=64, causal=True, num_splits=num_splits,
     )
     if torch.cuda.get_device_capability() == (12, 0):
-        assert (config.tile_m, config.pack_gqa) == (16, True)
+        assert (config.tile_m, config.pack_gqa, config.num_splits) == (16, True, 1)
     if is_fake_mode():
         return
     _check(results, q, k, v, lens_q, lens_k, causal=True)

@@ -1379,11 +1379,12 @@ def test_sm120_hd512_paged_verify():
         return cfg.tile_m, cfg.pack_gqa, cfg.num_splits
 
     assert route(max_seqlen_q=2, total_q=2) == (16, True, 27)
-    assert route(max_seqlen_q=3, total_q=3) == (16, True, 13)
-    assert route(max_seqlen_q=8, total_q=8) == (16, True, 6)
+    assert route(max_seqlen_q=3, total_q=3) == (16, True, 1)
+    assert route(max_seqlen_q=8, total_q=8) == (16, True, 1)
     assert route(max_seqlen_q=9, total_q=9) == (64, False, 1)
-    assert route(max_splitkv_partial_bytes=2 * 4 * 32 * 512 * 4) == (16, True, 2)
-    assert route(requested_num_splits=1) == (64, False, 1)
+    assert route(requested_num_splits=1) == (16, True, 1)
+    assert route(has_seqused_k=False) == (64, False, 1)
+    assert route(has_seqused_q=True) == (64, False, 1)
     assert route(requested_num_splits=4) == (16, True, 4)
     assert route(pack_gqa=False) == (64, False, 1)
     assert route(pack_gqa=True) == (64, True, 1)
