@@ -19,7 +19,6 @@ def test_mixed_varlen_backward_replay(slots, min_seqlen_k):
     from unittest.mock import patch
     import flash_attn.cute.interface as fa
 
-    # A single captured graph must respect the same lower bound on every replay.
     if min_seqlen_k:
         boundary = [1, 127, 128, 129, 255, 256, 257, 383]
         mixed = boundary + _even_lengths(4096 - sum(boundary), slots - len(boundary))
@@ -29,6 +28,10 @@ def test_mixed_varlen_backward_replay(slots, min_seqlen_k):
             # Reading a device hint on the host would also break graph capture.
             min_seqlen_k = torch.tensor(1, device="cuda", dtype=torch.int32)
             expected_configs = [False]
+        else:
+            # Deliberately violate the min_seqlen_k=1 hint on replay. The split
+            # path must still match the default when an interior slot is empty.
+            layouts.append([sum(mixed[:2]), 0, *mixed[2:]])
     else:
         # Empty slots make the average at most 128 even with only long documents.
         layouts = [[256] * 16, [0, 256] * 16, [128] * 32, [64, 192] * 16]
