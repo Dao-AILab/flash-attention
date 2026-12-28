@@ -58,10 +58,13 @@ def _tma_row_dimensions(*tensors):
             or len(token.mode) != 1
         ):
             return None
-        if sum(
-            isinstance(s, cute.ScaledBasis) and s.mode == token.mode
-            for s in cute.flatten_to_tuple(tensor.stride)
-        ) != 1:
+        if (
+            sum(
+                isinstance(s, cute.ScaledBasis) and s.mode == token.mode
+                for s in cute.flatten_to_tuple(tensor.stride)
+            )
+            != 1
+        ):
             return None
         dimensions.append(token.mode[0])
     return tuple(dimensions)
@@ -1018,10 +1021,16 @@ class FlashAttentionBackwardSm90:
                         and seqlen.has_cu_seqlens_q
                         and not seqlen.has_seqused_q
                     ):
-                        self.update_query_bounds(tensormap_manager, tensormap_gmem[-2:], q_row_dims, q_end)
+                        self.update_query_bounds(
+                            tensormap_manager, tensormap_gmem[-2:], q_row_dims, q_end
+                        )
                     else:
                         self.update_load_tensormaps(
-                            tensormap_manager, tensormap_gmem[-2:], q_atoms, (mQ_gmem, mdO_gmem), q_end
+                            tensormap_manager,
+                            tensormap_gmem[-2:],
+                            q_atoms,
+                            (mQ_gmem, mdO_gmem),
+                            q_end,
                         )
                     q_desc_batch_idx = batch_idx
                 head_idx_kv = (
