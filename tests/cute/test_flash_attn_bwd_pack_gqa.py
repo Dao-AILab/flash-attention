@@ -265,22 +265,25 @@ def test_bwd_pack_gqa_matches_unpacked(
 
 
 @pytest.mark.parametrize(
-    "pack_factor,dtype,causal,head_dim_v",
+    "pack_factor,dtype,causal,head_dim_v,first_len",
     [
-        pytest.param(4, torch.bfloat16, True, 128, id="bf16-pack4"),
-        pytest.param(2, torch.bfloat16, True, 128, id="bf16-pack2"),
-        pytest.param(4, torch.float16, True, 128, id="fp16-pack4"),
-        pytest.param(4, torch.bfloat16, False, 128, id="bf16-noncausal"),
-        pytest.param(4, torch.bfloat16, True, 120, id="bf16-v120"),
+        pytest.param(4, torch.bfloat16, True, 128, 65, id="bf16-pack4"),
+        pytest.param(4, torch.bfloat16, True, 128, 64, id="bf16-pack4-aligned-then-tail"),
+        pytest.param(2, torch.bfloat16, True, 128, 65, id="bf16-pack2"),
+        pytest.param(4, torch.float16, True, 128, 65, id="fp16-pack4"),
+        pytest.param(4, torch.bfloat16, False, 128, 65, id="bf16-noncausal"),
+        pytest.param(4, torch.bfloat16, True, 120, 65, id="bf16-v120"),
     ],
 )
 @maybe_fake_tensor_mode(os.getenv("FLASH_ATTENTION_FAKE_TENSOR") == "1")
 def test_bwd_pack_gqa_qdout_nan_neighbor(
-    pack_factor, dtype, causal, head_dim_v, pack_gqa_env, selected_bwd_configs
+    pack_factor, dtype, causal, head_dim_v, first_len, pack_gqa_env, selected_bwd_configs
 ):
     """Check packed Q/dO bounds against eager and with NaNs in the neighboring sequence."""
     torch.manual_seed(SEED)
-    lengths = (65, 63, 65)
+    # A complete first sequence puts the next exclusive end at 127 instead of 128.
+    # Rounding that bound up by even one token would read the poisoned neighbor.
+    lengths = (first_len, 63, 65)
     neighbor_start = sum(lengths[:2])
     heads_q, heads_kv = HEADS["gqa8_2"]
     options = dict(device="cuda", dtype=dtype, requires_grad=True)
@@ -306,6 +309,8 @@ def test_bwd_pack_gqa_qdout_nan_neighbor(
         )
         config = selected_bwd_configs[-1]
         assert config.pack_factor == pack_factor and config.use_2cta_instrs
+        if first_len == 64:
+            assert first_len * config.pack_factor % config.tile_m == 0
         assert lengths[1] * config.pack_factor % config.tile_m != 0
         return result
 
