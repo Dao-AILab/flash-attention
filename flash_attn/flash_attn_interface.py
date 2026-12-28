@@ -109,7 +109,7 @@ def _flash_attn_forward(
         window_size_right,
         softcap,
         return_softmax,
-        None,
+        None,  # unused generator slot, kept for backwards-compat arg positioning
     )
     return out, softmax_lse, S_dmask, rng_state
 
@@ -195,7 +195,7 @@ def _flash_attn_varlen_forward(
         window_size_right,
         softcap,
         return_softmax,
-        None,
+        None,  # unused generator slot, kept for backwards-compat arg positioning
         num_splits,
     )
     # if out.isnan().any() or softmax_lse.isnan().any():
@@ -295,7 +295,7 @@ def _flash_attn_backward(
         window_size_right,
         softcap,
         deterministic,
-        None,
+        None,  # unused generator slot, kept for backwards-compat arg positioning
         rng_state,
     )
     return softmax_d
@@ -400,7 +400,7 @@ def _flash_attn_varlen_backward(
         window_size_right,
         softcap,
         deterministic,
-        None,
+        None,  # unused generator slot, kept for backwards-compat arg positioning
         rng_state,
     )
     # if dk.isnan().any() or dk.isnan().any() or dv.isnan().any() or softmax_d.isnan().any():
@@ -1566,6 +1566,8 @@ def flash_attn_with_kvcache(
                  might come from any of the duplicate indices.
         cache_leftpad: (batch_size,), dtype torch.int32. The index that the KV cache starts. If None, assume 0.
         block_table [optional]: (batch_size, max_num_blocks_per_seq), dtype torch.int32.
+            cache_seqlens plus any appended keys must fit within max_num_blocks_per_seq * page_block_size.
+            This bounds check is skipped during CUDA graph capture; callers must ensure it holds on every replay.
         softmax_scale: float. The scaling of QK^T before applying softmax.
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).

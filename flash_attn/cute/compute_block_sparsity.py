@@ -6,6 +6,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Boolean, Int8, Int32, const_expr
 
+from flash_attn.cute.compat import SmemAllocator
 from flash_attn.cute.block_sparsity import (
     BlockSparseTensors,
     BlockSparseTensorsTorch,
@@ -144,7 +145,7 @@ class BlockSparsityKernel:
                 cute.struct.MemRange[cutlass.Int8, 2 * self.num_warps], 1024
             ]
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage, 16)
 
         reduction_buffer = storage.reduction_buffer_smem.get_tensor(
@@ -314,9 +315,10 @@ class BlockSparsityKernel:
                 if is_partial:
                     curr_mask_idx[num_mask_blocks] = n_block
                     num_mask_blocks += 1
-                elif is_full and const_expr(self.compute_full_blocks):
-                    curr_full_idx[num_full_blocks] = n_block
-                    num_full_blocks += 1
+                elif const_expr(self.compute_full_blocks):
+                    if is_full:
+                        curr_full_idx[num_full_blocks] = n_block
+                        num_full_blocks += 1
 
         # Only thread 0 writes back the counts
         if tidx == 0:

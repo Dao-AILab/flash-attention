@@ -7,7 +7,6 @@ These utilities are used by CUTE DSL kernels to produce and consume block-sparse
 
 from typing import Callable, Optional, Tuple
 from functools import partial
-import math
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
@@ -18,6 +17,7 @@ from quack import copy_utils
 from flash_attn.cute.block_sparsity import BlockSparseTensors
 from flash_attn.cute.named_barrier import NamedBarrierBwd
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
+from flash_attn.cute.softmax import apply_learnable_sink, load_learnable_sink
 from flash_attn.cute.utils import AuxData
 
 
@@ -443,7 +443,6 @@ def consume_block_sparse_loads(
     score_mod_fn,
     O_should_accumulate,
     mask_mod,
-    fastdiv_mods,
     intra_wg_overlap: cutlass.Constexpr,
     warp_scheduler_barrier_sync: Callable,
     warp_scheduler_barrier_arrive: Callable,
@@ -488,7 +487,6 @@ def consume_block_sparse_loads(
                     mask_fn,
                     mask_mod=mask_mod,
                     mask_seqlen=True,
-                    fastdiv_mods=fastdiv_mods if cutlass.const_expr(mask_mod is not None) else None,
                 ),
                 is_first_n_block=True,
             )
@@ -559,7 +557,6 @@ def consume_block_sparse_loads(
                     mask_fn,
                     mask_mod=mask_mod,
                     mask_seqlen=True,
-                    fastdiv_mods=fastdiv_mods if cutlass.const_expr(mask_mod is not None) else None,
                 ),
                 score_mod_fn=score_mod_fn,
                 is_first_block=True,
@@ -856,7 +853,6 @@ def handle_block_sparse_empty_tile_correction_sm100(
     sm_stats_consumer_phase: Int32,
     o_corr_consumer_phase: Int32,
     corr_epi_producer_phase: Int32,
-    softmax_scale_log2: Float32,
     max_offset: Float32,
     max_offset_scale: Float32,
     mO_cur: Optional[cute.Tensor] = None,
@@ -869,7 +865,7 @@ def handle_block_sparse_empty_tile_correction_sm100(
     arrives `mbar_softmax_corr_full` (synthetic "no work") so the correction
     warp-group can:
 
-    - seed fully-masked-row stats (row_sum=1; row_max=-inf when tracked) for LSE
+    - seed fully-masked-row stats (scaled log2 max and sum) for LSE
     - run `correction_epilogue` with `scale=0` so the output tile is written as zeros
       (independent of any prior tmem contents)
     - wait on `mbar_softmax_corr_full` and arrive `mbar_softmax_corr_empty`
@@ -878,39 +874,39 @@ def handle_block_sparse_empty_tile_correction_sm100(
     This helper intentionally does not touch `mbar_P_full_*` since no P is produced.
     See NOTE [SM100 block-sparse empty tiles: mbarrier contract].
     """
-    LOG2_E = Float32(math.log2(math.e))
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
 
     for stage in cutlass.range_constexpr(q_stage):
         row_sum_value = Float32(1.0)
-        row_max_value = (
+        row_max_log2 = (
             -Float32.inf if const_expr(mLSE is not None or learnable_sink is not None) else None
         )
+        # Threads >= m_block_size hold no row; their stats are never stored.
         if const_expr(learnable_sink is not None):
-            sink_val = -Float32.inf
-            if const_expr(not pack_gqa):
-                sink_val = Float32(learnable_sink[head_idx])
-            elif tidx < m_block_size:
-                q_head_idx = (
-                    (q_stage * m_block + stage) * m_block_size + tidx
-                ) % qhead_per_kvhead + head_idx * qhead_per_kvhead
-                sink_val = Float32(learnable_sink[q_head_idx])
-            if sink_val != -Float32.inf and (const_expr(not is_split_kv) or split_idx == 0):
-                if row_max_value == -Float32.inf:
-                    row_max_value = sink_val * (LOG2_E / softmax_scale_log2)
-                    row_sum_value = max_offset_scale
-                else:
-                    row_sum_value = row_sum_value + cute.math.exp2(
-                        sink_val * LOG2_E - row_max_value * softmax_scale_log2 + max_offset,
-                        fastmath=True,
-                    )
+            if (const_expr(not pack_gqa) or tidx < m_block_size) and (
+                const_expr(not is_split_kv) or split_idx == 0
+            ):
+                sink_val = load_learnable_sink(
+                    learnable_sink,
+                    head_idx,
+                    (q_stage * m_block + stage) * m_block_size + tidx,
+                    qhead_per_kvhead,
+                    pack_gqa,
+                )
+                row_max_log2, row_sum_value, _ = apply_learnable_sink(
+                    row_max_log2,
+                    Float32(0.0),
+                    sink_val,
+                    max_offset=max_offset,
+                    empty_row_sum=max_offset_scale,
+                )
         if tidx < m_block_size:
             scale_row_idx = tidx + stage * m_block_size
             sScale[scale_row_idx] = row_sum_value
             if const_expr(mLSE is not None or learnable_sink is not None):
-                sScale[scale_row_idx + q_stage * m_block_size] = row_max_value
+                sScale[scale_row_idx + q_stage * m_block_size] = row_max_log2
         acc_flag = row_sum_value == Float32(0.0) or row_sum_value != row_sum_value
-        stats[stage] = (row_sum_value, row_max_value, acc_flag)
+        stats[stage] = (row_sum_value, row_max_log2, acc_flag)
 
         # See NOTE [SM100 block-sparse empty tiles: mbarrier contract].
         # pipeline_sm_stats.consumer_wait_w_index_phase(stage, sm_stats_consumer_phase)
@@ -933,6 +929,9 @@ def handle_block_sparse_empty_tile_correction_sm100(
             mO_cur,
             gO_stage,
             gmem_tiled_copy_O,
+            # SM100 only: SM90 has no equivalent flag, it zeroes acc_O inline in the
+            # mainloop because its O accumulator lives in registers, not TMEM.
+            zero_fill=True,
         )
         if const_expr(gmem_tiled_copy_O is None):
             pipeline_o_epi.producer_commit_w_index(stage)
@@ -1636,6 +1635,13 @@ def _load_q_do_block_sm90(
     else:
         pipeline_Q.producer_acquire(producer_state_Q)
     load_Q(m_block, producer_state=producer_state_Q)
+    if load_kv:
+        # Wait for bwd preprocess to finish writing LSE and dPsum, and zeroing dQaccum. Same
+        # point in the load order as the dense arm's wait in flash_bwd_sm90.load(): after this
+        # block's K/Q loads, before the first load that reads preprocess output.
+        # load_kv is the tile's first-block marker -- the caller flips kv_loaded in the same
+        # branch that loads a block -- so this runs once per tile, like the dense arm's.
+        cute.arch.griddepcontrol_wait()
     load_LSE(m_block, producer_state=producer_state_Q)
 
     producer_state_dO_cur = (
@@ -1769,7 +1775,6 @@ def consume_block_sparse_mma_bwd_sm90(
     q_subtile_factor: cutlass.Constexpr = 1,
     m_block_max: int = 0,
     aux_data: AuxData = AuxData(),
-    fastdiv_mods=(None, None),
 ):
     """SM90 backward block sparse MMA consumption with separate partial/full loops.
 
@@ -1802,7 +1807,6 @@ def consume_block_sparse_mma_bwd_sm90(
         mask_local=is_local,
         mask_mod=mask_mod,
         aux_data=aux_data,
-        fastdiv_mods=fastdiv_mods,
     )
 
     mask_fn_full = partial(
@@ -1815,7 +1819,6 @@ def consume_block_sparse_mma_bwd_sm90(
         mask_causal=is_causal,
         mask_local=is_local,
         aux_data=aux_data,
-        fastdiv_mods=fastdiv_mods,
     )
 
     for iter_idx in cutlass.range(curr_q_cnt * q_subtile_factor, unroll=1):

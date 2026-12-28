@@ -1,7 +1,9 @@
 # Copyright (c) 2023, Tri Dao.
 
 import sys
+import copy
 import functools
+import importlib.util
 import warnings
 import os
 import re
@@ -62,6 +64,7 @@ BASE_WHEEL_URL = (
 # SKIP_CUDA_BUILD: Intended to allow CI to use a simple `python setup.py sdist` run to copy over raw files, without any cuda compilation
 FORCE_BUILD = os.getenv("FLASH_ATTENTION_FORCE_BUILD", "FALSE") == "TRUE"
 SKIP_CUDA_BUILD = os.getenv("FLASH_ATTENTION_SKIP_CUDA_BUILD", "FALSE") == "TRUE"
+USE_SYSTEM_AITER = os.getenv("FLASH_ATTENTION_USE_SYSTEM_AITER", "FALSE") == "TRUE"
 # For CI, we want the option to build with C++11 ABI since the nvcr images use C++11 ABI
 FORCE_CXX11_ABI = os.getenv("FLASH_ATTENTION_FORCE_CXX11_ABI", "FALSE") == "TRUE"
 ROCM_BACKEND: Optional[Literal["triton", "ck"]] = None
@@ -103,17 +106,22 @@ def add_cuda_gencodes(cc_flag, archs, bare_metal_version):
     Adds -gencode flags based on nvcc capabilities:
       - sm_80/90 (regular)
       - sm_100/120 on CUDA >= 12.8
-      - Use 100f on CUDA >= 12.9 (Blackwell family-specific)
+      - sm_121 on CUDA >= 12.9
+      - Use family-specific virtual architectures on CUDA >= 12.9
       - Map requested 110 -> 101 if CUDA < 13.0 (Thor rename)
-      - Embed PTX for newest arch for forward compatibility
+      - Embed PTX for the newest supported arch for forward compatibility
     """
+    supported_archs = []
+
     # Always-regular 80
     if "80" in archs:
         cc_flag += ["-gencode", "arch=compute_80,code=sm_80"]
+        supported_archs.append("80")
 
     # Hopper 9.0 needs >= 11.8
     if bare_metal_version >= Version("11.8") and "90" in archs:
         cc_flag += ["-gencode", "arch=compute_90,code=sm_90"]
+        supported_archs.append("90")
 
     # Blackwell 10.x requires >= 12.8
     if bare_metal_version >= Version("12.8"):
@@ -123,6 +131,7 @@ def add_cuda_gencodes(cc_flag, archs, bare_metal_version):
                 cc_flag += ["-gencode", "arch=compute_100f,code=sm_100"]
             else:
                 cc_flag += ["-gencode", "arch=compute_100,code=sm_100"]
+            supported_archs.append("100")
 
         if "120" in archs:
             # sm_120 is supported in CUDA 12.8/12.9+ toolkits
@@ -130,23 +139,33 @@ def add_cuda_gencodes(cc_flag, archs, bare_metal_version):
                 cc_flag += ["-gencode", "arch=compute_120f,code=sm_120"]
             else:
                 cc_flag += ["-gencode", "arch=compute_120,code=sm_120"]
+            supported_archs.append("120")
 
+        if bare_metal_version >= Version("12.9") and "121" in archs:
+            cc_flag += ["-gencode", "arch=compute_121f,code=sm_121"]
+            supported_archs.append("121")
 
         # Thor rename: 12.9 uses sm_101; 13.0+ uses sm_110
         if "110" in archs:
             if bare_metal_version >= Version("13.0"):
                 cc_flag += ["-gencode", "arch=compute_110f,code=sm_110"]
+                supported_archs.append("110")
             else:
                 # Provide Thor support for CUDA 12.9 via sm_101
                 if bare_metal_version >= Version("12.8"):
                     cc_flag += ["-gencode", "arch=compute_101,code=sm_101"]
+                    supported_archs.append("101")
                 # else: no Thor support in older toolkits
 
-    # PTX for newest requested arch (forward-compat)
-    numeric = [a for a in archs if a.isdigit()]
-    if numeric:
-        newest = max(numeric, key=int)
-        cc_flag += ["-gencode", f"arch=compute_{newest},code=compute_{newest}"]
+    if not supported_archs:
+        raise RuntimeError(
+            f"None of the requested CUDA architectures {sorted(archs)} "
+            f"are supported by CUDA {bare_metal_version}"
+        )
+
+    # PTX for newest supported requested arch (forward-compat)
+    newest = max(supported_archs, key=int)
+    cc_flag += ["-gencode", f"arch=compute_{newest},code=compute_{newest}"]
 
     return cc_flag
 
@@ -214,7 +233,7 @@ def rename_cpp_to_cu(cpp_files, generated_rdna_bfloat16_override=None):
 
 def validate_and_update_archs(archs):
     # List of allowed architectures
-    allowed_archs = ["native", "gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201"]
+    allowed_archs = ["native", "gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201", "gfx1250"]
 
     # Validate if each element in archs is in allowed_archs
     assert all(
@@ -252,20 +271,39 @@ def get_ck_tile_bfloat16_supported_modes(ck_dir):
 cmdclass = {}
 ext_modules = []
 
+def check_system_aiter():
+    """Check an installed aiter provides the Triton kernels, without importing it: find_spec() on a
+    dotted name imports the parent, and importing aiter JIT-builds against a GPU the build has not got.
+    """
+    spec = importlib.util.find_spec("aiter")
+    locations = list(spec.submodule_search_locations or []) if spec is not None else []
+    kernels = os.path.join("ops", "triton", "_triton_kernels", "flash_attn_triton_amd")
+    if any(os.path.isdir(os.path.join(root, kernels)) for root in locations):
+        return
+    raise RuntimeError(
+        "FLASH_ATTENTION_USE_SYSTEM_AITER=TRUE was set, but no installed aiter provides "
+        f"aiter.{kernels.replace(os.sep, '.')}. Install a compatible aiter, or unset "
+        "FLASH_ATTENTION_USE_SYSTEM_AITER to build the bundled third_party/aiter."
+    )
+
+
 # We want this even if SKIP_CUDA_BUILD because when we run python setup.py sdist we want the .hpp
 # files included in the source distribution, in case the user compiles from source.
 if IS_ROCM:
     if ROCM_BACKEND == "triton":
-        if os.path.isdir(".git"):
-            subprocess.run(["git", "submodule", "update", "--init", "third_party/aiter"], check=True)
+        if USE_SYSTEM_AITER:
+            check_system_aiter()
         else:
-            assert os.path.isdir("third_party/aiter"), (
-                "third_party/aiter is missing, please use source distribution or git clone"
+            if os.path.isdir(".git"):
+                subprocess.run(["git", "submodule", "update", "--init", "third_party/aiter"], check=True)
+            else:
+                assert os.path.isdir("third_party/aiter"), (
+                    "third_party/aiter is missing, please use source distribution or git clone"
+                )
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-build-isolation", "third_party/aiter"],
+                check=True,
             )
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-build-isolation", "third_party/aiter"],
-            check=True,
-        )
     elif ROCM_BACKEND == "ck":
         if os.path.isdir(".git"):
             subprocess.run(["git", "submodule", "update", "--init", "csrc/composable_kernel"], check=True)
@@ -309,9 +347,17 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
     if FORCE_CXX11_ABI:
         torch._C._GLIBCXX_USE_CXX11_ABI = True
 
+    # PyTorch 2.13+ requires C++20 for extensions that include ATen headers
+    # (ATen raises "bit-field default initializer error" for 2.13,
+    # "#error C++20 or later ... required" for 2.14+). Because we pass an
+    # explicit -std flag below, PyTorch's build machinery cannot upgrade the
+    # standard for us, so select it from the installed torch version. Older
+    # torch keeps C++17 to avoid requiring a newer toolchain unnecessarily.
+    cxx_standard = "c++20" if (TORCH_MAJOR, TORCH_MINOR) >= (2, 13) else "c++17"
+
     nvcc_flags = [
     "-O3",
-    "-std=c++17",
+    f"-std={cxx_standard}",
     "-U__CUDA_NO_HALF_OPERATORS__",
     "-U__CUDA_NO_HALF_CONVERSIONS__",
     "-U__CUDA_NO_HALF2_OPERATORS__",
@@ -330,11 +376,34 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
     # "-DFLASHATTENTION_DISABLE_LOCAL",
     ]
 
-    compiler_c17_flag=["-O3", "-std=c++17"]
+    compiler_cxx_flag = ["-O3", f"-std={cxx_standard}"]
     # Add Windows-specific flags
     if sys.platform == "win32" and os.getenv('DISTUTILS_USE_SDK') == '1':
-        nvcc_flags.extend(["-Xcompiler", "/Zc:__cplusplus"])
-        compiler_c17_flag=["-O2", "/std:c++17", "/Zc:__cplusplus"]
+        nvcc_flags.extend([
+            "-Xcompiler", "/Zc:__cplusplus",
+            "-Xcompiler", "/Zc:preprocessor",
+            "-D_USE_MATH_DEFINES",
+        ])
+        compiler_cxx_flag = [
+            "-O2",
+            f"/std:{cxx_standard}",
+            "/Zc:__cplusplus",
+            "/Zc:preprocessor",
+            "/D_USE_MATH_DEFINES",
+        ]
+        # /std:c++20 implies /permissive-. MSVC 2022 (<19.50) then rejects CuTe
+        # templates (C3545 in cute/stride.hpp) with CUDA 13.x, so relax conformance
+        # for nvcc's host compilation only. Do not add it to the cl flags: torch's
+        # C++20 headers fail to compile under /permissive (C2666/C2139).
+        if cxx_standard == "c++20":
+            nvcc_flags += ["-Xcompiler", "/permissive"]
+
+    # Opt-in: disable building dropout and its dependent headers (ATen philox/RNG
+    # headers) from the FA2 build. This flag must be shared across both cxx and nvcc
+    # compilers, as FA2 is defined in both flash_api.cpp (cxx) and CUDA kernels.
+    feature_flags = []
+    if os.getenv("FLASH_ATTENTION_DISABLE_DROPOUT", "FALSE") == "TRUE":
+        feature_flags.append("-DFLASHATTENTION_DISABLE_DROPOUT")
 
     ext_modules.append(
         CUDAExtension(
@@ -439,8 +508,8 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
                 "csrc/flash_attn/src/flash_fwd_split_align_hdim256_bf16_causal_sm80.cu",
             ],
             extra_compile_args={
-                "cxx": compiler_c17_flag,
-                "nvcc": append_nvcc_threads(nvcc_flags + cc_flag),
+                "cxx": compiler_cxx_flag + feature_flags,
+                "nvcc": append_nvcc_threads(nvcc_flags + cc_flag + feature_flags),
             },
             include_dirs=[
                 Path(this_dir) / "csrc" / "flash_attn",
@@ -502,6 +571,16 @@ elif not SKIP_CUDA_BUILD and IS_ROCM:
 
         check_if_rocm_home_none("flash_attn")
         cc_flag = [f"--offload-arch={arch}" for arch in kernel_targets]
+        # Match CK's configure-time target definition in both compiler passes.
+        ck_target_ids = ",".join(f"0x{arch[3:]}" for arch in kernel_targets)
+        ck_framework_flags = [f"-DCK_CMAKE_GPU_TARGET_IDS={ck_target_ids}"]
+        # CK's unified framework selects device code from the first configured target
+        # and does not yet support gfx1250, so use it only for single non-gfx1250 builds.
+        # TODO: Revert to `"gfx1250" in kernel_targets` once CK selects the target per
+        # kernel (ROCm/rocm-libraries#17264) and the CK submodule is bumped.
+        if len(kernel_targets) > 1 or "gfx1250" in kernel_targets:
+            ck_framework_flags += ["-DUSE_NEW_UNIFIED_FRAMEWORK=0"]
+        cc_flag += ck_framework_flags
 
         # HACK: The compiler flag -D_GLIBCXX_USE_CXX11_ABI is set to be the same as
         # torch._C._GLIBCXX_USE_CXX11_ABI
@@ -582,7 +661,7 @@ elif not SKIP_CUDA_BUILD and IS_ROCM:
             cc_flag += ["-mllvm", "-amdgpu-coerce-illegal-types=1"]
 
         extra_compile_args = {
-            "cxx": ["-O3", "-std=c++20"] + generator_flag + maybe_hipify_v2_flag,
+            "cxx": ["-O3", "-std=c++20"] + ck_framework_flags + generator_flag + maybe_hipify_v2_flag,
             "nvcc": cc_flag + generator_flag + maybe_hipify_v2_flag,
         }
 
@@ -710,6 +789,42 @@ class NinjaBuildExtension(BuildExtension):
             os.environ["MAX_JOBS"] = str(max_jobs)
 
         super().__init__(*args, **kwargs)
+
+    def build_extension(self, ext) -> None:
+        # Match CK's per-instance scheduling options (fmha_fwd_source_flags.cmake).
+        # LSE-producing pingpong instances must keep the default scheduling mode.
+        ck_expert_sources = re.compile(
+            r"^fmha_fwd_d(64|128|192)_(fp16|bf16)_.*_qr_tdm_"
+            r"(sched|pingpong_.*_nlse)(_.*)?_gfx125\.(cu|hip)$"
+        )
+        expert_sources = sorted(
+            source for source in ext.sources
+            if IS_ROCM and ROCM_BACKEND == "ck"
+            and ck_expert_sources.match(Path(source).name)
+        )
+        if expert_sources:
+            # BuildExtension has configured the HIP compiler before this hook.
+            # Keep this group's objects and Ninja cache separate from sources
+            # that use the default scheduling mode.
+            expert_args = copy.deepcopy(ext.extra_compile_args)
+            expert_args["nvcc"] += ["-mllvm", "-amdgpu-expert-scheduling-mode"]
+            expert_objects = self.compiler.compile(
+                expert_sources,
+                output_dir=os.path.join(self.build_temp, ext.name, "ck_expert"),
+                macros=ext.define_macros + [(name,) for name in ext.undef_macros],
+                include_dirs=ext.include_dirs,
+                debug=self.debug,
+                extra_postargs=expert_args,
+                depends=ext.depends,
+            )
+            # Preserve the extension's source list for packaging. Let setuptools
+            # compile the remaining sources and link both groups together.
+            ext = copy.copy(ext)
+            ext.sources = [source for source in ext.sources if source not in expert_sources]
+            ext.extra_objects = list(ext.extra_objects or []) + expert_objects
+            # Relink when an expert object changes, including non-Ninja builds.
+            ext.depends = list(ext.depends or []) + expert_objects
+        super().build_extension(ext)
 
     def build_extensions(self) -> None:
         original_spawn = None

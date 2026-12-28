@@ -6,6 +6,7 @@ import pickle
 import sys
 import tempfile
 import time
+import warnings
 from functools import lru_cache
 from getpass import getuser
 from pathlib import Path
@@ -37,6 +38,19 @@ CUTE_DSL_CACHE_ENABLED: bool = os.getenv("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED
 # Customize cache dir via `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR`, default is
 # `/tmp/${USER}/flash_attention_cute_dsl_cache``
 CUTE_DSL_CACHE_DIR: str | None = os.getenv("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", None)
+
+
+_cache_warning_issued = False
+
+
+def _warn_cache_unusable(err: OSError) -> None:
+    global _cache_warning_issued
+    if not _cache_warning_issued:
+        _cache_warning_issued = True
+        warnings.warn(
+            f"Cannot use the persistent JIT cache ({err}); kernels missing from it are "
+            "compiled in memory and not saved."
+        )
 
 
 def get_cache_path() -> Path:
@@ -163,6 +177,10 @@ class JITCache:
     def __contains__(self, key: CompileKeyType) -> bool:
         return key in self.cache
 
+    def get(self, key: CompileKeyType) -> CallableFunction | None:
+        """The compiled function for key, or None; hashes key once (`in` then `[]` hash twice)."""
+        return self.cache.get(key)
+
     def clear(self) -> None:
         """
         Clear in-memory cache of compiled functions
@@ -183,22 +201,37 @@ class JITPersistentCache(JITCache):
         super().__init__()
         cache_path.mkdir(parents=True, exist_ok=True)
         self.cache_path: Path = cache_path
+        # hashes of on-disk entries that failed to load: the export replaces them
+        self._unloadable: set[str] = set()
 
     def __setitem__(self, key: CompileKeyType, fn: JitCompiledFunction) -> None:
         JITCache.__setitem__(self, key, fn)
-        self._try_export_to_storage(key, fn)
+        try:
+            self._try_export_to_storage(key, fn)
+        except OSError as e:
+            _warn_cache_unusable(e)
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
         # Use __contains__ to try populating in-memory cache with persistent storage
         self.__contains__(key)
         return JITCache.__getitem__(self, key)
 
+    def get(self, key: CompileKeyType) -> CallableFunction | None:
+        fn = JITCache.get(self, key)
+        if fn is None and self._try_load_from_storage(key):
+            fn = self.cache[key]
+        return fn
+
     def __contains__(self, key: CompileKeyType) -> bool:
         # Checks in-memory cache first, then tries loading from storage.
         # When returning True, guarantees the in-memory cache is populated.
         if JITCache.__contains__(self, key):
             return True
-        return self._try_load_from_storage(key)
+        try:
+            return self._try_load_from_storage(key)
+        except OSError as e:
+            _warn_cache_unusable(e)
+            return False
 
     def _try_load_from_storage(self, key: CompileKeyType) -> bool:
         """
@@ -216,8 +249,17 @@ class JITPersistentCache(JITCache):
         ):
             if obj_path.exists():
                 fa_log(1, f"Loading compiled function from disk: {obj_path}")
-                m = cute.runtime.load_module(str(obj_path), enable_tvm_ffi=True)
-                fn = getattr(m, self.EXPORT_FUNCTION_PREFIX)
+                try:
+                    m = cute.runtime.load_module(str(obj_path), enable_tvm_ffi=True)
+                    fn = getattr(m, self.EXPORT_FUNCTION_PREFIX)
+                except Exception as e:
+                    # A bad entry (e.g. truncated by a killed or out-of-space export) is a miss:
+                    # recompile, and the export replaces it (see _try_export_to_storage).
+                    fa_log(
+                        1, f"Unloadable cache entry {obj_path} ({type(e).__name__}); recompiling"
+                    )
+                    self._unloadable.add(sha256_hex)
+                    return False
                 JITCache.__setitem__(self, key, fn)
                 return True
             else:
@@ -234,15 +276,33 @@ class JITPersistentCache(JITCache):
             label=sha256_hex,
         ):
             obj_path = self.cache_path / f"{sha256_hex}.o"
-            if obj_path.exists():
-                # Another process already exported.
+            # A nonempty entry is normally another process's export. One that this process failed
+            # to load is replaced instead: its size does not make it valid. (If another process
+            # replaced it meanwhile, overwriting a good entry with an equivalent one is harmless.)
+            if (
+                sha256_hex not in self._unloadable
+                and obj_path.exists()
+                and obj_path.stat().st_size > 0
+            ):
                 fa_log(1, f"Skipping export, already on disk: {obj_path}")
                 return
             fa_log(1, f"Exporting compiled function to disk: {obj_path}")
-            fn.export_to_c(
-                object_file_path=str(obj_path),
-                function_name=self.EXPORT_FUNCTION_PREFIX,
-            )
+            # Write to a temporary name and rename into place, so an interrupted or failed
+            # write (a killed process, a full disk) never leaves a partial entry behind.
+            tmp_path = self.cache_path / f".{sha256_hex}.{os.getpid()}.tmp.o"
+            try:
+                fn.export_to_c(
+                    object_file_path=str(tmp_path),
+                    function_name=self.EXPORT_FUNCTION_PREFIX,
+                )
+                if tmp_path.stat().st_size == 0:
+                    raise OSError(f"empty object file {tmp_path}")
+                os.replace(tmp_path, obj_path)
+                self._unloadable.discard(sha256_hex)
+            except Exception as e:
+                tmp_path.unlink(missing_ok=True)
+                fa_log(1, f"Export to disk failed for {obj_path} ({type(e).__name__}: {e})")
+                return
             fa_log(1, f"Successfully exported compiled function to disk: {obj_path}")
 
     def _key_to_hash(self, key: CompileKeyType) -> str:
@@ -271,11 +331,15 @@ def get_jit_cache(name: str | None = None) -> JITCache:
     automatically invalidate stale entries.
     """
     if CUTE_DSL_CACHE_ENABLED:
-        path = get_cache_path() / _compute_source_fingerprint()
-        if name:
-            path = path / name
-        fa_log(1, f"Creating persistent JIT cache at {path}")
-        return JITPersistentCache(path)
+        try:
+            path = get_cache_path() / _compute_source_fingerprint()
+            if name:
+                path = path / name
+            fa_log(1, f"Creating persistent JIT cache at {path}")
+            return JITPersistentCache(path)
+        except OSError as e:
+            _warn_cache_unusable(e)
+            return JITCache()
     else:
         fa_log(1, "Persistent cache disabled, using in-memory JIT cache")
         return JITCache()

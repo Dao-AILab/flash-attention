@@ -34,7 +34,7 @@ import cutlass
 from cutlass import Int32, const_expr
 from cutlass.cutlass_dsl import dsl_user_op
 import cutlass.cute as cute
-import cutlass.cute.testing as testing
+import cutlass.testing as testing
 import cutlass.utils as utils
 from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
@@ -45,6 +45,12 @@ import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from flash_attn.cute.compat import (
+    LayoutEnum,
+    SmemAllocator,
+    TmemAllocator,
+    get_smem_capacity_in_bytes,
+)
 from flash_attn.cute.utils import get_batch_from_cu_tensor
 
 
@@ -64,6 +70,9 @@ def elem_pointer(x: cute.Tensor, coord, *, loc=None, ip=None) -> cute.Pointer:
 
 
 class dKGemmKernel:
+    # Extra ptxas flags (part of the compile key): no spills either way, -O2 +3-4%.
+    ptxas_options = "-O2"
+
     def __init__(
         self,
         topk: int,
@@ -85,7 +94,7 @@ class dKGemmKernel:
 
         # Output dKaccum: (total_q, seqlen_k, dim), dim-major
         self.c_dtype = cutlass.Float32
-        self.c_layout = utils.LayoutEnum.ROW_MAJOR
+        self.c_layout = LayoutEnum.ROW_MAJOR
 
         self.acc_dtype = cutlass.Float32
 
@@ -149,13 +158,13 @@ class dKGemmKernel:
 
         # For non-varlen, group batch and seqlen modes into token mode
         if const_expr(not self.varlen):
-            batch_divmod = cute.FastDivmodDivisor(dS.shape[0])
+            batch_divmod = cute.FastDivmodDivisorV2(dS.shape[0])
             dS = cute.group_modes(dS, 0, 2)
             I = cute.group_modes(I, 0, 2)
             Q = cute.group_modes(Q, 0, 2)
             dKaccum = cute.group_modes(dKaccum, 0, 2)
         else:
-            batch_divmod = cute.FastDivmodDivisor(0)
+            batch_divmod = cute.FastDivmodDivisorV2(0)
 
         # Permute everything to (_, heads, tokens) for MMA
         dS_mkl = cute.make_tensor(dS.iterator, cute.select(dS.layout, [2, 1, 0]))
@@ -214,7 +223,7 @@ class dKGemmKernel:
             self.c_dtype, self.c_layout, self.epi_tile_dK, 1
         )
 
-        smem_capacity = utils.get_smem_capacity_in_bytes()
+        smem_capacity = get_smem_capacity_in_bytes()
 
         # TMEM pipeline stages
         # 64 TMEM columns per stage, 8 stages can fit in TMEM
@@ -419,7 +428,7 @@ class dKGemmKernel:
         mdKaccum_nl: Optional[cute.Tensor],
         tiled_copy_I: cute.TiledCopy,
         mI_ml: cute.Tensor,
-        batch_divmod: cute.FastDivmodDivisor,
+        batch_divmod: cute.FastDivmodDivisorV2,
         cuSeqlensQ: Optional[cute.Tensor],
         cuSeqlensK: Optional[cute.Tensor],
         cluster_layout_vmnk: cute.Layout,
@@ -458,7 +467,7 @@ class dKGemmKernel:
         # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
 
-        smem = utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # Initialize mainloop ab_pipeline (barrier) and states
@@ -528,7 +537,7 @@ class dKGemmKernel:
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],
@@ -1088,6 +1097,7 @@ class dKGemmKernel:
             #
             tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
             cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+            cute.arch.fence_view_async_tmem_load()
 
             #
             # Convert to C type
@@ -1117,13 +1127,15 @@ class dKGemmKernel:
                 else:
                     seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
                 cute.copy(tiled_copy_c, tCsC[(None, None, topk_idx, c_buffer)], tCrC)
-                for j in cutlass.range_constexpr(cute.size(tCrC, mode=[1])):
-                    for i in cutlass.range_constexpr(cute.size(tCrC, mode=[0])):
-                        ptr = elem_pointer(tCgC, (i, j, subtile_idx, seqlen_k_idx))
-                        cute.arch.atomic_add(
-                            ptr=ptr,
-                            val=tCrC[i, j],
-                        )
+                # Skip -1 sentinel slots (invalid top-k entries)
+                if seqlen_k_idx_in_batch >= 0:
+                    for j in cutlass.range_constexpr(cute.size(tCrC, mode=[1])):
+                        for i in cutlass.range_constexpr(cute.size(tCrC, mode=[0])):
+                            ptr = elem_pointer(tCgC, (i, j, subtile_idx, seqlen_k_idx))
+                            cute.arch.atomic_add(
+                                ptr=ptr,
+                                val=tCrC[i, j],
+                            )
             epilog_sync_barrier.arrive_and_wait()
 
         epilog_sync_barrier.arrive_and_wait()
