@@ -45,6 +45,28 @@ from flash_attn.cute.block_sparse_utils import (
 )
 
 
+def _tma_row_dimensions(*tensors):
+    """Return one independent TMA coordinate per SM90 token axis, or fall back."""
+    dimensions = []
+    for tensor in tensors:
+        # Both SM90 TMA tensors have logical layout (token, dim, head[, batch]).
+        token = tensor.stride[0]
+        if (
+            not isinstance(token, cute.ScaledBasis)
+            or not token.is_static()
+            or token.value != 1
+            or len(token.mode) != 1
+        ):
+            return None
+        if sum(
+            isinstance(s, cute.ScaledBasis) and s.mode == token.mode
+            for s in cute.flatten_to_tuple(tensor.stride)
+        ) != 1:
+            return None
+        dimensions.append(token.mode[0])
+    return tuple(dimensions)
+
+
 class FlashAttentionBackwardSm90:
     arch = 90
 
@@ -955,6 +977,9 @@ class FlashAttentionBackwardSm90:
                     for atom, gmem_ptr in zip(kv_atoms, tensormap_gmem[:2]):
                         tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, 0)
                     tensormap_manager.fence_tensormap_initialization()
+            q_row_dims = None
+            if const_expr(self.ragged_q_tma):
+                q_row_dims = _tma_row_dimensions(mQ, mdO)
             q_desc_initialized = False
             desc_batch_idx = Int32(-1)
             q_desc_batch_idx = Int32(-1)
@@ -988,9 +1013,16 @@ class FlashAttentionBackwardSm90:
                         tensormap_manager.fence_tensormap_initialization()
                         q_desc_initialized = True
                     q_end = cutlass.max(seqlen.offset_q + seqlen.seqlen_q, 1)
-                    self.update_load_tensormaps(
-                        tensormap_manager, tensormap_gmem[-2:], q_atoms, (mQ_gmem, mdO_gmem), q_end
-                    )
+                    if const_expr(
+                        q_row_dims is not None
+                        and seqlen.has_cu_seqlens_q
+                        and not seqlen.has_seqused_q
+                    ):
+                        self.update_query_bounds(tensormap_manager, tensormap_gmem[-2:], q_row_dims, q_end)
+                    else:
+                        self.update_load_tensormaps(
+                            tensormap_manager, tensormap_gmem[-2:], q_atoms, (mQ_gmem, mdO_gmem), q_end
+                        )
                     q_desc_batch_idx = batch_idx
                 head_idx_kv = (
                     head_idx
@@ -1132,6 +1164,26 @@ class FlashAttentionBackwardSm90:
                 tile_scheduler.prefetch_next_work()
                 tile_scheduler.advance_to_next_work()
                 work_tile = tile_scheduler.get_current_work()
+
+    @cute.jit
+    def update_query_bounds(self, manager, pointers, dims: cutlass.Constexpr, rows_end):
+        # The packed offset is part of the load coordinate. Only the upper bound changes.
+        with cute.arch.elect_one():
+            cute.arch.cp_async_bulk_commit_group()
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
+        cute.arch.sync_warp()
+        with cute.arch.elect_one():
+            for pointer, dim in zip(pointers, dims):
+                cute.arch.inline_ptx(
+                    f"tensormap.replace.tile.global_dim.global.b1024.b32 "
+                    f"[{{$r0}}], {dim}, {{$r1}};",
+                    read_only_args=[pointer.toint(), Int32(rows_end)],
+                )
+        cute.arch.sync_warp()
+        cpasync.fence_tma_desc_release()
+        for pointer in pointers:
+            manager.fence_tensormap_update(pointer)
+            cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[pointer.toint()])
 
     @cute.jit
     def update_load_tensormaps(self, manager, pointers, atoms, sources, rows_end):
