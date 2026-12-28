@@ -207,6 +207,8 @@ def construct_local_mask(
     )
     if window_size[0] < 0:
         return col_idx > row_idx + sk - sq + window_size[1]
+    elif window_size[1] < 0:
+        return col_idx < row_idx + sk - sq - window_size[0]
     else:
         sk = torch.full_like(col_idx, seqlen_k) if key_padding_mask is None else sk
         return torch.logical_or(
@@ -3089,3 +3091,120 @@ def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
     assert torch.equal(out_kv, torch.zeros_like(q_kv))
     assert torch.isinf(lse_kv).all()
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("dtype", ([torch.float16] if is_sm75 else [torch.float16, torch.bfloat16]))
+def test_flash_attn_window_size_right_seqlen_q_gt_seqlen_k(dtype):
+    device = "cuda"
+    d = 128
+    nheads = 4
+
+    # Reproducer for #3432: seqlen_q > seqlen_k + 1 with window_size_right in [seqlen_k, seqlen_q - 2]
+    # and with left-only window (window_size_left, -1).
+    q0 = torch.zeros((1, 64, nheads, d), dtype=dtype, device=device)
+    k0 = torch.zeros((1, 16, nheads, d), dtype=dtype, device=device)
+    v0 = torch.zeros((1, 16, nheads, d), dtype=dtype, device=device)
+    v0[:, 0] = 1.0
+    out_right = flash_attn_func(q0, k0, v0, window_size=(-1, 16))
+    out_left = flash_attn_func(q0, k0, torch.ones_like(v0), window_size=(15, -1))
+    assert out_right[0, 32, 0, 0].item() == pytest.approx(1.0)
+    assert out_left[0, 0, 0, 0].item() == pytest.approx(1.0)
+
+    # Dense fwd + bwd against attention_ref for seqlen_q=64, seqlen_k=16.
+    torch.manual_seed(42)
+    seqlen_q, seqlen_k = 64, 16
+    for window_size in [(-1, 16), (-1, 62), (-1, 63), (15, -1), (7, -1)]:
+        q = torch.randn(2, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(2, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(2, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        out = flash_attn_func(q, k, v, window_size=window_size)
+        out_ref, _ = attention_ref(q, k, v, window_size=window_size, upcast=True)
+        out_pt, _ = attention_ref(q, k, v, window_size=window_size, upcast=False)
+        assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item() + 1e-5
+        g = torch.randn_like(out)
+        dq, dk, dv = torch.autograd.grad(out, (q, k, v), g)
+        dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (q, k, v), g)
+        dq_pt, dk_pt, dv_pt = torch.autograd.grad(out_pt, (q, k, v), g)
+        assert (dq - dq_ref).abs().max().item() <= 2 * (dq_pt - dq_ref).abs().max().item() + 1e-5
+        assert (dk - dk_ref).abs().max().item() <= 2 * (dk_pt - dk_ref).abs().max().item() + 1e-5
+        assert (dv - dv_ref).abs().max().item() <= 2 * (dv_pt - dv_ref).abs().max().item() + 1e-5
+
+    # Varlen fwd + bwd with mixed per-batch lengths (max_seqlen_q=64, max_seqlen_k=16).
+    seqlens_q = [10, 64]
+    seqlens_k = [10, 16]
+    cu_q = torch.tensor([0, 10, 74], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 10, 26], dtype=torch.int32, device=device)
+    for window_size in [(-1, 16), (-1, 62), (-1, 63), (15, -1)]:
+        qv = torch.randn(74, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        kv = torch.randn(26, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        vv = torch.randn(26, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        out_v = flash_attn_varlen_func(
+            qv, kv, vv, cu_q, cu_k, max_seqlen_q=64, max_seqlen_k=16, window_size=window_size
+        )
+        g_v = torch.randn_like(out_v)
+        dq_v, dk_v, dv_v = torch.autograd.grad(out_v, (qv, kv, vv), g_v)
+        for bi, (sq_i, sk_i) in enumerate(zip(seqlens_q, seqlens_k)):
+            qs = qv[cu_q[bi] : cu_q[bi + 1]].detach().unsqueeze(0).requires_grad_(True)
+            ks = kv[cu_k[bi] : cu_k[bi + 1]].detach().unsqueeze(0).requires_grad_(True)
+            vs = vv[cu_k[bi] : cu_k[bi + 1]].detach().unsqueeze(0).requires_grad_(True)
+            gs = g_v[cu_q[bi] : cu_q[bi + 1]].unsqueeze(0)
+            ref_i, _ = attention_ref(qs, ks, vs, window_size=window_size, upcast=True)
+            pt_i, _ = attention_ref(qs, ks, vs, window_size=window_size, upcast=False)
+            out_i = out_v[cu_q[bi] : cu_q[bi + 1]].unsqueeze(0)
+            assert (out_i - ref_i).abs().max().item() <= 2 * (pt_i - ref_i).abs().max().item() + 1e-5
+            dqr, dkr, dvr = torch.autograd.grad(ref_i, (qs, ks, vs), gs)
+            dqp, dkp, dvp = torch.autograd.grad(pt_i, (qs, ks, vs), gs)
+            assert (dq_v[cu_q[bi] : cu_q[bi + 1]].unsqueeze(0) - dqr).abs().max().item() <= 2 * (dqp - dqr).abs().max().item() + 1e-5
+            assert (dk_v[cu_k[bi] : cu_k[bi + 1]].unsqueeze(0) - dkr).abs().max().item() <= 2 * (dkp - dkr).abs().max().item() + 1e-5
+            assert (dv_v[cu_k[bi] : cu_k[bi + 1]].unsqueeze(0) - dvr).abs().max().item() <= 2 * (dvp - dvr).abs().max().item() + 1e-5
+
+    # flash_attn_with_kvcache for num_splits=1 and num_splits=2.
+    for num_splits in (1, 2):
+        for window_size in [(-1, 16), (-1, 62), (-1, 63), (15, -1)]:
+            q_kv = torch.randn(2, seqlen_q, nheads, d, device=device, dtype=dtype)
+            k_kv = torch.randn(2, seqlen_k, nheads, d, device=device, dtype=dtype)
+            v_kv = torch.randn(2, seqlen_k, nheads, d, device=device, dtype=dtype)
+            out_kv = flash_attn_with_kvcache(
+                q_kv, k_kv, v_kv, window_size=window_size, num_splits=num_splits
+            )
+            ref_kv, _ = attention_ref(q_kv, k_kv, v_kv, window_size=window_size, upcast=True)
+            pt_kv, _ = attention_ref(q_kv, k_kv, v_kv, window_size=window_size, upcast=False)
+            assert (out_kv - ref_kv).abs().max().item() <= 2 * (pt_kv - ref_kv).abs().max().item() + 1e-5
+
+    # Guard check: seqlen_q == 1 with alibi_slopes + causal=True / window_size=(-1, 0) keeps causal ALiBi semantics.
+    alibi_slopes = torch.tensor([0.5, 0.25, 0.125, 0.0625], device=device, dtype=torch.float32)
+    alibi_bias = attn_bias_from_alibi_slopes(
+        alibi_slopes.unsqueeze(0).expand(2, -1), 1, seqlen_k, causal=True
+    )
+    for causal, window_size in [(True, (-1, -1)), (False, (-1, 0))]:
+        qa = torch.randn(2, 1, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        ka = torch.randn(2, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        va = torch.randn(2, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        out_a, lse_a, _ = flash_attn_func(
+            qa,
+            ka,
+            va,
+            causal=causal,
+            window_size=window_size,
+            alibi_slopes=alibi_slopes,
+            return_attn_probs=True,
+        )
+        ref_a, _ = attention_ref(
+            qa, ka, va, causal=causal, window_size=window_size, attn_bias=alibi_bias, upcast=True
+        )
+        pt_a, _ = attention_ref(
+            qa, ka, va, causal=causal, window_size=window_size, attn_bias=alibi_bias, upcast=False
+        )
+        assert (out_a - ref_a).abs().max().item() <= 2 * (pt_a - ref_a).abs().max().item() + 1e-5
+        scores_ref = torch.einsum("bthd,bshd->bhts", qa.float() / math.sqrt(d), ka.float()) + alibi_bias
+        # Alibi<Is_causal=true> in csrc/flash_attn/src/alibi.h uses +slope * col_idx,
+        # which shifts softmax_lse by +slope * (seqlen_k - 1) relative to attn_bias_from_alibi_slopes.
+        lse_ref = torch.logsumexp(scores_ref, dim=-1) + alibi_slopes.view(1, -1, 1) * (seqlen_k - 1)
+        assert (lse_a.float() - lse_ref).abs().max().item() < 1e-2
+        ga = torch.randn_like(out_a)
+        dqa, dka, dva = torch.autograd.grad(out_a, (qa, ka, va), ga)
+        dqra, dkra, dvra = torch.autograd.grad(ref_a, (qa, ka, va), ga)
+        dqpa, dkpa, dvpa = torch.autograd.grad(pt_a, (qa, ka, va), ga)
+        assert (dqa - dqra).abs().max().item() <= 2 * (dqpa - dqra).abs().max().item() + 1e-5
+        assert (dka - dkra).abs().max().item() <= 2 * (dkpa - dkra).abs().max().item() + 1e-5
+        assert (dva - dvra).abs().max().item() <= 2 * (dvpa - dvra).abs().max().item() + 1e-5
