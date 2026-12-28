@@ -74,10 +74,13 @@ def _tma_row_dimensions(tensors_and_token_modes):
         # If another mode shares this coordinate, its extent also contributes to
         # the tensor-map dimension, so replacing it with the token count is unsafe.
         mode = token_stride.mode
-        if sum(
-            isinstance(stride, cute.ScaledBasis) and stride.mode == mode
-            for stride in cute.flatten_to_tuple(strides)
-        ) != 1:
+        if (
+            sum(
+                isinstance(stride, cute.ScaledBasis) and stride.mode == mode
+                for stride in cute.flatten_to_tuple(strides)
+            )
+            != 1
+        ):
             return None
         dimensions.append(mode[0])
     return tuple(dimensions)
@@ -2710,7 +2713,9 @@ class FlashAttentionBackwardSm100:
                     ):
                         shape = list(t.shape)
                         shape[rows_mode] = (
-                            (self.pack_factor, q_rows_end) if const_expr(self.pack_gqa) else q_rows_end
+                            (self.pack_factor, q_rows_end)
+                            if const_expr(self.pack_gqa)
+                            else q_rows_end
                         )
                         bounded_q.append(
                             cute.make_tensor(
