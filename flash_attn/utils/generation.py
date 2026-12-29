@@ -487,10 +487,9 @@ def decode_speculative(
             sequences.append(tokens)
             scores.append(scores_new)
             break
-        # Sample from draft model
-        n_spec_tokens = min(
-            speculative_lookahead, max_length - inference_params_draft.seqlen_offset - 2
-        )
+        # The draft cache can lag by one token. Use the main model's offset
+        # and leave room for the extra token sampled if all proposals pass.
+        n_spec_tokens = min(speculative_lookahead, max_length - inference_params.seqlen_offset - 2)
         # If the main model accepts all the draft tokens, plus it samples one new token,
         # then at the next iteration the draft model need to evaluate the logits of the last draft
         # token and the logits of the newly sampled token. So here we pass in the last 2 tokens
