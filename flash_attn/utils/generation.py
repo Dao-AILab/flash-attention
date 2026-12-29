@@ -109,6 +109,7 @@ def decode(
     tensor_parallel=1,
     cg=False,
     enable_timing=False,
+    output_scores=True,
 ):
     """Decoding, either greedy or with top-k or top-p sampling.
     If top-k = 0, don't limit the number of candidates (pure sampling).
@@ -119,11 +120,12 @@ def decode(
     Arguments:
         input_ids: (batch, seq_len)
         max_length: int
+        output_scores: retain logits for every step. Defaults to True for direct callers.
         teacher_outputs (optional): (batch, seq_len). If provided, instead of sampling from the
             logits, the next token is taken from the teacher_outputs. Useful for testing.
     Returns: GreedySearchDecoderOnlyOutput or SampleDecoderOnlyOutput, with the following fields:
         sequences: (batch, max_length)
-        scores: tuples of (batch, vocab_size)
+        scores: tuple of (batch, vocab_size) tensors or None
     """
     batch_size, seqlen_og = input_ids.shape
     teacher_output_len = teacher_outputs.shape[1] if teacher_outputs is not None else 0
@@ -193,9 +195,12 @@ def decode(
         start.record()
     scores, sequences = [], [input_ids]
     while not should_stop(sequences[-1], inference_params):
-        scores.append(get_logits(sequences[-1], inference_params))
+        logits = get_logits(sequences[-1], inference_params)
+        if output_scores:
+            scores.append(logits)
         inference_params.seqlen_offset += sequences[-1].shape[1]
-        sequences.append(sample_tokens(scores[-1], inference_params))
+        sequences.append(sample_tokens(logits, inference_params))
+        del logits
     if enable_timing:
         end.record()
         if tensor_parallel > 1:
@@ -203,7 +208,9 @@ def decode(
         torch.cuda.synchronize()
         print(f"Prompt processing + decoding time: {(start.elapsed_time(end)):.0f}ms")
     output_cls = GreedySearchDecoderOnlyOutput if top_k == 1 else SampleDecoderOnlyOutput
-    return output_cls(sequences=torch.cat(sequences, dim=1), scores=tuple(scores))
+    return output_cls(
+        sequences=torch.cat(sequences, dim=1), scores=tuple(scores) if output_scores else None
+    )
 
 
 def sample_speculative(logits, logits_draft, tokens_draft, top_k=1, top_p=0.0, temperature=1.0):
@@ -579,9 +586,17 @@ class GenerationMixin:
         **kwargs,
     ):
         output = decode(
-            input_ids, self, max_length, top_k=top_k, top_p=top_p, temperature=temperature, **kwargs
+            input_ids,
+            self,
+            max_length,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            # Only the structured return can expose scores. Preserve its mapping and tuple views.
+            output_scores=return_dict_in_generate,
+            **kwargs,
         )
-        if not output_scores:
+        if return_dict_in_generate and not output_scores:
             output.scores = None
         return output if return_dict_in_generate else output.sequences
 
