@@ -4547,6 +4547,16 @@ class FlashAttentionBackwardSm100:
                             )
                         tSrS_cur[2 * v] = cute.math.exp2(tSrS_cur[2 * v], fastmath=True)
                         tSrS_cur[2 * v + 1] = cute.math.exp2(tSrS_cur[2 * v + 1], fastmath=True)
+                        if const_expr(self.score_mod is not None):
+                            # Padded Q rows carry +inf LSE from the preprocess kernel. A score_mod
+                            # can turn their zero-filled QK scores into NaN or Inf, so clear P
+                            # explicitly to keep it out of dV = P^T @ dO and dS = P * (dP - D).
+                            tSrS_cur[2 * v] = (
+                                Float32(0.0) if lse_pair[0] == Float32.inf else tSrS_cur[2 * v]
+                            )
+                            tSrS_cur[2 * v + 1] = (
+                                Float32(0.0) if lse_pair[1] == Float32.inf else tSrS_cur[2 * v + 1]
+                            )
                     if const_expr(self.acc_m64):
                         # P^T goes to SMEM; S stays untouched in TMEM until the dS pipeline
                         # releases it, so no cross-warp barrier is needed before the store.
@@ -4657,10 +4667,16 @@ class FlashAttentionBackwardSm100:
                             aux_data,
                             fastdiv_mods,
                         )
-                        # Zero out OOB positions (kv_idx >= seqlen_k) after score_mod_bwd
+                        # Zero out OOB positions (kv_idx >= seqlen_k or padded Q rows) after
+                        # score_mod_bwd. Tile rows are packed Q rows when pack_gqa is enabled.
                         for i in cutlass.range(cute.size(tdPrdP_cur), unroll_full=True):
                             kv_idx = tScS_idx_cur[i][0]
-                            tdPrdP_cur[i] = 0.0 if kv_idx >= seqlen.seqlen_k else tdPrdP_cur[i]
+                            q_idx = tScS_idx_cur[i][1]
+                            oob = (
+                                kv_idx >= seqlen.seqlen_k
+                                or q_idx >= seqlen.seqlen_q * self.pack_factor
+                            )
+                            tdPrdP_cur[i] = 0.0 if oob else tdPrdP_cur[i]
 
                     tdPrdS_cvt = cute.make_fragment_like(tdPrdP_cur, self.ds_dtype)
                     utils.cvt_f16(tdPrdP_cur, tdPrdS_cvt)
