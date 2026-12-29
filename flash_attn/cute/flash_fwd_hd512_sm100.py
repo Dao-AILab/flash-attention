@@ -278,10 +278,12 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
             sRowMax: sRowMax_struct
             sRowSum: sStats_struct
             sScale: sScale_struct
+            # On SM100, placing V first reduced shared memory contention
+            # between PV MMA and the softmax exchange.
+            sV: sV_struct
+            sK: sK_struct
             sX: sX_struct
             sP: sP_struct
-            sK: sK_struct
-            sV: sV_struct
 
         return SharedStorage
 
