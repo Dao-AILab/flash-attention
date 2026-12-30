@@ -133,3 +133,39 @@ def test_cross_entropy_leading_neg_inf_blocks(
     out_pt.backward(grad_out)
     assert torch.isfinite(logits.grad).all()
     assert torch.allclose(logits.grad, logits_pt.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("smoothing", [0.0, 0.1])
+@pytest.mark.parametrize("lse_square_scale", [0.0, 1e-4])
+@pytest.mark.parametrize("batch_size,vocab_size", [(1, 65536), (16, 151936), (33, 50257)])
+def test_cross_entropy_split_vocab(batch_size, vocab_size, lse_square_scale, smoothing, dtype):
+    device = "cuda"
+    rtol, atol = (1e-5, 1e-6) if dtype == torch.float32 else (1e-3, 1e-4)
+    torch.manual_seed(0)
+    x_pt = torch.randn(batch_size, vocab_size, device=device, dtype=dtype, requires_grad=True)
+    x = x_pt.detach().clone().requires_grad_()
+    y = torch.randint(0, vocab_size, (batch_size,), dtype=torch.long, device=device)
+    y[0] = -100
+    model_pt = torch.nn.CrossEntropyLoss(label_smoothing=smoothing, reduction="none")
+    model = CrossEntropyLoss(
+        label_smoothing=smoothing,
+        lse_square_scale=lse_square_scale,
+        reduction="none",
+        return_z_loss=lse_square_scale != 0.0,
+    )
+    out_pt = model_pt(x_pt.float(), y)
+    if lse_square_scale != 0.0:
+        lse_pt = torch.logsumexp(x_pt.float(), dim=-1)
+        z_pt = lse_square_scale * lse_pt.square()
+        z_pt = z_pt.masked_fill(y == -100, 0.0)
+        out_pt = out_pt + z_pt
+        out, z_out = model(x, y)
+        assert torch.allclose(z_out, z_pt, rtol=rtol, atol=atol)
+    else:
+        out = model(x, y)
+    assert torch.allclose(out, out_pt, rtol=rtol, atol=atol)
+    g = torch.randn_like(out)
+    out_pt.backward(g)
+    out.backward(g)
+    assert torch.allclose(x.grad, x_pt.grad, rtol=rtol, atol=atol)
