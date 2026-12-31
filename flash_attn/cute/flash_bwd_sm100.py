@@ -263,6 +263,7 @@ class FlashAttentionBackwardSm100:
             assert use_2cta_instrs and cluster_size == 2
             assert pack_factor == 1 and not head_loop and not fold_LSE_dPsum
             assert score_mod is None and score_mod_bwd is None and mask_mod is None
+        self.mixed_group = 0
         self.tile_m = tile_m
         self.tile_n = tile_n
 
@@ -1200,6 +1201,7 @@ class FlashAttentionBackwardSm100:
             element_size=self.k_dtype.width // 8,
             is_persistent=self.is_persistent,  # persistent mode not tested
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
+            mixed_group=self.mixed_group,
             lpt=self.spt,
             head_swizzle=self.deterministic,
             # the tile's Q / dO / dQaccum footprint covers its packed heads and, with the head

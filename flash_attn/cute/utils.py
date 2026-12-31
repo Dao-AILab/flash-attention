@@ -152,6 +152,12 @@ def _env_choice(name: str, choices: tuple[int, ...]) -> Optional[int]:
 
 
 @cache
+def _mixed_varlen_bwd_enabled() -> bool:
+    """Opt in to split scheduling for packed batches dominated by single-tile documents."""
+    return _env_choice("FLASH_ATTENTION_MIXED_VARLEN_BWD", (0, 1)) == 1
+
+
+@cache
 def _get_bwd_pack_gqa_override() -> Optional[int]:
     """FLASH_ATTENTION_BWD_PACK_GQA: 0 forces the SM100 backward query-head fold off, 1 on (the
     fold chooser picks the pack), 2 / 4 force that many query heads per tile; unset or "auto"
