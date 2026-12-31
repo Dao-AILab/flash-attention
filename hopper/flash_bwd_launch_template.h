@@ -56,11 +56,11 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0},  // stride_dO
         static_cast<float*>(params.dsoftmax_sum),
         {seqlen_q_rounded, params.h, batch_q},  // shape_dPsum
-        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_dPsum
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? int64_t(params.h) * params.seqlen_q_rounded : 0},  // stride_dPsum
         static_cast<float*>(params.softmax_lse_ptr),
-        {_1{}, seqlen_q, !is_varlen_q ? params.h * params.seqlen_q : 0},  // stride_LSE
+        {_1{}, seqlen_q, !is_varlen_q ? int64_t(params.h) * params.seqlen_q : 0},  // stride_LSE
         static_cast<float*>(params.softmax_lse_log2_ptr),
-        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? int64_t(params.h) * params.seqlen_q_rounded : 0},  // stride_LSE_log2
         static_cast<ElementAccum*>(params.dq_accum_ptr),
         {int64_t(seqlen_q_rounded) * params.d_rounded, params.h, batch_q},  // shape_dQaccum
         {_1{}, int64_t(seqlen_q_rounded) * params.d_rounded, !is_varlen_q ? int64_t(params.d_rounded) * seqlen_q_rounded * params.h : 0},  // stride_dQaccum
@@ -122,9 +122,9 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         {_1{}, int64_t(seqlen_q_rounded) * params.d_rounded, !is_varlen_q ? int64_t(params.d_rounded) * params.seqlen_q_rounded * params.h : 0}, // stride_dQaccum
         static_cast<float*>(params.softmax_lse_log2_ptr),
         {seqlen_q_rounded, params.h, batch_q},  // shape_LSE
-        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? int64_t(params.h) * params.seqlen_q_rounded : 0},  // stride_LSE_log2
         static_cast<float*>(params.dsoftmax_sum),
-        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_dPsum
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? int64_t(params.h) * params.seqlen_q_rounded : 0},  // stride_dPsum
         params.scale_softmax,
         params.window_size_left, params.window_size_right, 0 /*attention_chunk*/,
         params.softcap,
