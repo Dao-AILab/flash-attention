@@ -3617,6 +3617,7 @@ class FlashAttentionForwardSm100:
                                 # (NOTE [Rounded-P PV row sums in TMEM]).
                                 tSrOnes = cute.make_rmem_tensor(tSrScale_t2r_shape, Float32)
                                 cute.copy(thr_tmem_load_vec, tStOnes_t2r[stage], tSrOnes)
+                                cute.arch.fence_view_async_tmem_load()
                                 tSrOnes[0] = tSrOnes[0] * scale
                                 cute.copy(thr_tmem_store_vec, tSrOnes, tStOnes_r2t[stage])
                                 cute.arch.fence_view_async_tmem_store()
@@ -3899,6 +3900,7 @@ class FlashAttentionForwardSm100:
             tOrO_frg = cute.make_rmem_tensor(tOrO_t2r_shape, self.pv_acc_dtype)
             tOtO_t2r_i = cute.make_tensor(tOtO_t2r.iterator + i * corr_tile_size, tOtO_t2r.layout)
             cute.copy(thr_tmem_load, tOtO_t2r_i, tOrO_frg)
+            cute.arch.fence_view_async_tmem_load()
             for j in cutlass.range(0, cute.size(tOrO_frg), 2, unroll_full=True):
                 tOrO_frg[j], tOrO_frg[j + 1] = cute.arch.mul_packed_f32x2(
                     (tOrO_frg[j], tOrO_frg[j + 1]), (scale, scale)
