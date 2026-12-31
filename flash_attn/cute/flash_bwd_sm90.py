@@ -80,6 +80,7 @@ class FlashAttentionBackwardSm90:
         hdim_multiple_of: int,
         spt: bool,
         registers: Sm90BwdRegisters,
+        use_padded_mask_pairs: bool = False,
     ):
         self.dtype = dtype
         self.tile_hdim = int(math.ceil(head_dim / hdim_multiple_of) * hdim_multiple_of)
@@ -93,6 +94,7 @@ class FlashAttentionBackwardSm90:
         self.is_causal = is_causal
         self.is_local = is_local
         self.deterministic = deterministic
+        self.use_padded_mask_pairs = use_padded_mask_pairs
         # BwdConfig.spt: deterministic dQ semaphores in shortest-processing-time order.
         self.spt = spt
         self.tile_m = tile_m
@@ -780,6 +782,7 @@ class FlashAttentionBackwardSm90:
             window_size_left=window_size_left,
             window_size_right=window_size_right,
             swap_AB=self.SdP_swapAB,
+            use_padded_mask_pairs=self.use_padded_mask_pairs,
         )
         TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
 
