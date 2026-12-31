@@ -316,6 +316,25 @@ inline int num_splits_heuristic(int batch_nheads_mblocks, int num_SMs, int num_n
     return 1;
 }
 
+// The forward kernels count keys and key blocks in int32: they compute
+// ceil_div(seqlen_k, kBlockN) = (seqlen_k + kBlockN - 1) / kBlockN and, for causal / local attention,
+// ceil_div((m_block + 1) * kBlockM + seqlen_k - seqlen_q + window_size_right, kBlockN). With a paged KV cache
+// seqlen_k only needs a block_table (4 bytes per page), so it can reach 2^31 without allocating the keys, and the
+// int32 arithmetic then wraps and the kernel silently writes out = 0, lse = inf. Reject it up front.
+// The slack is (kBlockM - 1) + (kBlockN - 1) = 63 + 255 for the split-KV kernel (kBlockM = 64, kBlockN <= 256),
+// the only kernel that supports paged KV. window_size_right is the value after set_params_fprop
+// (causal => 0, non-local => no extra term, left-only local window => seqlen_k).
+static void check_paged_kv_seqlen_k_fits_int32(const int64_t seqlen_k, const int64_t window_size_right,
+                                               const char *seqlen_k_name) {
+    constexpr int64_t kSlack = (64 - 1) + (256 - 1);
+    constexpr int64_t kMaxSum = static_cast<int64_t>(std::numeric_limits<int>::max()) - kSlack;
+    const int64_t window_right = std::max<int64_t>(window_size_right, 0);
+    TORCH_CHECK(seqlen_k + window_right <= kMaxSum,
+                "Paged KV cache: ", seqlen_k_name, " (= ", seqlen_k, ") + window_size_right (= ", window_right,
+                ") must be at most INT_MAX - ", kSlack, " (= ", kMaxSum, ") because the forward kernels count keys "
+                "and key blocks in int32. Use fewer block_table columns (or a smaller max_seqlen_k).");
+}
+
 std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params, const int batch_size,
     const int num_heads, const int head_size, const int max_seqlen_k, const int max_seqlen_q,
     const int head_size_rounded, const float p_dropout,
@@ -722,6 +741,10 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                      softcap,
                      seqlenq_ngroups_swapped,
                      /*unpadded_lse*/true);
+    if (paged_KV) {
+        // The kernel reads the host max_seqlen_k (params.seqlen_k) for its block counts, not the block_table capacity.
+        check_paged_kv_seqlen_k_fits_int32(max_seqlen_k, params.window_size_right, "max_seqlen_k");
+    }
     params.total_q = total_q;
 
     if (paged_KV) {
@@ -1311,7 +1334,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
     const int num_blocks = !paged_KV ? 0 : kcache.size(0);
     const int page_block_size = !paged_KV ? 1 : kcache.size(1);
     TORCH_CHECK(!paged_KV || page_block_size % 256 == 0, "Paged KV cache block size must be divisible by 256");
-    const int seqlen_k = !paged_KV ? kcache.size(1) : max_num_blocks_per_seq * page_block_size;
+    const int64_t seqlen_k_capacity = !paged_KV ? kcache.size(1) : static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size;
     const int num_heads_k = kcache.size(2);
     const int batch_size_c = !paged_KV ? kcache.size(0) : batch_size;
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
@@ -1331,6 +1354,19 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         seqlen_q = ngroups;
         num_heads = num_heads_k;
     }
+
+    // The capacity is formed in int64: max_num_blocks_per_seq * page_block_size can exceed INT_MAX, and the
+    // int product would wrap. Check it before it is narrowed to the int seqlen_k below. The window is
+    // normalized with the same rules as the clamps below and set_params_fprop (causal => 0, a left-only
+    // window is auto-filled with seqlen_k on the right).
+    if (paged_KV) {
+        int64_t window_size_right_eff = window_size_right >= seqlen_k_capacity ? -1 : window_size_right;
+        const int64_t window_size_left_eff = window_size_left >= seqlen_k_capacity ? -1 : window_size_left;
+        if (window_size_left_eff >= 0 && window_size_right_eff < 0) { window_size_right_eff = seqlen_k_capacity; }
+        check_paged_kv_seqlen_k_fits_int32(seqlen_k_capacity, window_size_right_eff,
+                                           "max_num_blocks_per_seq * page_block_size");
+    }
+    const int seqlen_k = static_cast<int>(seqlen_k_capacity);
 
     if (window_size_left >= seqlen_k) { window_size_left = -1; }
     if (window_size_right >= seqlen_k) { window_size_right = -1; }
@@ -1441,12 +1477,12 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         // .max().item() synchronizes with the host, so skip this check during graph capture.
         // Callers must keep sequence lengths within capacity on every graph replay.
         if (paged_KV && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
-            const int seqlen_knew = k_.has_value() ? k.size(1) : 0;
-            const int max_seqlen_k = seqlens_k.max().item<int>() + seqlen_knew;
-            TORCH_CHECK(max_seqlen_k <= max_num_blocks_per_seq * page_block_size,
+            const int64_t seqlen_knew = k_.has_value() ? k.size(1) : 0;
+            const int64_t max_seqlen_k = static_cast<int64_t>(seqlens_k.max().item<int>()) + seqlen_knew;
+            TORCH_CHECK(max_seqlen_k <= seqlen_k_capacity,
                         "Paged KV cache: max(seqlens_k)", seqlen_knew > 0 ? " + seqlen_knew" : "", " (= ", max_seqlen_k,
                         ") exceeds the capacity addressable by block_table (max_num_blocks_per_seq * page_block_size = ",
-                        max_num_blocks_per_seq * page_block_size, "). Allocate more columns in block_table, otherwise the "
+                        seqlen_k_capacity, "). Allocate more columns in block_table, otherwise the "
                         "kernel would index block_table out of bounds.");
         }
         params.cu_seqlens_k = static_cast<int *>(seqlens_k.data_ptr());

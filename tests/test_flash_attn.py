@@ -2647,6 +2647,104 @@ def test_flash_attn_kvcache_paged_block_table_bounds(append_knew, paged_kv_block
     assert not out.isnan().any()
 
 
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the int32 bound check is only in the CUDA extension")
+@pytest.mark.parametrize("issue_case", [False, True])
+@pytest.mark.parametrize("window_mode", ["none", "causal", "local"])
+@pytest.mark.parametrize("api", ["kvcache", "varlen"])
+def test_flash_attn_paged_kv_seqlen_k_int32_bound_rejected(api, window_mode, issue_case):
+    # Regression test for #3266. The forward kernels count keys and key blocks in int32
+    # (ceil_div(seqlen_k, kBlockN), plus the causal / local block bounds), so a paged KV cache
+    # whose seqlen_k + window_size_right + 318 exceeds INT_MAX used to return out = 0, lse = inf.
+    # The block_table is only 4 bytes per page, so no large allocation is needed to hit it.
+    device, dtype = "cuda", torch.float16
+    nheads, d, page_block_size = 1, 64, 256
+    int_max, slack = 2**31 - 1, 318  # slack = (kBlockM - 1) + (kBlockN - 1) of the split-KV kernel
+    causal = window_mode == "causal"
+    window_size = (64, 200) if window_mode == "local" else (-1, -1)
+    window_right = max(window_size[1], 0)
+    max_cols = (int_max - slack - window_right) // page_block_size
+    # One page more than the bound allows; the issue's case is 2**23 pages (2**31 keys).
+    num_cols = 2**23 if issue_case else max_cols + 1
+    max_seqlen_k = 2**31 - 128 if issue_case else num_cols * page_block_size
+    assert max_cols * page_block_size + window_right + slack <= int_max
+    assert num_cols * page_block_size + window_right + slack > int_max
+
+    k_cache = torch.randn(1, page_block_size, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    block_table = torch.zeros(1, num_cols, dtype=torch.int32, device=device)
+    q = torch.randn(1, 1, nheads, d, device=device, dtype=dtype)
+
+    if api == "kvcache":
+        seqlen_k_name, seqlen_k = r"max_num_blocks_per_seq \* page_block_size", num_cols * page_block_size
+    else:
+        seqlen_k_name, seqlen_k = "max_seqlen_k", max_seqlen_k
+    match = (rf"Paged KV cache: {seqlen_k_name} \(= {seqlen_k}\) \+ window_size_right \(= {window_right}\) "
+             rf"must be at most INT_MAX - {slack} \(= {int_max - slack}\)")
+    with pytest.raises(RuntimeError, match=match):
+        if api == "kvcache":
+            flash_attn_with_kvcache(
+                q, k_cache, v_cache, block_table=block_table, causal=causal, window_size=window_size
+            )
+        else:
+            cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+            cu_seqlens_k = torch.tensor([0, 1], dtype=torch.int32, device=device)
+            flash_attn_varlen_func(
+                q[0], k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, max_seqlen_k,
+                causal=causal, window_size=window_size, block_table=block_table,
+            )
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="the int32 bound check is only in the CUDA extension")
+@pytest.mark.parametrize("api", ["kvcache", "varlen"])
+def test_flash_attn_paged_kv_widest_block_table(api):
+    # Regression test for #3266: the widest block_table that the int32 bound allows (seqlen_k + 318 <= INT_MAX,
+    # 2147483136 keys at page size 256) must still give the right answer, not out = 0, lse = inf.
+    # Page 0 holds keys with score -40 for the query; the last column points at page 1, whose row 17 has score 0
+    # and so dominates the softmax. The 2**23 - 2 aliased copies of page 0 add about 1e-8 to the normalizer, so a
+    # reference over the two pages alone is accurate. (A reference over identical copies of one page is not usable
+    # at this length: the fp32 row sum saturates once it grows past 2**24 / p.)
+    _skip_if_free_memory_below(2)
+    torch.random.manual_seed(0)
+    device, dtype = "cuda", torch.float16
+    nheads, d, page_block_size, dominant_row = 1, 64, 256, 17
+    int_max, slack = 2**31 - 1, 318
+    num_cols = (int_max - slack) // page_block_size
+    seqlen_k = num_cols * page_block_size
+    assert seqlen_k + slack <= int_max < seqlen_k + page_block_size + slack
+
+    q = torch.zeros(1, 1, nheads, d, device=device, dtype=dtype)
+    q[..., 0] = 1  # score = k[..., 0] * softmax_scale
+    k_pages = torch.randn(2, page_block_size, nheads, d, device=device, dtype=dtype)
+    v_pages = torch.randn_like(k_pages)
+    k_pages[..., 0] = -320  # score -320 * d**-0.5 = -40
+    k_pages[1, dominant_row, :, 0] = 0
+    block_table = torch.zeros(1, num_cols, dtype=torch.int32, device=device)
+    block_table[0, -1] = 1
+
+    if api == "kvcache":
+        out, lse = flash_attn_with_kvcache(
+            q, k_pages, v_pages, cache_seqlens=seqlen_k, block_table=block_table, return_softmax_lse=True
+        )
+    else:
+        cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        cu_seqlens_k = torch.tensor([0, seqlen_k], dtype=torch.int32, device=device)
+        out, lse, _ = flash_attn_varlen_func(
+            q[0], k_pages, v_pages, cu_seqlens_q, cu_seqlens_k, 1, seqlen_k,
+            block_table=block_table, return_attn_probs=True,
+        )
+    torch.cuda.synchronize()
+
+    k_ref = k_pages.reshape(-1, nheads, d).float()
+    v_ref = v_pages.reshape(-1, nheads, d).float()
+    scores = torch.einsum("hd,khd->hk", q[0, 0].float(), k_ref) * d ** (-0.5)
+    lse_ref = torch.logsumexp(scores, dim=-1)
+    out_ref = torch.einsum("hk,khd->hd", torch.softmax(scores, dim=-1), v_ref)
+    assert lse_ref.abs().max() < 1e-6  # the dominant key has score 0
+    torch.testing.assert_close(out.reshape(nheads, d).float(), out_ref, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(lse.reshape(nheads), lse_ref, atol=1e-3, rtol=0)
+
+
 @pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
 def test_flash_attn_kvcache_cache_batch_idx_length():
     # Regression test for issue #3097. The split-KV kernel reads cache_batch_idx[b] for every
