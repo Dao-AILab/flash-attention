@@ -2897,6 +2897,19 @@ def _flash_attn_bwd(
                     "deterministic block-sparse backward requires block_sparse_tensors.spt "
                     "to match dq_write_order direction"
                 )
+    # SM100: fixed-length sequences that fill whole tiles (Q tiles, sparse Q blocks, and KV
+    # tiles per cluster) never place a row or column past seqlen_q / seqlen_k, so the backward
+    # can skip the per-element sequence-bound masking.
+    bwd_mask_seqlen = (
+        arch // 10 not in [10, 11]
+        or cu_seqlens_q is not None
+        or cu_seqlens_k is not None
+        or seqused_q is not None
+        or seqused_k is not None
+        or seqlen_q % (tile_m * (q_subtile_factor if use_block_sparsity else 1)) != 0
+        or seqlen_k % (tile_n * cluster_size) != 0
+    )
+
     # Everything that selects codegen comes from the config or the problem facts below.
     compile_key = (
         _mixed_group,
@@ -2932,6 +2945,7 @@ def _flash_attn_bwd(
         single_q_block,
         single_k_block,
         cu_total_m_blocks_k is not None,
+        bwd_mask_seqlen,
     )
 
     # Bound ragged TMA loads with per-CTA descriptors: K/V on SM90 and SM100, and Q/dO
@@ -3067,6 +3081,7 @@ def _flash_attn_bwd(
                 Q_stage=config.num_stages_Q,
                 dO_stage=config.num_stages_dO,
                 fold_LSE_dPsum=config.fold_LSE_dPsum,
+                mask_seqlen=bwd_mask_seqlen,
             )
 
         if _mixed_group:
