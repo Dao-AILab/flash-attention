@@ -5,7 +5,91 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
 from mask_mod_definitions import get_mask_pair
+from flash_attn.cute.block_sparsity import compute_dq_write_order
 from flash_attn.cute.compute_block_sparsity import compute_block_sparsity
+
+
+@pytest.mark.parametrize("spt", [False, True])
+@pytest.mark.parametrize("with_full", [False, True])
+def test_dq_write_order(spt, with_full):
+    """Partial and full lists share one semaphore per Q row, even with padding."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    row = torch.arange(32, dtype=torch.int32, device=device)[:, None]
+    col = torch.arange(11, dtype=torch.int32, device=device)[None, :]
+    partial = (row == col) | (row == col + 2)
+    full = (row == col + 1) if with_full else torch.zeros_like(partial)
+    partial[4, 4] = False
+
+    def compact(mask):
+        count = mask.sum(-1, dtype=torch.int32)
+        indices = mask.int().argsort(dim=-1, descending=True, stable=True)[:, :2].int()
+        # Padding aliases an active row, so counting invalid slots shifts real ranks.
+        indices.masked_fill_(torch.arange(2, device=mask.device) >= count[:, None], 3)
+        return count[None, None], indices[None, None]
+
+    def lists(p, f):
+        return (*compact(p), *(compact(f) if with_full else (None, None)))
+
+    bwd = lists(partial.T, full.T)
+    orders = compute_dq_write_order(*lists(partial, full), *bwd, spt=spt)
+    active = (partial | full).int()
+    ranks = active.cumsum(-1) - 1
+    if spt:
+        ranks = active.sum(-1, keepdim=True) - 1 - ranks
+    for order, count, idx in zip(orders, bwd[::2], bwd[1::2]):
+        if idx is None:
+            assert order is None
+            continue
+        assert order.shape == idx.shape and order.dtype == torch.int32
+        valid = torch.arange(2, device=idx.device) < count.unsqueeze(-1)
+        expected = ranks.T.gather(1, idx[0, 0].long()).int()
+        assert torch.equal(order[valid], expected[valid[0, 0]])
+
+
+@pytest.mark.parametrize("shared_full", [False, True])
+def test_dq_write_order_shared_forward_lists(shared_full):
+    # Both heads contribute KV block 1. Only head 0 has a predecessor when
+    # the full lists differ, even though their partial list is shared.
+    partial = torch.ones(1, 1, 1, dtype=torch.int32)
+    full_idx = torch.tensor([[[[0]], [[2]]]], dtype=torch.int32)
+    if shared_full:
+        full_idx = full_idx[:, :1]
+    full = torch.ones_like(full_idx[..., 0])
+    bwd = torch.tensor([[[0, 1, 0], [0, 1, 0]]], dtype=torch.int32)
+    bwd_full = torch.zeros_like(bwd).scatter_(2, full_idx[..., 0].long().expand(1, 2, 1), 1)
+    rows = torch.zeros_like(bwd[..., None])
+    order, full_order = compute_dq_write_order(
+        partial, partial[..., None], full, full_idx, bwd, rows, bwd_full, rows
+    )
+    assert order[0, :, 1, 0].tolist() == ([1, 1] if shared_full else [1, 0])
+    assert full_order[..., 0][bwd_full.bool()].tolist() == ([0, 0] if shared_full else [0, 1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph capture")
+def test_dq_write_order_graph_replay():
+    """Rebuild lock values when the valid edges change at a fixed capacity."""
+    counts = torch.tensor([[[2]]], dtype=torch.int32, device="cuda")
+    indices = torch.tensor([[[[0, 1]]]], dtype=torch.int32, device="cuda")
+    bwd_counts = torch.ones(1, 1, 2, dtype=torch.int32, device="cuda")
+    bwd_indices = torch.zeros(1, 1, 2, 1, dtype=torch.int32, device="cuda")
+    args = (counts, indices, None, None, bwd_counts, bwd_indices, None, None)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        compute_dq_write_order(*args)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        order, _ = compute_dq_write_order(*args)
+    graph.replay()
+    assert order.flatten().tolist() == [0, 1]
+
+    # Drop KV block 0. Block 1 must now acquire the first lock.
+    counts.fill_(1)
+    indices[..., 0].fill_(1)
+    bwd_counts[..., 0].zero_()
+    graph.replay()
+    assert order[0, 0, 1, 0].item() == 0
 
 
 def _call_compute_block_sparsity(
