@@ -8,22 +8,20 @@ import cutlass.cute as cute
 def get_smem_layout_atom(dtype: Type[cutlass.Numeric], k_dim: int) -> cute.ComposedLayout:
     dtype_byte = cutlass.const_expr(dtype.width // 8)
     bytes_per_row = cutlass.const_expr(k_dim * dtype_byte)
-    smem_k_block_size = (
-        cutlass.const_expr(
-            128
-            if bytes_per_row % 128 == 0
-            else (64 if bytes_per_row % 64 == 0 else (32 if bytes_per_row % 32 == 0 else 16))
-        )
-        // dtype_byte
+    smem_k_block_bytes = cutlass.const_expr(
+        128
+        if bytes_per_row % 128 == 0
+        else (64 if bytes_per_row % 64 == 0 else (32 if bytes_per_row % 32 == 0 else 16))
     )
+    smem_k_block_size = smem_k_block_bytes // dtype_byte
     swizzle_bits = (
-        4
-        if smem_k_block_size == 128
-        else (3 if smem_k_block_size == 64 else (2 if smem_k_block_size == 32 else 1))
+        3
+        if smem_k_block_bytes == 128
+        else (2 if smem_k_block_bytes == 64 else (1 if smem_k_block_bytes == 32 else 0))
     )
     swizzle_base = 2 if dtype_byte == 4 else (3 if dtype_byte == 2 else 4)
     return cute.make_composed_layout(
-        cute.make_swizzle(swizzle_bits, swizzle_base, swizzle_base),
+        cute.make_swizzle(swizzle_bits, swizzle_base, 3),
         0,
         cute.make_ordered_layout(
             (8 if cutlass.const_expr(k_dim % 32 == 0) else 16, smem_k_block_size), order=(1, 0)
