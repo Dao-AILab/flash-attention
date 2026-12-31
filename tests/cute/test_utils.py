@@ -205,6 +205,18 @@ class TestHashCallable:
         hash2 = hash_callable(func2)
         assert hash1 != hash2
 
+    def test_multi_cell_closure_boundary_does_not_collide(self):
+        """Multi-cell closures with concatenated-equal reprs must not collide (#3421)."""
+
+        def make_window(left: int, right: int):
+            def mask(b, h, q, k, seqlen_info, aux_tensors):
+                return (k >= q - left) & (k <= q + right)
+
+            return mask
+
+        assert hash_callable(make_window(1, 23)) != hash_callable(make_window(12, 3))
+        assert hash_callable(make_window(1, 23)) == hash_callable(make_window(1, 23))
+
     def test_positional_default_values_affect_hash(self):
         """Defaults can specialize generated callables without creating a closure."""
         func1 = with_positional_default(1)

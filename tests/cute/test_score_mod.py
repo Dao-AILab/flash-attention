@@ -1421,5 +1421,85 @@ def test_cute_score_mod_bwd_aux_scalars_matches_flex(use_autograd):
         assert (cute_out - ref).abs().max().item() <= rtol * (pt - ref).abs().max().item() + atol
 
 
+@cute.jit
+def _scalar_offset_mask(b, h, q_idx, kv_idx, seqlen_info, aux_tensors, aux_scalars):
+    return kv_idx <= q_idx + aux_scalars[0]
+
+
+@cute.jit
+def _recip_score_mod(score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return 1.0 / score
+
+
+@cute.jit
+def _recip_score_mod_bwd(grad, score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return -grad / (score * score)
+
+
+def test_cute_softcap_with_mask_mod_aux_scalars():
+    """softcap score_mod/score_mod_bwd must accept aux_scalars when mask_mod uses it (#3421)."""
+    torch.manual_seed(0)
+    batch_size, seqlen_q, seqlen_kv, num_heads, dim = 1, 64, 64, 2, 128
+    softcap = 1.5
+    offset = 4
+
+    q = torch.randn(
+        batch_size, seqlen_q, num_heads, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    k = torch.randn_like(q, requires_grad=True)
+    v = torch.randn_like(q, requires_grad=True)
+
+    out_cute, _ = flash_attn_func(
+        q,
+        k,
+        v,
+        softcap=softcap,
+        mask_mod=_scalar_offset_mask,
+        aux_scalars=(cutlass.Int32(offset),),
+    )
+
+    q_ref = q.detach().float().transpose(1, 2)
+    k_ref = k.detach().float().transpose(1, 2)
+    v_ref = v.detach().float().transpose(1, 2)
+    scores = torch.matmul(q_ref, k_ref.transpose(-1, -2)) / math.sqrt(dim)
+    scores = softcap * torch.tanh(scores / softcap)
+    q_idx = torch.arange(seqlen_q, device="cuda")[:, None]
+    kv_idx = torch.arange(seqlen_kv, device="cuda")[None, :]
+    scores = scores.masked_fill(kv_idx > q_idx + offset, float("-inf"))
+    probs = torch.softmax(scores, dim=-1)
+    out_ref = torch.matmul(probs, v_ref).transpose(1, 2).to(torch.bfloat16)
+    torch.testing.assert_close(out_cute, out_ref, atol=2e-2, rtol=2e-2)
+
+    if COMPUTE_CAPABILITY >= 9:
+        grad_out = torch.randn_like(out_cute)
+        dq_cute, dk_cute, dv_cute = torch.autograd.grad(out_cute, (q, k, v), grad_out)
+        assert not dq_cute.isnan().any()
+        assert not dk_cute.isnan().any()
+        assert not dv_cute.isnan().any()
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY < 9, reason="Custom score_mod requires SM90+")
+def test_cute_singular_score_mod_padded_q_bwd():
+    """Singular score_mod mapping 0 -> +inf must not form exp2(+inf - inf) = NaN on padded Q rows (#3421)."""
+    q = torch.zeros(1, 1, 1, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(1, 32, 1, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.linspace(0.25, 1.0, 32 * 128, device="cuda", dtype=torch.bfloat16).view(1, 32, 1, 128)
+    q[..., 0] = 1.0
+    k[..., 0] = 1.0
+    for x in (q, k, v):
+        x.requires_grad_()
+
+    out, _ = flash_attn_func(
+        q, k, v, softmax_scale=1.0, score_mod=_recip_score_mod, score_mod_bwd=_recip_score_mod_bwd
+    )
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), torch.ones_like(out))
+    assert not dq.isnan().any()
+    assert not dk.isnan().any()
+    assert not dv.isnan().any()
+    torch.testing.assert_close(
+        dv, torch.full_like(dv, 1.0 / 32.0), atol=1e-2, rtol=1e-2
+    )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
