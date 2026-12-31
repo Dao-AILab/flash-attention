@@ -367,6 +367,44 @@ void set_params_alibi(Flash_fwd_params &params, std::optional<at::Tensor> &alibi
 #endif
 }
 
+// The varlen kernels take max_seqlen_q / max_seqlen_k as host hints and count query and key blocks in int32,
+// e.g. (seqlen_k + kBlockN - 1) / kBlockN, with kBlockM, kBlockN <= 128 for the non-split kernels. A hint near
+// INT_MAX (the tensors can be tiny) wraps these counts: the backward then returns dQ = 0 and leaves dK / dV
+// unwritten (deterministic) or fails to launch. With a local window, the kernels also add the window to the
+// actual lengths, e.g. ceil_div((m_block + 1) * kBlockM + actual_seqlen_k - actual_seqlen_q + window_size_right,
+// kBlockN), and set_params_fprop fills the open side of a one-sided window with max_seqlen_k. The actual
+// lengths are bounded by the hints and by total_q / total_k, so a padded hint is still accepted.
+// The window normalization mirrors the callers (window >= max_seqlen_k => -1), set_params_fprop (is_causal and
+// the auto-fill) and LOCAL_SWITCH in flash_fwd_launch_template.h / flash_bwd_launch_template.h.
+static void check_varlen_seqlens_fit_int32(const int64_t max_seqlen_q, const int64_t max_seqlen_k,
+                                           const int64_t total_q, const int64_t total_k,
+                                           int64_t window_size_left, int64_t window_size_right,
+                                           const bool check_seqlen_k) {
+    constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+    constexpr int64_t kMaxBlock = 128;
+    TORCH_CHECK(max_seqlen_q <= kIntMax - (kMaxBlock - 1),
+                "max_seqlen_q (= ", max_seqlen_q, ") must be at most INT_MAX - ", kMaxBlock - 1, " (= ",
+                kIntMax - (kMaxBlock - 1), ") because FlashAttention-2 counts query blocks in int32.");
+    TORCH_CHECK(!check_seqlen_k || max_seqlen_k <= kIntMax - (kMaxBlock - 1),
+                "max_seqlen_k (= ", max_seqlen_k, ") must be at most INT_MAX - ", kMaxBlock - 1, " (= ",
+                kIntMax - (kMaxBlock - 1), ") because FlashAttention-2 counts key blocks in int32.");
+    if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
+    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+    const bool is_causal = window_size_left < 0 && window_size_right == 0;
+    if (window_size_left < 0 && window_size_right >= 0) { window_size_left = max_seqlen_k; }
+    if (window_size_left >= 0 && window_size_right < 0) { window_size_right = max_seqlen_k; }
+    const bool is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
+    if (is_local) {
+        constexpr int64_t kSlack = 2 * (kMaxBlock - 1);
+        const int64_t seqlen = std::max(std::min(max_seqlen_q, total_q), std::min(max_seqlen_k, total_k));
+        const int64_t window = std::max(window_size_left, window_size_right);
+        TORCH_CHECK(seqlen + window <= kIntMax - kSlack,
+                    "Local attention: max(min(max_seqlen_q, total_q), min(max_seqlen_k, total_k)) (= ", seqlen,
+                    ") + window size (= ", window, ", an open side is max_seqlen_k) must be at most INT_MAX - ",
+                    kSlack, " (= ", kIntMax - kSlack, ") because FlashAttention-2 counts key blocks in int32.");
+    }
+}
+
 std::vector<at::Tensor>
 mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple(head_size, 8)
         const at::Tensor &k,         // batch_size x seqlen_k x num_heads_k x round_multiple(head_size, 8)
@@ -657,6 +695,12 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+    if (!paged_KV) {
+        // Without a local window the non-split forward kernels take the key count from cu_seqlens_k, so
+        // max_seqlen_k itself is not bounded here. With a paged KV cache k.size(0) is not a key count.
+        check_varlen_seqlens_fit_int32(max_seqlen_q, max_seqlen_k, total_q, k.size(0),
+                                       window_size_left, window_size_right, /*check_seqlen_k=*/false);
+    }
     if (seqused_k.has_value()){
         auto seqused_k_ = seqused_k.value();
         TORCH_CHECK(seqused_k_.dtype() == torch::kInt32, "seqused_k must have dtype int32");
@@ -1095,6 +1139,8 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+    check_varlen_seqlens_fit_int32(max_seqlen_q, max_seqlen_k, total_q, total_k,
+                                   window_size_left, window_size_right, /*check_seqlen_k=*/true);
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, head_size <= 128 ? 32 : 64);
