@@ -109,6 +109,7 @@ def apply_rotary(
     interleaved=False,
     inplace=False,
     conjugate=False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Arguments:
@@ -146,10 +147,12 @@ def apply_rotary(
     else:
         assert seqlen_offsets + seqlen <= seqlen_ro
 
-    output = torch.empty_like(x) if not inplace else x
-    if rotary_dim < headdim and not inplace:
-        output[..., rotary_dim:].copy_(x[..., rotary_dim:])
-
+    if out is None:
+        output = torch.empty_like(x) if not inplace else x
+    else:
+        assert not inplace, "Cannot specify both inplace=True and out"
+        assert out.shape == x.shape and out.dtype == x.dtype and out.device == x.device
+        output = out
     grid = lambda META: (triton.cdiv(nheads, META["BLOCK_H"]), triton.cdiv(seqlen, META["BLOCK_M"]), batch)  # noqa
     BLOCK_M = 8 if rotary_dim <= 128 else 4
 
@@ -182,4 +185,6 @@ def apply_rotary(
             BLOCK_M=BLOCK_M,
             BLOCK_H=2,
         )
+    if rotary_dim < headdim and not inplace:
+        output[..., rotary_dim:].copy_(x[..., rotary_dim:])
     return output
