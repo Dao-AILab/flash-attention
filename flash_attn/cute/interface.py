@@ -2448,6 +2448,7 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    two_section_causal_bwd: bool = False,
     min_seqlen_k: Optional[int] = None,
     _mixed_group: int = 0,
 ) -> Tuple[torch.Tensor, ...]:
@@ -2584,6 +2585,19 @@ def _flash_attn_bwd(
         config = select_bwd_config(inputs)
     else:
         validate_bwd_config(config, inputs)
+    if two_section_causal_bwd:
+        assert arch // 10 in (10, 11), "two-section backward requires SM100/SM110"
+        assert causal and not local and block_sparse_tensors is None
+        assert head_dim == head_dim_v == 128 and num_head == num_head_kv
+        assert cu_seqlens_q is None and cu_seqlens_k is None and seqused_q is None
+        assert seqused_k is not None and batch_size == 2
+        assert score_mod is None and score_mod_bwd is None and mask_mod is None and softcap == 0.0
+        assert learnable_sink is None and dlse is None and not aux_tensors and not aux_scalars
+        assert k.stride(0) == v.stride(0) == 0, "two-section K/V must share one owner"
+        config = replace(config, tile_m=128, tile_n=128, use_2cta_instrs=True,
+                         cluster_size=2, pack_factor=1, head_loop=False, fold_LSE_dPsum=False,
+                         num_stages_Q=1, num_stages_dO=1)
+        validate_bwd_config(config, inputs)
     tile_m, tile_n = config.tile_m, config.tile_n
     cluster_size = config.cluster_size
     q_subtile_factor = bwd_q_subtile_factor(config, inputs)
@@ -2716,15 +2730,17 @@ def _flash_attn_bwd(
     else:
         _validate_tensor(dq, "dq", q.shape, out_torch_dtype, device)
 
+    dk_shape = (1, *k.shape[1:]) if two_section_causal_bwd else k.shape
+    dv_shape = (1, *v.shape[1:]) if two_section_causal_bwd else v.shape
     if dk is None:
-        dk = torch.empty_like(k)
+        dk = torch.empty(dk_shape, dtype=out_torch_dtype, device=device) if two_section_causal_bwd else torch.empty_like(k)
     else:
-        _validate_tensor(dk, "dk", k.shape, out_torch_dtype, device)
+        _validate_tensor(dk, "dk", dk_shape, out_torch_dtype, device)
 
     if dv is None:
-        dv = torch.empty_like(v)
+        dv = torch.empty(dv_shape, dtype=out_torch_dtype, device=device) if two_section_causal_bwd else torch.empty_like(v)
     else:
-        _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
+        _validate_tensor(dv, "dv", dv_shape, out_torch_dtype, device)
 
     hdim_multiple_of = config.hdim_multiple_of
     head_dim_rounded = (head_dim + hdim_multiple_of - 1) // hdim_multiple_of * hdim_multiple_of
@@ -2932,6 +2948,7 @@ def _flash_attn_bwd(
         single_q_block,
         single_k_block,
         cu_total_m_blocks_k is not None,
+        two_section_causal_bwd,
     )
 
     # Bound ragged TMA loads with per-CTA descriptors: K/V on SM90 and SM100, and Q/dO
@@ -3067,6 +3084,7 @@ def _flash_attn_bwd(
                 Q_stage=config.num_stages_Q,
                 dO_stage=config.num_stages_dO,
                 fold_LSE_dPsum=config.fold_LSE_dPsum,
+                two_section_causal_bwd=two_section_causal_bwd,
             )
 
         if _mixed_group:
@@ -3237,6 +3255,98 @@ def _bwd_dsink_reduce(
 
 
 _bwd_dsink_reduce.compile_cache = get_jit_cache("bwd_dsink")
+
+
+def _adjacent_section_batch(
+    first: torch.Tensor, second: torch.Tensor, name: str
+) -> torch.Tensor:
+    """Create a zero-copy two-section batch from adjacent batch-one views."""
+    assert first.shape == second.shape and first.ndim >= 2, (
+        f"{name} sections must have identical rank and shape"
+    )
+    assert first.shape[0] == 1, f"{name} sections must each have batch size one"
+    assert first.dtype == second.dtype and first.device == second.device, (
+        f"{name} sections must have identical dtype and device"
+    )
+    assert first.is_contiguous() and second.is_contiguous(), (
+        f"{name} sections must be contiguous"
+    )
+    assert first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr(), (
+        f"{name} sections must share storage"
+    )
+    assert second.data_ptr() == first.data_ptr() + first.numel() * first.element_size(), (
+        f"{name} sections must be adjacent in section order"
+    )
+    return first.as_strided(
+        (2, *first.shape[1:]),
+        (first.numel(), *first.stride()[1:]),
+    )
+
+
+def _flash_attn_bwd_two_section_causal(
+    q1: torch.Tensor,
+    q2: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out1: torch.Tensor,
+    out2: torch.Tensor,
+    dout1: torch.Tensor,
+    dout2: torch.Tensor,
+    lse1: torch.Tensor,
+    lse2: torch.Tensor,
+    prefix1: int,
+    prefix2: int,
+    softmax_scale: Optional[float] = None,
+    deterministic: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """SM100/SM110 two-section causal backward with one physical K/V tile owner.
+
+    Section tensors must be adjacent batch-one views, normally slices of the
+    corresponding batched forward tensors. K/V are one global batch and are
+    shared between the two logical sections with a zero batch stride.
+
+    Both section phases execute inside each warp-specialized role's single
+    physical work item. dK/dV are returned in the physical K/V owner's layout.
+    """
+    assert isinstance(prefix1, int) and isinstance(prefix2, int), (
+        "two-section prefixes must be Python integers"
+    )
+    assert 0 < prefix1 <= prefix2, "two-section prefixes must satisfy 0 < prefix1 <= prefix2"
+    assert k.ndim == 4 and v.ndim == 4 and k.shape[0] == v.shape[0] == 1, (
+        "two-section K/V must have shape [1, L, H, D]"
+    )
+    assert prefix1 % 256 == 0 and prefix2 % 256 == 0, "prefixes must align to 256 K/V rows"
+    assert k.shape[1] >= prefix2 and v.shape[1] >= prefix2, (
+        "two-section global K/V must cover prefix2"
+    )
+    assert k.shape[2] == v.shape[2] and k.device == v.device and k.dtype == v.dtype, (
+        "two-section K/V heads, dtype, and device must match"
+    )
+
+    q = _adjacent_section_batch(q1, q2, "Q")
+    out = _adjacent_section_batch(out1, out2, "out")
+    dout = _adjacent_section_batch(dout1, dout2, "dout")
+    lse = _adjacent_section_batch(lse1, lse2, "LSE")
+    k = k[:, :prefix2].expand(2, -1, -1, -1)
+    v = v[:, :prefix2].expand(2, -1, -1, -1)
+    seqused_k = torch.tensor(
+        [prefix1, prefix2], dtype=torch.int32, device=k.device
+    )
+
+    dq, dk, dv = _flash_attn_bwd(
+        q,
+        k,
+        v,
+        out,
+        dout,
+        lse,
+        softmax_scale=softmax_scale,
+        causal=True,
+        seqused_k=seqused_k,
+        deterministic=deterministic,
+        two_section_causal_bwd=True,
+    )
+    return dq[:1], dq[1:], dk, dv
 
 
 def _flash_attn_bwd_sparse_mla(

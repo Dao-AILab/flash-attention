@@ -241,6 +241,7 @@ class FlashAttentionBackwardSm100:
         Q_stage: int,
         dO_stage: int,
         fold_LSE_dPsum: bool,
+        two_section_causal_bwd: bool = False,
     ):
         # Pad head_dim to a multiple of 32 (k_block_size). Must stay a multiple of 32 so
         # that the dQ accumulator reduce (dQ_reduce_ncol up to 32) tiles evenly and matches
@@ -255,6 +256,13 @@ class FlashAttentionBackwardSm100:
         self.head_dim = head_dim
         self.head_dim_v = head_dim_v
 
+        self.two_section_causal_bwd = two_section_causal_bwd
+        if two_section_causal_bwd:
+            assert head_dim == head_dim_v == 128 and tile_m == tile_n == 128
+            assert is_causal and not is_local and qhead_per_kvhead == 1
+            assert use_2cta_instrs and cluster_size == 2
+            assert pack_factor == 1 and not head_loop and not fold_LSE_dPsum
+            assert score_mod is None and score_mod_bwd is None and mask_mod is None
         self.mixed_group = 0
         self.tile_m = tile_m
         self.tile_n = tile_n
@@ -880,6 +888,9 @@ class FlashAttentionBackwardSm100:
         self.ds_dtype = self.q_dtype
 
         self.is_varlen_k = mCuSeqlensK is not None or mSeqUsedK is not None
+        if const_expr(self.two_section_causal_bwd):
+            assert mCuSeqlensQ is None and mCuSeqlensK is None and mSeqUsedQ is None
+            assert mSeqUsedK is not None and blocksparse_tensors is None
         self.is_varlen_q = mCuSeqlensQ is not None or mSeqUsedQ is not None
         # One tile per KV head (MHA, a full pack, or the head loop) stores dK / dV directly and
         # with a varlen K takes the predicated non-TMA store path; a partial pack (kv_group > 1
@@ -1038,7 +1049,9 @@ class FlashAttentionBackwardSm100:
         # per work tile with the sequence's row extent (tensormap.replace); TMA then zero-fills
         # rows at or past the end and never touches memory beyond it. A descriptor with a
         # per-launch extent cannot do this: TMA prefetches past the footprint it is given (#3068).
-        self.ragged_kv_tma = mCuSeqlensK is not None or mSeqUsedK is not None
+        # Aligned two-section prefixes skip entire K/V tiles. Their loads use the
+        # full physical owner extent; the causal mask still uses each logical prefix.
+        self.ragged_kv_tma = (mCuSeqlensK is not None or mSeqUsedK is not None) and not self.two_section_causal_bwd
         self.ragged_q_tma = mCuSeqlensQ is not None or mSeqUsedQ is not None
         if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
             assert tensormap_workspace is not None, (
@@ -1155,7 +1168,7 @@ class FlashAttentionBackwardSm100:
         self.tma_copy_bytes["sdS_xchg"] = self.tma_copy_bytes["dS"] // 2  # Half of dS for exchange
 
         # TileScheduler = SingleTileScheduler
-        if const_expr(self.is_varlen_k):
+        if const_expr(self.is_varlen_k and not self.two_section_causal_bwd):
             TileScheduler = SingleTileVarlenScheduler
         elif const_expr(self.deterministic):
             TileScheduler = SingleTileLPTBwdScheduler
@@ -1166,7 +1179,7 @@ class FlashAttentionBackwardSm100:
             cute.ceil_div(cute.size(mK.shape[0]), self.cluster_tile_n),  # num_blocks
             # scheduler heads: query heads / packed groups, or KV heads with the head loop
             cute.size(mQ.shape[2]) // self.groups_per_tile,
-            cute.size(mK.shape[3])
+            1 if const_expr(self.two_section_causal_bwd) else cute.size(mK.shape[3])
             if const_expr(mCuSeqlensK is None)
             else cute.size(mCuSeqlensK.shape[0] - 1),  # num_batches
             1,  # num_splits
@@ -2304,34 +2317,36 @@ class FlashAttentionBackwardSm100:
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            _, kv_block, head_idx, _, batch_idx, _, m_block_min, m_block_max, process_tile = (
-                self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info)
-            )
-            num_iters = m_block_max - m_block_min
-            if const_expr(self.head_loop):
-                num_iters = num_iters * self.kv_group
-            if const_expr(self.use_block_sparsity):
-                assert blocksparse_tensors is not None
-                num_iters = get_total_q_block_count_bwd(
-                    blocksparse_tensors,
-                    batch_idx,
-                    head_idx,
-                    kv_block // self.kv_subtile_factor,
-                    q_subtile_factor=self.q_subtile_factor,
-                    m_block_max=m_block_max,
+            num_sections = 2 if const_expr(self.two_section_causal_bwd) else 1
+            for section_idx in cutlass.range_constexpr(num_sections):
+                _, kv_block, head_idx, _, batch_idx, _, m_block_min, m_block_max, process_tile = (
+                    self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info, section_idx)
                 )
-                process_tile = num_iters > Int32(0)
+                num_iters = m_block_max - m_block_min
+                if const_expr(self.head_loop):
+                    num_iters = num_iters * self.kv_group
+                if const_expr(self.use_block_sparsity):
+                    assert blocksparse_tensors is not None
+                    num_iters = get_total_q_block_count_bwd(
+                        blocksparse_tensors,
+                        batch_idx,
+                        head_idx,
+                        kv_block // self.kv_subtile_factor,
+                        q_subtile_factor=self.q_subtile_factor,
+                        m_block_max=m_block_max,
+                    )
+                    process_tile = num_iters > Int32(0)
 
-            if process_tile:
-                for _ in cutlass.range(num_iters, unroll=1):
-                    # Wait for dS_xchg from peer CTA
-                    cute.arch.mbarrier_wait(dS_cluster_full_mbar_ptr, phase=dS_cluster_phase)
+                if process_tile:
+                    for _ in cutlass.range(num_iters, unroll=1):
+                        # Wait for dS_xchg from peer CTA
+                        cute.arch.mbarrier_wait(dS_cluster_full_mbar_ptr, phase=dS_cluster_phase)
 
-                    # Arrive on MMA leader warp
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(dS_cluster_leader_mbar_ptr, Int32(0))
+                        # Arrive on MMA leader warp
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(dS_cluster_leader_mbar_ptr, Int32(0))
 
-                    dS_cluster_phase ^= 1
+                        dS_cluster_phase ^= 1
 
             tile_scheduler.prefetch_next_work()
             tile_scheduler.advance_to_next_work()
@@ -2599,389 +2614,333 @@ class FlashAttentionBackwardSm100:
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            (
-                work_n,
-                kv_block,
-                head_idx,
-                kv_head,
-                batch_idx,
-                seqlen,
-                m_block_min,
-                m_block_max,
-                process_tile,
-            ) = self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info)
-            if const_expr(self.ragged_kv_tma) and batch_idx != kv_desc_batch_idx:
-                # Shrink the rows extent of K, V (mode 0) and Kt (mode 1) to this sequence's
-                # end: packed layouts count absolute rows, dense layouts per-batch rows.
-                # Extents must stay >= 1.
-                kv_desc_batch_idx = batch_idx
-                kv_rows_end = (
-                    seqlen.offset_k + seqlen.seqlen_k
-                    if const_expr(seqlen.has_cu_seqlens_k)
-                    else seqlen.seqlen_k
-                )
-                kv_rows_end = cutlass.max(kv_rows_end, 1)
-                bounded = []
-                for t, rows_mode in ((mK_gmem, 0), (mV_gmem, 0), (mKt_gmem, 1)):
-                    if const_expr(t is not None):
+            num_sections = 2 if const_expr(self.two_section_causal_bwd) else 1
+            for section_idx in cutlass.range_constexpr(num_sections):
+                (
+                    work_n,
+                    kv_block,
+                    head_idx,
+                    kv_head,
+                    batch_idx,
+                    seqlen,
+                    m_block_min,
+                    m_block_max,
+                    process_tile,
+                ) = self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info, section_idx)
+                if const_expr(self.ragged_kv_tma) and batch_idx != kv_desc_batch_idx:
+                    # Shrink the rows extent of K, V (mode 0) and Kt (mode 1) to this sequence's
+                    # end: packed layouts count absolute rows, dense layouts per-batch rows.
+                    # Extents must stay >= 1.
+                    kv_desc_batch_idx = batch_idx
+                    kv_rows_end = (
+                        seqlen.offset_k + seqlen.seqlen_k
+                        if const_expr(seqlen.has_cu_seqlens_k)
+                        else seqlen.seqlen_k
+                    )
+                    kv_rows_end = cutlass.max(kv_rows_end, 1)
+                    bounded = []
+                    for t, rows_mode in ((mK_gmem, 0), (mV_gmem, 0), (mKt_gmem, 1)):
+                        if const_expr(t is not None):
+                            shape = list(t.shape)
+                            shape[rows_mode] = kv_rows_end
+                            bounded.append(
+                                cute.make_tensor(
+                                    t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
+                                )
+                            )
+                    tensormap_manager.update_tensormap(
+                        tuple(bounded),
+                        kv_atoms,
+                        tensormap_gmem[:kv_desc_count],
+                        self.load_warp_id,
+                        (None,) * kv_desc_count,
+                    )
+                    for p in tensormap_gmem[:kv_desc_count]:
+                        tensormap_manager.fence_tensormap_update(p)
+                        cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
+                if const_expr(self.ragged_q_tma) and batch_idx != q_desc_batch_idx:
+                    q_desc_batch_idx = batch_idx
+                    q_rows_end = (
+                        seqlen.offset_q + seqlen.seqlen_q
+                        if const_expr(seqlen.has_cu_seqlens_q)
+                        else seqlen.seqlen_q
+                    )
+                    q_rows_end = cutlass.max(q_rows_end, 1)
+                    bounded_q = []
+                    for t, rows_mode in zip(
+                        (mQ_gmem, mdO_gmem, mQt_gmem, mdOt_gmem)[:q_desc_count],
+                        (0, 1, 1, 0)[:q_desc_count],
+                    ):
                         shape = list(t.shape)
-                        shape[rows_mode] = kv_rows_end
-                        bounded.append(
+                        shape[rows_mode] = (
+                            (self.pack_factor, q_rows_end) if const_expr(self.pack_gqa) else q_rows_end
+                        )
+                        bounded_q.append(
                             cute.make_tensor(
                                 t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
                             )
                         )
-                tensormap_manager.update_tensormap(
-                    tuple(bounded),
-                    kv_atoms,
-                    tensormap_gmem[:kv_desc_count],
-                    self.load_warp_id,
-                    (None,) * kv_desc_count,
-                )
-                for p in tensormap_gmem[:kv_desc_count]:
-                    tensormap_manager.fence_tensormap_update(p)
-                    cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
-            if const_expr(self.ragged_q_tma) and batch_idx != q_desc_batch_idx:
-                q_desc_batch_idx = batch_idx
-                q_rows_end = (
-                    seqlen.offset_q + seqlen.seqlen_q
-                    if const_expr(seqlen.has_cu_seqlens_q)
-                    else seqlen.seqlen_q
-                )
-                q_rows_end = cutlass.max(q_rows_end, 1)
-                bounded_q = []
-                for t, rows_mode in zip(
-                    (mQ_gmem, mdO_gmem, mQt_gmem, mdOt_gmem)[:q_desc_count],
-                    (0, 1, 1, 0)[:q_desc_count],
-                ):
-                    shape = list(t.shape)
-                    shape[rows_mode] = (
-                        (self.pack_factor, q_rows_end) if const_expr(self.pack_gqa) else q_rows_end
+                    tensormap_manager.update_tensormap(
+                        tuple(bounded_q),
+                        q_atoms,
+                        tensormap_gmem[kv_desc_count:],
+                        self.load_warp_id,
+                        (None,) * q_desc_count,
                     )
-                    bounded_q.append(
-                        cute.make_tensor(
-                            t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
-                        )
-                    )
-                tensormap_manager.update_tensormap(
-                    tuple(bounded_q),
-                    q_atoms,
-                    tensormap_gmem[kv_desc_count:],
-                    self.load_warp_id,
-                    (None,) * q_desc_count,
-                )
-                for p in tensormap_gmem[kv_desc_count:]:
-                    tensormap_manager.fence_tensormap_update(p)
-                    cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
-            n_block_sparse = kv_block // self.kv_subtile_factor
+                    for p in tensormap_gmem[kv_desc_count:]:
+                        tensormap_manager.fence_tensormap_update(p)
+                        cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
+                n_block_sparse = kv_block // self.kv_subtile_factor
 
-            # GMEM tensors (varlen-aware)
-            # pack_gqa: the Q row mode is ((qh, seqlen)), so a varlen offset applies to its
-            # second mode; LSE / dPsum are per KV head in packed rows, pack_factor per token.
-            q_off = seqlen.offset_q if const_expr(not self.pack_gqa) else (None, seqlen.offset_q)
-            mK_cur, mV_cur = [
-                seqlen.offset_batch_K(t, batch_idx, dim=3)[None, None, kv_head] for t in (mK, mV)
-            ]
-            if const_expr(self.use_2cta_instrs):
-                if const_expr(not seqlen.has_cu_seqlens_k):
-                    mKt_cur = mKt[None, None, kv_head, batch_idx]
-                else:
-                    mKt_cur = cute.domain_offset((0, seqlen.offset_k, 0), mKt)[None, None, kv_head]
-
-            a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
-            b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
-
-            # (1) S.T = K @ Q.T: K side
-            gK = cute.local_tile(mK_cur, cute.select(self.mma_tiler_kq, mode=[0, 2]), (work_n, 0))
-            tSgK = thr_mma_S.partition_A(gK)
-            load_K, _, _ = copy_utils.tma_get_copy_fn(
-                tma_atom_K,
-                block_in_cluster_coord_vmnk[2],
-                a_cta_layout,
-                tSgK,
-                sK,
-                single_stage=True,
-                **({"tma_desc_ptr": kv_desc_ptrs[0]} if const_expr(self.ragged_kv_tma) else {}),
-            )
-
-            # (2) dP = V @ dO.T: V side
-            gV = cute.local_tile(mV_cur, cute.select(self.mma_tiler_vdo, mode=[0, 2]), (work_n, 0))
-            tdPgV = thr_mma_dP.partition_A(gV)
-            load_V, _, _ = copy_utils.tma_get_copy_fn(
-                tma_atom_V,
-                0,
-                cute.make_layout(1),
-                tdPgV,
-                sV,
-                single_stage=True,
-                **({"tma_desc_ptr": kv_desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
-            )
-
-            # (5) dQ = dS @ K
-            load_Kt = None
-            if const_expr(self.use_2cta_instrs):
-                gKt = cute.local_tile(
-                    mKt_cur, cute.select(self.mma_tiler_dsk, mode=[1, 2]), (0, work_n)
-                )
-                tdQgK = thr_mma_dQ.partition_B(gKt)
-
-                load_Kt, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_Kt,
-                    block_in_cluster_coord_vmnk[1],
-                    b_cta_layout,
-                    tdQgK,
-                    sKt,
-                    single_stage=True,
-                    **({"tma_desc_ptr": kv_desc_ptrs[2]} if const_expr(self.ragged_kv_tma) else {}),
-                )
-
-            # One loader set per query-head (sub-)group of the tile (a single set without
-            # head_loop). Built here, outside the staged regions: they hold Python callables,
-            # which the DSL cannot carry through a run-time if / for.
-            n_groups = self.groups_per_tile
-            loaders_g = [
-                self._q_side_loaders(
-                    bwd_scratch_head(head_idx, g, kv_group=self.kv_group, head_loop=self.head_loop),
-                    seqlen,
-                    batch_idx,
-                    q_off,
-                    b_cta_layout,
-                    mQ,
-                    mdO,
-                    mLSE,
-                    mdPsum,
-                    mQt,
-                    mdOt,
-                    thr_mma_S,
-                    thr_mma_dP,
-                    thr_mma_dV,
-                    thr_mma_dK,
-                    tma_atom_Q,
-                    tma_atom_dO,
-                    tma_atom_dOt,
-                    tma_atom_Qt,
-                    sQ,
-                    sdO,
-                    sdOt,
-                    sQt,
-                    pipeline_Q,
-                    pipeline_dO,
-                    pipeline_Qt,
-                    q_do_mcast_mask,
-                    block_in_cluster_coord_vmnk,
-                    q_desc_ptrs,
-                )
-                for g in range(n_groups)
-            ]
-            load_Q, load_dO = loaders_g[0].load_Q, loaders_g[0].load_dO
-            load_dOt, load_Qt = loaders_g[0].load_dOt, loaders_g[0].load_Qt
-            gLSE, gdPsum = loaders_g[0].gLSE, loaders_g[0].gdPsum
-
-            copy_atom_stats = cute.make_copy_atom(cpasync.CopyBulkG2SOp(), Float32)
-            copy_stats = partial(cute.copy, copy_atom_stats)
-            # copy_atom_stats = cute.make_copy_atom(cpasync.CopyBulkG2SMulticastOp(), Float32)
-            # sLSE = cute.logical_divide(sLSE, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
-            # gLSE = cute.logical_divide(gLSE, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
-            # sdPsum = cute.logical_divide(sdPsum, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
-            # gdPsum = cute.logical_divide(gdPsum, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
-            # copy_stats = partial(cute.copy, copy_atom_stats, mcast_mask=q_do_mcast_mask)
-
-            if const_expr(not self.use_block_sparsity):
-                if process_tile:
-                    first_m_block = m_block_min
-                    if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
-                        #### Prologue ####
-                        assert should_load_Q and should_load_dO
-                        assert load_dOt is not None and load_Qt is not None
-                        # K & Q (for S)
-                        pipeline_Q.producer_acquire(
-                            producer_state_Q_Qt,
-                            extra_tx_count=self.tma_copy_bytes["K"],
-                        )
-                        load_K(tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q_Qt))
-                        load_Q(first_m_block, producer_state=producer_state_Q_Qt)
-                        pipeline_Q.producer_commit(producer_state_Q_Qt)
-                        producer_state_Q_Qt.advance()
-                        # LSE
-                        pipeline_LSE.producer_acquire(producer_state_LSE)
-                        with cute.arch.elect_one():
-                            copy_stats(
-                                gLSE[None, first_m_block],
-                                sLSE[None, producer_state_LSE.index],
-                                mbar_ptr=pipeline_LSE.producer_get_barrier(producer_state_LSE),
-                            )
-                        producer_state_LSE.advance()
-
-                        # dOt + V, for dP.T = V @ dO.T
-                        pipeline_dO.producer_acquire(
-                            producer_state_O_Ot,
-                            extra_tx_count=self.tma_copy_bytes["V"],
-                        )
-                        load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(producer_state_O_Ot))
-                        load_dOt(first_m_block, producer_state=producer_state_O_Ot)
-                        pipeline_dO.producer_commit(producer_state_O_Ot)
-                        producer_state_O_Ot.advance()
-                        # dPsum
-                        pipeline_dPsum.producer_acquire(producer_state_dPsum)
-                        with cute.arch.elect_one():
-                            copy_stats(
-                                gdPsum[None, first_m_block],
-                                sdPsum[None, producer_state_dPsum.index],
-                                mbar_ptr=pipeline_dPsum.producer_get_barrier(producer_state_dPsum),
-                            )
-                        producer_state_dPsum.advance()
-
-                        # Qt, for dK = dS.T @ Q
-                        pipeline_Qt.producer_acquire(
-                            producer_state_Q_Qt,
-                            extra_tx_count=self.tma_copy_bytes["K"],
-                        )
-                        load_Qt(first_m_block, producer_state=producer_state_Q_Qt)
-                        load_Kt(tma_bar_ptr=pipeline_Qt.producer_get_barrier(producer_state_Q_Qt))
-                        pipeline_Qt.producer_commit(producer_state_Q_Qt)
-                        producer_state_Q_Qt.advance()
-
-                        # dO, for dV = P.T @ dO
-                        pipeline_dO.producer_acquire(producer_state_O_Ot)
-                        load_dO(first_m_block, producer_state=producer_state_O_Ot)
-                        pipeline_dO.producer_commit(producer_state_O_Ot)
-                        producer_state_O_Ot.advance()
-
-                        #### Mainloop ####
-                        # 2CTA: [lse | Q | dOt | dPsum | Qt | dO]; with head_loop the other
-                        # query-head (sub-)groups of this KV head follow, reusing the resident
-                        # K / V / Kt: only their Q side is loaded
-                        for g in cutlass.range_constexpr(n_groups):
-                            load_Q_g, load_dO_g = loaders_g[g].load_Q, loaders_g[g].load_dO
-                            load_dOt_g, load_Qt_g = loaders_g[g].load_dOt, loaders_g[g].load_Qt
-                            gLSE_g, gdPsum_g = loaders_g[g].gLSE, loaders_g[g].gdPsum
-                            m_block_first = m_block_min + 1 if g == 0 else m_block_min
-                            for m_block in cutlass.range(m_block_first, m_block_max, unroll=1):
-                                # LSE
-                                pipeline_LSE.producer_acquire(producer_state_LSE)
-                                with cute.arch.elect_one():
-                                    copy_stats(
-                                        gLSE_g[None, m_block],
-                                        sLSE[None, producer_state_LSE.index],
-                                        mbar_ptr=pipeline_LSE.producer_get_barrier(
-                                            producer_state_LSE
-                                        ),
-                                    )
-                                producer_state_LSE.advance()
-
-                                # Q
-                                pipeline_Q.producer_acquire(producer_state_Q_Qt)
-                                load_Q_g(m_block, producer_state=producer_state_Q_Qt)
-                                pipeline_Q.producer_commit(producer_state_Q_Qt)
-                                producer_state_Q_Qt.advance()
-
-                                # dPsum
-                                pipeline_dPsum.producer_acquire(producer_state_dPsum)
-                                with cute.arch.elect_one():
-                                    copy_stats(
-                                        gdPsum_g[None, m_block],
-                                        sdPsum[None, producer_state_dPsum.index],
-                                        mbar_ptr=pipeline_dPsum.producer_get_barrier(
-                                            producer_state_dPsum
-                                        ),
-                                    )
-                                producer_state_dPsum.advance()
-
-                                # dOt, for dP.T = V @ dO.T
-                                pipeline_dO.producer_acquire(producer_state_O_Ot)
-                                load_dOt_g(m_block, producer_state=producer_state_O_Ot)
-                                pipeline_dO.producer_commit(producer_state_O_Ot)
-                                producer_state_O_Ot.advance()
-
-                                # Qt, for dK = dS.T @ Q
-                                pipeline_Qt.producer_acquire(producer_state_Q_Qt)
-                                load_Qt_g(m_block, producer_state=producer_state_Q_Qt)
-                                pipeline_Qt.producer_commit(producer_state_Q_Qt)
-                                producer_state_Q_Qt.advance()
-
-                                # dO, for dV = P.T @ dO
-                                pipeline_dO.producer_acquire(producer_state_O_Ot)
-                                load_dO_g(m_block, producer_state=producer_state_O_Ot)
-                                pipeline_dO.producer_commit(producer_state_O_Ot)
-                                producer_state_O_Ot.advance()
-
-                        pipeline_Q.producer_tail(producer_state_Q_Qt)
-                        pipeline_LSE.producer_tail(producer_state_LSE)
-                        pipeline_dO.producer_tail(producer_state_O_Ot)
-                        pipeline_dPsum.producer_tail(producer_state_dPsum)
+                # GMEM tensors (varlen-aware)
+                # pack_gqa: the Q row mode is ((qh, seqlen)), so a varlen offset applies to its
+                # second mode; LSE / dPsum are per KV head in packed rows, pack_factor per token.
+                q_off = seqlen.offset_q if const_expr(not self.pack_gqa) else (None, seqlen.offset_q)
+                mK_cur, mV_cur = [
+                    seqlen.offset_batch_K(t, batch_idx, dim=3)[None, None, kv_head] for t in (mK, mV)
+                ]
+                if const_expr(self.use_2cta_instrs):
+                    if const_expr(not seqlen.has_cu_seqlens_k):
+                        mKt_cur = mKt[None, None, kv_head, batch_idx]
                     else:
-                        #### Prologue ####
-                        if const_expr(should_load_Q):
+                        mKt_cur = cute.domain_offset((0, seqlen.offset_k, 0), mKt)[None, None, kv_head]
+
+                a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
+                b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
+
+                # (1) S.T = K @ Q.T: K side
+                gK = cute.local_tile(mK_cur, cute.select(self.mma_tiler_kq, mode=[0, 2]), (work_n, 0))
+                tSgK = thr_mma_S.partition_A(gK)
+                load_K, _, _ = copy_utils.tma_get_copy_fn(
+                    tma_atom_K,
+                    block_in_cluster_coord_vmnk[2],
+                    a_cta_layout,
+                    tSgK,
+                    sK,
+                    single_stage=True,
+                    **({"tma_desc_ptr": kv_desc_ptrs[0]} if const_expr(self.ragged_kv_tma) else {}),
+                )
+
+                # (2) dP = V @ dO.T: V side
+                gV = cute.local_tile(mV_cur, cute.select(self.mma_tiler_vdo, mode=[0, 2]), (work_n, 0))
+                tdPgV = thr_mma_dP.partition_A(gV)
+                load_V, _, _ = copy_utils.tma_get_copy_fn(
+                    tma_atom_V,
+                    0,
+                    cute.make_layout(1),
+                    tdPgV,
+                    sV,
+                    single_stage=True,
+                    **({"tma_desc_ptr": kv_desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
+                )
+
+                # (5) dQ = dS @ K
+                load_Kt = None
+                if const_expr(self.use_2cta_instrs):
+                    gKt = cute.local_tile(
+                        mKt_cur, cute.select(self.mma_tiler_dsk, mode=[1, 2]), (0, work_n)
+                    )
+                    tdQgK = thr_mma_dQ.partition_B(gKt)
+
+                    load_Kt, _, _ = copy_utils.tma_get_copy_fn(
+                        tma_atom_Kt,
+                        block_in_cluster_coord_vmnk[1],
+                        b_cta_layout,
+                        tdQgK,
+                        sKt,
+                        single_stage=True,
+                        **({"tma_desc_ptr": kv_desc_ptrs[2]} if const_expr(self.ragged_kv_tma) else {}),
+                    )
+
+                # One loader set per query-head (sub-)group of the tile (a single set without
+                # head_loop). Built here, outside the staged regions: they hold Python callables,
+                # which the DSL cannot carry through a run-time if / for.
+                n_groups = self.groups_per_tile
+                loaders_g = [
+                    self._q_side_loaders(
+                        bwd_scratch_head(head_idx, g, kv_group=self.kv_group, head_loop=self.head_loop),
+                        seqlen,
+                        batch_idx,
+                        q_off,
+                        b_cta_layout,
+                        mQ,
+                        mdO,
+                        mLSE,
+                        mdPsum,
+                        mQt,
+                        mdOt,
+                        thr_mma_S,
+                        thr_mma_dP,
+                        thr_mma_dV,
+                        thr_mma_dK,
+                        tma_atom_Q,
+                        tma_atom_dO,
+                        tma_atom_dOt,
+                        tma_atom_Qt,
+                        sQ,
+                        sdO,
+                        sdOt,
+                        sQt,
+                        pipeline_Q,
+                        pipeline_dO,
+                        pipeline_Qt,
+                        q_do_mcast_mask,
+                        block_in_cluster_coord_vmnk,
+                        q_desc_ptrs,
+                    )
+                    for g in range(n_groups)
+                ]
+                load_Q, load_dO = loaders_g[0].load_Q, loaders_g[0].load_dO
+                load_dOt, load_Qt = loaders_g[0].load_dOt, loaders_g[0].load_Qt
+                gLSE, gdPsum = loaders_g[0].gLSE, loaders_g[0].gdPsum
+
+                copy_atom_stats = cute.make_copy_atom(cpasync.CopyBulkG2SOp(), Float32)
+                copy_stats = partial(cute.copy, copy_atom_stats)
+                # copy_atom_stats = cute.make_copy_atom(cpasync.CopyBulkG2SMulticastOp(), Float32)
+                # sLSE = cute.logical_divide(sLSE, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
+                # gLSE = cute.logical_divide(gLSE, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
+                # sdPsum = cute.logical_divide(sdPsum, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
+                # gdPsum = cute.logical_divide(gdPsum, (64,))[(None, block_in_cluster_coord_vmnk[1]), None]
+                # copy_stats = partial(cute.copy, copy_atom_stats, mcast_mask=q_do_mcast_mask)
+
+                if const_expr(not self.use_block_sparsity):
+                    if process_tile:
+                        first_m_block = m_block_min
+                        if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
+                            #### Prologue ####
+                            assert should_load_Q and should_load_dO
+                            assert load_dOt is not None and load_Qt is not None
                             # K & Q (for S)
                             pipeline_Q.producer_acquire(
-                                producer_state_Q_LSE, extra_tx_count=self.tma_copy_bytes["K"]
+                                producer_state_Q_Qt,
+                                extra_tx_count=self.tma_copy_bytes["K"],
                             )
-                            load_K(
-                                tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q_LSE)
-                            )
-                            load_Q(first_m_block, producer_state=producer_state_Q_LSE)
-                            pipeline_Q.producer_commit(producer_state_Q_LSE)
-
-                            # LSE (fold: warp 14 loads it)
-                            if const_expr(not self.fold_LSE_dPsum):
-                                pipeline_LSE.producer_acquire(producer_state_Q_LSE)
-                                with cute.arch.elect_one():
-                                    copy_stats(
-                                        gLSE[None, first_m_block],
-                                        sLSE[None, producer_state_Q_LSE.index],
-                                        mbar_ptr=pipeline_LSE.producer_get_barrier(
-                                            producer_state_Q_LSE
-                                        ),
-                                    )
-                            producer_state_Q_LSE.advance()
-
-                        if const_expr(should_load_dO):
-                            pipeline_dO.producer_acquire(
-                                producer_state_dO_dPsum,
-                                extra_tx_count=self.tma_copy_bytes["V"] + self.tma_copy_bytes["dO"]
-                                if const_expr(load_dOt is not None)
-                                else self.tma_copy_bytes["V"],
-                            )
-                            load_V(
-                                tma_bar_ptr=pipeline_dO.producer_get_barrier(
-                                    producer_state_dO_dPsum
+                            load_K(tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q_Qt))
+                            load_Q(first_m_block, producer_state=producer_state_Q_Qt)
+                            pipeline_Q.producer_commit(producer_state_Q_Qt)
+                            producer_state_Q_Qt.advance()
+                            # LSE
+                            pipeline_LSE.producer_acquire(producer_state_LSE)
+                            with cute.arch.elect_one():
+                                copy_stats(
+                                    gLSE[None, first_m_block],
+                                    sLSE[None, producer_state_LSE.index],
+                                    mbar_ptr=pipeline_LSE.producer_get_barrier(producer_state_LSE),
                                 )
+                            producer_state_LSE.advance()
+
+                            # dOt + V, for dP.T = V @ dO.T
+                            pipeline_dO.producer_acquire(
+                                producer_state_O_Ot,
+                                extra_tx_count=self.tma_copy_bytes["V"],
                             )
-                            load_dO(first_m_block, producer_state=producer_state_dO_dPsum)
-                            if const_expr(load_dOt is not None):
-                                load_dOt(first_m_block, producer_state=producer_state_dO_dPsum)
-                            pipeline_dO.producer_commit(producer_state_dO_dPsum)
+                            load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(producer_state_O_Ot))
+                            load_dOt(first_m_block, producer_state=producer_state_O_Ot)
+                            pipeline_dO.producer_commit(producer_state_O_Ot)
+                            producer_state_O_Ot.advance()
+                            # dPsum
+                            pipeline_dPsum.producer_acquire(producer_state_dPsum)
+                            with cute.arch.elect_one():
+                                copy_stats(
+                                    gdPsum[None, first_m_block],
+                                    sdPsum[None, producer_state_dPsum.index],
+                                    mbar_ptr=pipeline_dPsum.producer_get_barrier(producer_state_dPsum),
+                                )
+                            producer_state_dPsum.advance()
 
-                            # dPsum (fold: warp 15 loads it)
-                            if const_expr(not self.fold_LSE_dPsum):
-                                pipeline_dPsum.producer_acquire(producer_state_dO_dPsum)
-                                with cute.arch.elect_one():
-                                    copy_stats(
-                                        gdPsum[None, first_m_block],
-                                        sdPsum[None, producer_state_dO_dPsum.index],
-                                        mbar_ptr=pipeline_dPsum.producer_get_barrier(
-                                            producer_state_dO_dPsum
-                                        ),
-                                    )
-                            producer_state_dO_dPsum.advance()
+                            # Qt, for dK = dS.T @ Q
+                            pipeline_Qt.producer_acquire(
+                                producer_state_Q_Qt,
+                                extra_tx_count=self.tma_copy_bytes["K"],
+                            )
+                            load_Qt(first_m_block, producer_state=producer_state_Q_Qt)
+                            load_Kt(tma_bar_ptr=pipeline_Qt.producer_get_barrier(producer_state_Q_Qt))
+                            pipeline_Qt.producer_commit(producer_state_Q_Qt)
+                            producer_state_Q_Qt.advance()
 
-                        if const_expr(self.use_2cta_instrs):
-                            pipeline_Kt.producer_acquire(producer_state_Kt)
-                            load_Kt(tma_bar_ptr=pipeline_Kt.producer_get_barrier(producer_state_Kt))
-                            pipeline_Kt.producer_commit(producer_state_Kt)
-                            producer_state_Kt.advance()
-                        #### Main Loop ####
-                        for m_block in cutlass.range(m_block_min + 1, m_block_max, unroll=1):
+                            # dO, for dV = P.T @ dO
+                            pipeline_dO.producer_acquire(producer_state_O_Ot)
+                            load_dO(first_m_block, producer_state=producer_state_O_Ot)
+                            pipeline_dO.producer_commit(producer_state_O_Ot)
+                            producer_state_O_Ot.advance()
+
+                            #### Mainloop ####
+                            # 2CTA: [lse | Q | dOt | dPsum | Qt | dO]; with head_loop the other
+                            # query-head (sub-)groups of this KV head follow, reusing the resident
+                            # K / V / Kt: only their Q side is loaded
+                            for g in cutlass.range_constexpr(n_groups):
+                                load_Q_g, load_dO_g = loaders_g[g].load_Q, loaders_g[g].load_dO
+                                load_dOt_g, load_Qt_g = loaders_g[g].load_dOt, loaders_g[g].load_Qt
+                                gLSE_g, gdPsum_g = loaders_g[g].gLSE, loaders_g[g].gdPsum
+                                m_block_first = m_block_min + 1 if g == 0 else m_block_min
+                                for m_block in cutlass.range(m_block_first, m_block_max, unroll=1):
+                                    # LSE
+                                    pipeline_LSE.producer_acquire(producer_state_LSE)
+                                    with cute.arch.elect_one():
+                                        copy_stats(
+                                            gLSE_g[None, m_block],
+                                            sLSE[None, producer_state_LSE.index],
+                                            mbar_ptr=pipeline_LSE.producer_get_barrier(
+                                                producer_state_LSE
+                                            ),
+                                        )
+                                    producer_state_LSE.advance()
+
+                                    # Q
+                                    pipeline_Q.producer_acquire(producer_state_Q_Qt)
+                                    load_Q_g(m_block, producer_state=producer_state_Q_Qt)
+                                    pipeline_Q.producer_commit(producer_state_Q_Qt)
+                                    producer_state_Q_Qt.advance()
+
+                                    # dPsum
+                                    pipeline_dPsum.producer_acquire(producer_state_dPsum)
+                                    with cute.arch.elect_one():
+                                        copy_stats(
+                                            gdPsum_g[None, m_block],
+                                            sdPsum[None, producer_state_dPsum.index],
+                                            mbar_ptr=pipeline_dPsum.producer_get_barrier(
+                                                producer_state_dPsum
+                                            ),
+                                        )
+                                    producer_state_dPsum.advance()
+
+                                    # dOt, for dP.T = V @ dO.T
+                                    pipeline_dO.producer_acquire(producer_state_O_Ot)
+                                    load_dOt_g(m_block, producer_state=producer_state_O_Ot)
+                                    pipeline_dO.producer_commit(producer_state_O_Ot)
+                                    producer_state_O_Ot.advance()
+
+                                    # Qt, for dK = dS.T @ Q
+                                    pipeline_Qt.producer_acquire(producer_state_Q_Qt)
+                                    load_Qt_g(m_block, producer_state=producer_state_Q_Qt)
+                                    pipeline_Qt.producer_commit(producer_state_Q_Qt)
+                                    producer_state_Q_Qt.advance()
+
+                                    # dO, for dV = P.T @ dO
+                                    pipeline_dO.producer_acquire(producer_state_O_Ot)
+                                    load_dO_g(m_block, producer_state=producer_state_O_Ot)
+                                    pipeline_dO.producer_commit(producer_state_O_Ot)
+                                    producer_state_O_Ot.advance()
+
+                            if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                pipeline_Q.producer_tail(producer_state_Q_Qt)
+                            if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                pipeline_LSE.producer_tail(producer_state_LSE)
+                            if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                pipeline_dO.producer_tail(producer_state_O_Ot)
+                            if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                pipeline_dPsum.producer_tail(producer_state_dPsum)
+                        else:
+                            #### Prologue ####
                             if const_expr(should_load_Q):
-                                if const_expr(load_Qt is not None):
-                                    pipeline_Qt.producer_acquire(producer_state_Qt)
-                                    load_Qt(m_block - 1, producer_state=producer_state_Qt)
-                                    pipeline_Qt.producer_commit(producer_state_Qt)
-                                    producer_state_Qt.advance()
-
-                                # Q (for S)
-                                pipeline_Q.producer_acquire(producer_state_Q_LSE)
-                                load_Q(m_block, producer_state=producer_state_Q_LSE)
+                                # K & Q (for S)
+                                pipeline_Q.producer_acquire(
+                                    producer_state_Q_LSE, extra_tx_count=self.tma_copy_bytes["K"]
+                                )
+                                load_K(
+                                    tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q_LSE)
+                                )
+                                load_Q(first_m_block, producer_state=producer_state_Q_LSE)
                                 pipeline_Q.producer_commit(producer_state_Q_LSE)
 
                                 # LSE (fold: warp 14 loads it)
@@ -2989,7 +2948,7 @@ class FlashAttentionBackwardSm100:
                                     pipeline_LSE.producer_acquire(producer_state_Q_LSE)
                                     with cute.arch.elect_one():
                                         copy_stats(
-                                            gLSE[None, m_block],
+                                            gLSE[None, first_m_block],
                                             sLSE[None, producer_state_Q_LSE.index],
                                             mbar_ptr=pipeline_LSE.producer_get_barrier(
                                                 producer_state_Q_LSE
@@ -3000,13 +2959,18 @@ class FlashAttentionBackwardSm100:
                             if const_expr(should_load_dO):
                                 pipeline_dO.producer_acquire(
                                     producer_state_dO_dPsum,
-                                    extra_tx_count=self.tma_copy_bytes["dO"]
+                                    extra_tx_count=self.tma_copy_bytes["V"] + self.tma_copy_bytes["dO"]
                                     if const_expr(load_dOt is not None)
-                                    else 0,
+                                    else self.tma_copy_bytes["V"],
                                 )
-                                load_dO(m_block, producer_state=producer_state_dO_dPsum)
+                                load_V(
+                                    tma_bar_ptr=pipeline_dO.producer_get_barrier(
+                                        producer_state_dO_dPsum
+                                    )
+                                )
+                                load_dO(first_m_block, producer_state=producer_state_dO_dPsum)
                                 if const_expr(load_dOt is not None):
-                                    load_dOt(m_block, producer_state=producer_state_dO_dPsum)
+                                    load_dOt(first_m_block, producer_state=producer_state_dO_dPsum)
                                 pipeline_dO.producer_commit(producer_state_dO_dPsum)
 
                                 # dPsum (fold: warp 15 loads it)
@@ -3014,7 +2978,7 @@ class FlashAttentionBackwardSm100:
                                     pipeline_dPsum.producer_acquire(producer_state_dO_dPsum)
                                     with cute.arch.elect_one():
                                         copy_stats(
-                                            gdPsum[None, m_block],
+                                            gdPsum[None, first_m_block],
                                             sdPsum[None, producer_state_dO_dPsum.index],
                                             mbar_ptr=pipeline_dPsum.producer_get_barrier(
                                                 producer_state_dO_dPsum
@@ -3022,108 +2986,170 @@ class FlashAttentionBackwardSm100:
                                         )
                                 producer_state_dO_dPsum.advance()
 
-                        #### Tail ####
-                        if const_expr(should_load_Q):
-                            if const_expr(load_Qt is not None):
-                                pipeline_Qt.producer_acquire(producer_state_Qt)
-                                load_Qt(m_block_max - 1, producer_state=producer_state_Qt)
-                                pipeline_Qt.producer_commit(producer_state_Qt)
-                                producer_state_Qt.advance()
+                            if const_expr(self.use_2cta_instrs):
+                                pipeline_Kt.producer_acquire(producer_state_Kt)
+                                load_Kt(tma_bar_ptr=pipeline_Kt.producer_get_barrier(producer_state_Kt))
+                                pipeline_Kt.producer_commit(producer_state_Kt)
+                                producer_state_Kt.advance()
+                            #### Main Loop ####
+                            for m_block in cutlass.range(m_block_min + 1, m_block_max, unroll=1):
+                                if const_expr(should_load_Q):
+                                    if const_expr(load_Qt is not None):
+                                        pipeline_Qt.producer_acquire(producer_state_Qt)
+                                        load_Qt(m_block - 1, producer_state=producer_state_Qt)
+                                        pipeline_Qt.producer_commit(producer_state_Qt)
+                                        producer_state_Qt.advance()
 
-                            pipeline_Q.producer_tail(producer_state_Q_LSE.clone())
-                            if const_expr(not self.fold_LSE_dPsum):
-                                pipeline_LSE.producer_tail(producer_state_Q_LSE)
-                            if const_expr(load_Qt is not None):
-                                pipeline_Qt.producer_tail(producer_state_Qt)
-                        if const_expr(should_load_dO):
-                            pipeline_dO.producer_tail(producer_state_dO_dPsum.clone())
-                            if const_expr(not self.fold_LSE_dPsum):
-                                pipeline_dPsum.producer_tail(producer_state_dO_dPsum)
+                                    # Q (for S)
+                                    pipeline_Q.producer_acquire(producer_state_Q_LSE)
+                                    load_Q(m_block, producer_state=producer_state_Q_LSE)
+                                    pipeline_Q.producer_commit(producer_state_Q_LSE)
 
-            else:
-                assert blocksparse_tensors is not None
-                if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
-                    assert should_load_Q and should_load_dO
-                    assert load_dOt is not None and load_Qt is not None
-                    assert load_Kt is not None and pipeline_Qt is not None
-                    (
-                        producer_state_Q_Qt,
-                        producer_state_O_Ot,
-                        producer_state_LSE,
-                        producer_state_dPsum,
-                    ) = produce_block_sparse_q_loads_bwd_sm100_2cta_hdim192(
-                        blocksparse_tensors,
-                        batch_idx,
-                        head_idx,
-                        n_block_sparse,
-                        producer_state_Q_Qt,
-                        producer_state_O_Ot,
-                        producer_state_LSE,
-                        producer_state_dPsum,
-                        pipeline_Q,
-                        pipeline_LSE,
-                        pipeline_dO,
-                        pipeline_dPsum,
-                        pipeline_Qt,
-                        load_K,
-                        load_V,
-                        load_Q,
-                        load_dO,
-                        load_Qt,
-                        load_Kt,
-                        load_dOt,
-                        copy_stats,
-                        gLSE,
-                        sLSE,
-                        gdPsum,
-                        sdPsum,
-                        self.tma_copy_bytes["K"],
-                        self.tma_copy_bytes["V"],
-                        q_subtile_factor=self.q_subtile_factor,
-                        m_block_max=m_block_max,
-                    )
+                                    # LSE (fold: warp 14 loads it)
+                                    if const_expr(not self.fold_LSE_dPsum):
+                                        pipeline_LSE.producer_acquire(producer_state_Q_LSE)
+                                        with cute.arch.elect_one():
+                                            copy_stats(
+                                                gLSE[None, m_block],
+                                                sLSE[None, producer_state_Q_LSE.index],
+                                                mbar_ptr=pipeline_LSE.producer_get_barrier(
+                                                    producer_state_Q_LSE
+                                                ),
+                                            )
+                                    producer_state_Q_LSE.advance()
+
+                                if const_expr(should_load_dO):
+                                    pipeline_dO.producer_acquire(
+                                        producer_state_dO_dPsum,
+                                        extra_tx_count=self.tma_copy_bytes["dO"]
+                                        if const_expr(load_dOt is not None)
+                                        else 0,
+                                    )
+                                    load_dO(m_block, producer_state=producer_state_dO_dPsum)
+                                    if const_expr(load_dOt is not None):
+                                        load_dOt(m_block, producer_state=producer_state_dO_dPsum)
+                                    pipeline_dO.producer_commit(producer_state_dO_dPsum)
+
+                                    # dPsum (fold: warp 15 loads it)
+                                    if const_expr(not self.fold_LSE_dPsum):
+                                        pipeline_dPsum.producer_acquire(producer_state_dO_dPsum)
+                                        with cute.arch.elect_one():
+                                            copy_stats(
+                                                gdPsum[None, m_block],
+                                                sdPsum[None, producer_state_dO_dPsum.index],
+                                                mbar_ptr=pipeline_dPsum.producer_get_barrier(
+                                                    producer_state_dO_dPsum
+                                                ),
+                                            )
+                                    producer_state_dO_dPsum.advance()
+
+                            #### Tail ####
+                            if const_expr(should_load_Q):
+                                if const_expr(load_Qt is not None):
+                                    pipeline_Qt.producer_acquire(producer_state_Qt)
+                                    load_Qt(m_block_max - 1, producer_state=producer_state_Qt)
+                                    pipeline_Qt.producer_commit(producer_state_Qt)
+                                    producer_state_Qt.advance()
+
+                                if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                    pipeline_Q.producer_tail(producer_state_Q_LSE.clone())
+                                if const_expr(not self.fold_LSE_dPsum):
+                                    if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                        pipeline_LSE.producer_tail(producer_state_Q_LSE)
+                                if const_expr(load_Qt is not None):
+                                    if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                        pipeline_Qt.producer_tail(producer_state_Qt)
+                            if const_expr(should_load_dO):
+                                if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                    pipeline_dO.producer_tail(producer_state_dO_dPsum.clone())
+                                if const_expr(not self.fold_LSE_dPsum):
+                                    if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                                        pipeline_dPsum.producer_tail(producer_state_dO_dPsum)
+
                 else:
-                    (
-                        producer_state_Q_LSE,
-                        producer_state_dO_dPsum,
-                        producer_state_Qt,
-                        producer_state_Kt,
-                    ) = produce_block_sparse_q_loads_bwd_sm100_default(
-                        blocksparse_tensors,
-                        batch_idx,
-                        head_idx,
-                        n_block_sparse,
-                        producer_state_Q_LSE,
-                        producer_state_dO_dPsum,
-                        pipeline_Q,
-                        pipeline_LSE,
-                        pipeline_dO,
-                        pipeline_dPsum,
-                        load_K,
-                        load_V,
-                        load_Q,
-                        load_dO,
-                        copy_stats,
-                        gLSE,
-                        sLSE,
-                        gdPsum,
-                        sdPsum,
-                        self.tma_copy_bytes["K"],
-                        self.tma_copy_bytes["V"],
-                        should_load_Q,
-                        should_load_dO,
-                        q_subtile_factor=self.q_subtile_factor,
-                        m_block_max=m_block_max,
-                        use_2cta_instrs=self.use_2cta_instrs,
-                        producer_state_Qt=producer_state_Qt,
-                        producer_state_Kt=producer_state_Kt,
-                        pipeline_Qt=pipeline_Qt,
-                        pipeline_Kt=pipeline_Kt,
-                        load_Qt=load_Qt,
-                        load_Kt=load_Kt,
-                        load_dOt=load_dOt,
-                        tma_copy_bytes_dO=self.tma_copy_bytes["dO"],
-                    )
+                    assert blocksparse_tensors is not None
+                    if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
+                        assert should_load_Q and should_load_dO
+                        assert load_dOt is not None and load_Qt is not None
+                        assert load_Kt is not None and pipeline_Qt is not None
+                        (
+                            producer_state_Q_Qt,
+                            producer_state_O_Ot,
+                            producer_state_LSE,
+                            producer_state_dPsum,
+                        ) = produce_block_sparse_q_loads_bwd_sm100_2cta_hdim192(
+                            blocksparse_tensors,
+                            batch_idx,
+                            head_idx,
+                            n_block_sparse,
+                            producer_state_Q_Qt,
+                            producer_state_O_Ot,
+                            producer_state_LSE,
+                            producer_state_dPsum,
+                            pipeline_Q,
+                            pipeline_LSE,
+                            pipeline_dO,
+                            pipeline_dPsum,
+                            pipeline_Qt,
+                            load_K,
+                            load_V,
+                            load_Q,
+                            load_dO,
+                            load_Qt,
+                            load_Kt,
+                            load_dOt,
+                            copy_stats,
+                            gLSE,
+                            sLSE,
+                            gdPsum,
+                            sdPsum,
+                            self.tma_copy_bytes["K"],
+                            self.tma_copy_bytes["V"],
+                            q_subtile_factor=self.q_subtile_factor,
+                            m_block_max=m_block_max,
+                        )
+                    else:
+                        (
+                            producer_state_Q_LSE,
+                            producer_state_dO_dPsum,
+                            producer_state_Qt,
+                            producer_state_Kt,
+                        ) = produce_block_sparse_q_loads_bwd_sm100_default(
+                            blocksparse_tensors,
+                            batch_idx,
+                            head_idx,
+                            n_block_sparse,
+                            producer_state_Q_LSE,
+                            producer_state_dO_dPsum,
+                            pipeline_Q,
+                            pipeline_LSE,
+                            pipeline_dO,
+                            pipeline_dPsum,
+                            load_K,
+                            load_V,
+                            load_Q,
+                            load_dO,
+                            copy_stats,
+                            gLSE,
+                            sLSE,
+                            gdPsum,
+                            sdPsum,
+                            self.tma_copy_bytes["K"],
+                            self.tma_copy_bytes["V"],
+                            should_load_Q,
+                            should_load_dO,
+                            q_subtile_factor=self.q_subtile_factor,
+                            m_block_max=m_block_max,
+                            use_2cta_instrs=self.use_2cta_instrs,
+                            producer_state_Qt=producer_state_Qt,
+                            producer_state_Kt=producer_state_Kt,
+                            pipeline_Qt=pipeline_Qt,
+                            pipeline_Kt=pipeline_Kt,
+                            load_Qt=load_Qt,
+                            load_Kt=load_Kt,
+                            load_dOt=load_dOt,
+                            tma_copy_bytes_dO=self.tma_copy_bytes["dO"],
+                        )
             tile_scheduler.prefetch_next_work()
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
@@ -3342,338 +3368,276 @@ class FlashAttentionBackwardSm100:
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            _, kv_block, head_idx, _, batch_idx, _, m_block_min, m_block_max, process_tile = (
-                self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info)
-            )
-
-            if const_expr(self.use_block_sparsity):
-                block_iter_count = get_total_q_block_count_bwd(
-                    blocksparse_tensors,
-                    batch_idx,
-                    head_idx,
-                    kv_block // self.kv_subtile_factor,
-                    q_subtile_factor=self.q_subtile_factor,
-                    m_block_max=m_block_max,
+            num_sections = 2 if const_expr(self.two_section_causal_bwd) else 1
+            for section_idx in cutlass.range_constexpr(num_sections):
+                _, kv_block, head_idx, _, batch_idx, _, m_block_min, m_block_max, process_tile = (
+                    self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info, section_idx)
                 )
-                process_tile = block_iter_count > Int32(0)
-            else:
-                block_iter_count = m_block_max - m_block_min
-                if const_expr(self.head_loop):
-                    block_iter_count = block_iter_count * self.kv_group
 
-            if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
-                if is_leader_cta and process_tile:
-                    accumulate_dK = False
-                    accumulate_dV = False
+                if const_expr(self.use_block_sparsity):
+                    block_iter_count = get_total_q_block_count_bwd(
+                        blocksparse_tensors,
+                        batch_idx,
+                        head_idx,
+                        kv_block // self.kv_subtile_factor,
+                        q_subtile_factor=self.q_subtile_factor,
+                        m_block_max=m_block_max,
+                    )
+                    process_tile = block_iter_count > Int32(0)
+                else:
+                    block_iter_count = m_block_max - m_block_min
+                    if const_expr(self.head_loop):
+                        block_iter_count = block_iter_count * self.kv_group
 
-                    # -----------------------------------------------------------
-                    ###### MAIN LOOP
-                    # -----------------------------------------------------------
-                    # 1. S.T  = K    @ Q.T
-                    # 2. dP.T = V    @ dO.T
-                    # 3. dK   = dS.T @ Q
-                    # 4. dV   = P.T  @ dO
-                    # 5. dQ   = dS   @ K
+                if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
+                    if is_leader_cta and process_tile:
+                        accumulate_dK = False
+                        accumulate_dV = False
 
-                    main_loop_iters = block_iter_count
+                        # -----------------------------------------------------------
+                        ###### MAIN LOOP
+                        # -----------------------------------------------------------
+                        # 1. S.T  = K    @ Q.T
+                        # 2. dP.T = V    @ dO.T
+                        # 3. dK   = dS.T @ Q
+                        # 4. dV   = P.T  @ dO
+                        # 5. dQ   = dS   @ K
 
-                    # empty waits
-                    # pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
-                    # pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)
+                        main_loop_iters = block_iter_count
 
-                    for _ in cutlass.range(main_loop_iters, unroll=1):
-                        # 1) S.T = K @ Q.T
+                        # empty waits
+                        # pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
+                        # pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)
+
+                        for _ in cutlass.range(main_loop_iters, unroll=1):
+                            # 1) S.T = K @ Q.T
+                            pipeline_Q.consumer_wait(consumer_state_Q)
+                            pipeline_dQ.sync_object_empty.wait(
+                                0, producer_phase_acc
+                            )  # dQ tmem overlaps with S
+                            mma_qk_fn(B_idx=consumer_state_Q.index)
+                            pipeline_S_P.sync_object_full.arrive(
+                                0, pipeline_S_P.producer_mask, cta_group
+                            )
+                            pipeline_Q.consumer_release(consumer_state_Q)
+                            consumer_state_Q.advance()
+
+                            producer_phase_acc ^= 1
+
+                            # 2) dP.T = V @ dO.T
+                            pipeline_dO.consumer_wait(consumer_state_dO)
+                            pipeline_S_P.sync_object_empty.wait(
+                                0, producer_phase_acc
+                            )  # dP tmem overlaps with S
+                            mma_dov_fn(B_idx=consumer_state_dO.index)
+                            pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
+                            pipeline_dO.consumer_release(consumer_state_dO)
+                            consumer_state_dO.advance()
+
+                            # 3) dK = dS.T @ Q
+                            pipeline_Q.consumer_wait(consumer_state_Q)
+                            pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)  # dP -> dS
+                            mma_dsq_fn(B_idx=consumer_state_Q.index, zero_init=not accumulate_dK)
+                            pipeline_Q.consumer_release(consumer_state_Q)
+                            consumer_state_Q.advance()
+                            accumulate_dK = True
+
+                            # 4) dV = P.T @ dO
+                            # Note: if dS is written to tmem, P must be written to tmem
+                            pipeline_dO.consumer_wait(consumer_state_dO)
+                            mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not accumulate_dV)
+                            pipeline_dO.consumer_release(consumer_state_dO)
+                            consumer_state_dO.advance()
+                            accumulate_dV = True
+
+                            # 5) dQ = dS @ K
+                            pipeline_dS.consumer_wait(consumer_state_dS)
+                            cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                            mma_dsk_fn()
+                            pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
+                            pipeline_dS.consumer_release(consumer_state_dS)
+                            consumer_state_dS.advance()
+                            dS_cluster_phase ^= 1
+
+                        # signal to the epilogue that dV is ready
+                        pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
+                        pipeline_dKV.sync_object_full.arrive(0, pipeline_dKV.producer_mask, cta_group)
+                        # signal to the epilogue that dK is ready
+                        pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
+                        pipeline_dKV.sync_object_full.arrive(1, pipeline_dKV.producer_mask, cta_group)
+                        producer_phase_dKV ^= 1
+                elif const_expr(self.use_2cta_instrs):
+                    if is_leader_cta and process_tile:
+                        preserve_prior_section = False
+                        if const_expr(self.two_section_causal_bwd):
+                            if batch_idx == 1:
+                                first_section = SeqlenInfoCls(Int32(0))
+                                preserve_prior_section = work_tile.tile_idx[0] * self.cluster_tile_n < first_section.seqlen_k
+                            if batch_idx == 0 or not preserve_prior_section:
+                                pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
+                                pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
+                        accumulate_dK = preserve_prior_section
+                        # -----------------------------------------------------------
+                        ###### Prologue
+                        # -----------------------------------------------------------
+                        # 1. S  = Q0 @ K.T
+                        # 2. dP = V @ dOt.T
+                        # 3. dV = P @ dO
+
+                        # 1) S = K @ Q
                         pipeline_Q.consumer_wait(consumer_state_Q)
-                        pipeline_dQ.sync_object_empty.wait(
-                            0, producer_phase_acc
-                        )  # dQ tmem overlaps with S
+                        # S aliases dQ: the next section waits for the reducer handoff.
+                        if preserve_prior_section:
+                            pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
+                        pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
                         mma_qk_fn(B_idx=consumer_state_Q.index)
-                        pipeline_S_P.sync_object_full.arrive(
-                            0, pipeline_S_P.producer_mask, cta_group
-                        )
+                        pipeline_S_P.sync_object_full.arrive(0, pipeline_S_P.producer_mask, cta_group)
                         pipeline_Q.consumer_release(consumer_state_Q)
                         consumer_state_Q.advance()
 
-                        producer_phase_acc ^= 1
-
-                        # 2) dP.T = V @ dO.T
+                        # 2) dP = V @ dOt.T
                         pipeline_dO.consumer_wait(consumer_state_dO)
-                        pipeline_S_P.sync_object_empty.wait(
-                            0, producer_phase_acc
-                        )  # dP tmem overlaps with S
+                        pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)
                         mma_dov_fn(B_idx=consumer_state_dO.index)
                         pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
+
+                        # 3) dV = P.T @ dO
+                        producer_phase_acc ^= 1
+                        pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
+                        mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not preserve_prior_section)
                         pipeline_dO.consumer_release(consumer_state_dO)
                         consumer_state_dO.advance()
 
-                        # 3) dK = dS.T @ Q
-                        pipeline_Q.consumer_wait(consumer_state_Q)
-                        pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)  # dP -> dS
-                        mma_dsq_fn(B_idx=consumer_state_Q.index, zero_init=not accumulate_dK)
-                        pipeline_Q.consumer_release(consumer_state_Q)
-                        consumer_state_Q.advance()
-                        accumulate_dK = True
+                        pipeline_Kt.consumer_wait(consumer_state_Kt)
+                        # -----------------------------------------------------------
+                        ###### MAIN LOOP
+                        # -----------------------------------------------------------
+                        # 1. S.T  = K    @ Q.T
+                        # 2. dK   = dS.T @ Q
+                        # 3. dP.T = V    @ dO.T
+                        # 4. dQ   = dS   @ K
+                        # 5. dV   = P.T  @ dO
 
-                        # 4) dV = P.T @ dO
-                        # Note: if dS is written to tmem, P must be written to tmem
-                        pipeline_dO.consumer_wait(consumer_state_dO)
-                        mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not accumulate_dV)
-                        pipeline_dO.consumer_release(consumer_state_dO)
-                        consumer_state_dO.advance()
-                        accumulate_dV = True
-
-                        # 5) dQ = dS @ K
-                        pipeline_dS.consumer_wait(consumer_state_dS)
-                        cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
-                        mma_dsk_fn()
-                        pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
-                        pipeline_dS.consumer_release(consumer_state_dS)
-                        consumer_state_dS.advance()
-                        dS_cluster_phase ^= 1
-
-                    # signal to the epilogue that dV is ready
-                    pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
-                    pipeline_dKV.sync_object_full.arrive(0, pipeline_dKV.producer_mask, cta_group)
-                    # signal to the epilogue that dK is ready
-                    pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
-                    pipeline_dKV.sync_object_full.arrive(1, pipeline_dKV.producer_mask, cta_group)
-                    producer_phase_dKV ^= 1
-            elif const_expr(self.use_2cta_instrs):
-                if is_leader_cta and process_tile:
-                    accumulate_dK = False
-                    # -----------------------------------------------------------
-                    ###### Prologue
-                    # -----------------------------------------------------------
-                    # 1. S  = Q0 @ K.T
-                    # 2. dP = V @ dOt.T
-                    # 3. dV = P @ dO
-
-                    # 1) S = K @ Q
-                    pipeline_Q.consumer_wait(consumer_state_Q)
-                    pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
-                    mma_qk_fn(B_idx=consumer_state_Q.index)
-                    pipeline_S_P.sync_object_full.arrive(0, pipeline_S_P.producer_mask, cta_group)
-                    pipeline_Q.consumer_release(consumer_state_Q)
-                    consumer_state_Q.advance()
-
-                    # 2) dP = V @ dOt.T
-                    pipeline_dO.consumer_wait(consumer_state_dO)
-                    pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)
-                    mma_dov_fn(B_idx=consumer_state_dO.index)
-                    pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
-
-                    # 3) dV = P.T @ dO
-                    producer_phase_acc ^= 1
-                    pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
-                    mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=True)
-                    pipeline_dO.consumer_release(consumer_state_dO)
-                    consumer_state_dO.advance()
-
-                    pipeline_Kt.consumer_wait(consumer_state_Kt)
-                    # -----------------------------------------------------------
-                    ###### MAIN LOOP
-                    # -----------------------------------------------------------
-                    # 1. S.T  = K    @ Q.T
-                    # 2. dK   = dS.T @ Q
-                    # 3. dP.T = V    @ dO.T
-                    # 4. dQ   = dS   @ K
-                    # 5. dV   = P.T  @ dO
-
-                    main_loop_iters = (
-                        block_iter_count - 1
-                        if const_expr(self.use_block_sparsity)
-                        else m_block_max - m_block_min - 1
-                    )
-
-                    for _ in cutlass.range(main_loop_iters, unroll=1):
-                        # (1) S.T = K @ Q.T (next)
-                        pipeline_Q.consumer_wait(consumer_state_Q)
-                        pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
-                        mma_qk_fn(B_idx=consumer_state_Q.index)
-                        pipeline_S_P.sync_object_full.arrive(
-                            0, pipeline_S_P.producer_mask, cta_group
+                        main_loop_iters = (
+                            block_iter_count - 1
+                            if const_expr(self.use_block_sparsity)
+                            else m_block_max - m_block_min - 1
                         )
-                        pipeline_Q.consumer_release(consumer_state_Q)
-                        consumer_state_Q.advance()
 
+                        for _ in cutlass.range(main_loop_iters, unroll=1):
+                            # (1) S.T = K @ Q.T (next)
+                            pipeline_Q.consumer_wait(consumer_state_Q)
+                            pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
+                            mma_qk_fn(B_idx=consumer_state_Q.index)
+                            pipeline_S_P.sync_object_full.arrive(
+                                0, pipeline_S_P.producer_mask, cta_group
+                            )
+                            pipeline_Q.consumer_release(consumer_state_Q)
+                            consumer_state_Q.advance()
+
+                            # pipeline_dS.consumer_wait(consumer_state_dS)
+                            # (2) dK += dS.T @ Q (cur)
+                            pipeline_Qt.consumer_wait(consumer_state_Qt)
+                            pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)  # dP -> dS
+                            mma_dsq_fn(B_idx=consumer_state_Qt.index, zero_init=not accumulate_dK)
+                            accumulate_dK = True
+                            pipeline_Qt.consumer_release(consumer_state_Qt)
+                            consumer_state_Qt.advance()
+
+                            # (3) dP.T = V @ dO.T (next)
+                            pipeline_dO.consumer_wait(consumer_state_dO)
+                            mma_dov_fn(B_idx=consumer_state_dO.index)
+                            pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
+
+                            # (5) dQ = dS @ K (cur)
+                            pipeline_dS.consumer_wait(consumer_state_dS)
+                            cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                            mma_dsk_fn()
+                            pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
+                            pipeline_dS.consumer_release(consumer_state_dS)
+                            consumer_state_dS.advance()
+                            dS_cluster_phase ^= 1
+                            producer_phase_dQ ^= 1
+
+                            # (4) dV += P.T @ dO (next)
+                            producer_phase_acc ^= 1
+                            pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)  # S -> P
+                            mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=False)
+                            pipeline_dO.consumer_release(consumer_state_dO)
+                            consumer_state_dO.advance()
+
+                        if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                            pipeline_S_P.sync_object_full.arrive(0, pipeline_S_P.producer_mask, cta_group)
+
+                        emit_dkv = const_expr(not self.two_section_causal_bwd) or batch_idx == 1
+                        if emit_dkv:
+                            if const_expr(not self.two_section_causal_bwd):
+                                pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
+                            pipeline_dKV.sync_object_full.arrive(0, pipeline_dKV.producer_mask, cta_group)
+                            if const_expr(not self.two_section_causal_bwd):
+                                pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
+
+                        # -----------------------------------------------------------
+                        # Tail: Remaining dK and dQ
+                        # -----------------------------------------------------------
                         # pipeline_dS.consumer_wait(consumer_state_dS)
-                        # (2) dK += dS.T @ Q (cur)
+                        # dK += dS.T @ Q
                         pipeline_Qt.consumer_wait(consumer_state_Qt)
                         pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)  # dP -> dS
                         mma_dsq_fn(B_idx=consumer_state_Qt.index, zero_init=not accumulate_dK)
-                        accumulate_dK = True
                         pipeline_Qt.consumer_release(consumer_state_Qt)
                         consumer_state_Qt.advance()
+                        # signal to the epilogue that dK is ready
+                        if emit_dkv:
+                            pipeline_dKV.sync_object_full.arrive(1, pipeline_dKV.producer_mask, cta_group)
+                            producer_phase_dKV ^= 1
 
-                        # (3) dP.T = V @ dO.T (next)
-                        pipeline_dO.consumer_wait(consumer_state_dO)
-                        mma_dov_fn(B_idx=consumer_state_dO.index)
-                        pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
-
-                        # (5) dQ = dS @ K (cur)
+                        # dQ = dS @ K
                         pipeline_dS.consumer_wait(consumer_state_dS)
                         cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                        pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
                         mma_dsk_fn()
                         pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
                         pipeline_dS.consumer_release(consumer_state_dS)
+                        pipeline_Kt.consumer_release(consumer_state_Kt)
                         consumer_state_dS.advance()
+                        consumer_state_Kt.advance()
                         dS_cluster_phase ^= 1
                         producer_phase_dQ ^= 1
 
-                        # (4) dV += P.T @ dO (next)
-                        producer_phase_acc ^= 1
-                        pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)  # S -> P
-                        mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=False)
-                        pipeline_dO.consumer_release(consumer_state_dO)
-                        consumer_state_dO.advance()
+                        if const_expr(not self.two_section_causal_bwd or section_idx == num_sections - 1):
+                            producer_phase_acc ^= 1
+                else:
+                    if is_leader_cta and process_tile:
+                        accumulate_dK = False
+                        accumulate_dV = False
+                        # -----------------------------------------------------------
+                        ###### Prologue
+                        # -----------------------------------------------------------
+                        # 1. S.T  = K @ Q.T
+                        # 2. dP.T = V @ dO.T
+                        # 3. dV   = P.T @ dO   (split_P_dS: issued in the main loop, after QK_1)
 
-                    pipeline_S_P.sync_object_full.arrive(0, pipeline_S_P.producer_mask, cta_group)
-
-                    # signal to the epilogue that dV is ready
-                    pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
-                    pipeline_dKV.sync_object_full.arrive(0, pipeline_dKV.producer_mask, cta_group)
-                    pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
-
-                    # -----------------------------------------------------------
-                    # Tail: Remaining dK and dQ
-                    # -----------------------------------------------------------
-                    # pipeline_dS.consumer_wait(consumer_state_dS)
-                    # dK += dS.T @ Q
-                    pipeline_Qt.consumer_wait(consumer_state_Qt)
-                    pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)  # dP -> dS
-                    mma_dsq_fn(B_idx=consumer_state_Qt.index, zero_init=not accumulate_dK)
-                    pipeline_Qt.consumer_release(consumer_state_Qt)
-                    consumer_state_Qt.advance()
-                    # signal to the epilogue that dK is ready
-                    pipeline_dKV.sync_object_full.arrive(1, pipeline_dKV.producer_mask, cta_group)
-                    producer_phase_dKV ^= 1
-
-                    # dQ = dS @ K
-                    pipeline_dS.consumer_wait(consumer_state_dS)
-                    cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
-                    pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
-                    mma_dsk_fn()
-                    pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
-                    pipeline_dS.consumer_release(consumer_state_dS)
-                    pipeline_Kt.consumer_release(consumer_state_Kt)
-                    consumer_state_dS.advance()
-                    consumer_state_Kt.advance()
-                    dS_cluster_phase ^= 1
-                    producer_phase_dQ ^= 1
-
-                    producer_phase_acc ^= 1
-            else:
-                if is_leader_cta and process_tile:
-                    accumulate_dK = False
-                    accumulate_dV = False
-                    # -----------------------------------------------------------
-                    ###### Prologue
-                    # -----------------------------------------------------------
-                    # 1. S.T  = K @ Q.T
-                    # 2. dP.T = V @ dO.T
-                    # 3. dV   = P.T @ dO   (split_P_dS: issued in the main loop, after QK_1)
-
-                    # 1) S.T = K @ Q.T
-                    handle_Q = pipeline_Q_consumer.wait_and_advance()
-                    if const_expr(self.split_P_dS):
-                        pipeline_S_P.sync_object_empty.wait(0, producer_phase_S)
-                    else:
-                        pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
-                    if const_expr(self.fold_LSE_dPsum):
-                        pipeline_Lx.consumer_wait(consumer_state_Lx)
-                    mma_qk_fn(B_idx=handle_Q.index)
-                    if const_expr(self.fold_LSE_dPsum):
-                        mma_qkx_fn(B_idx=consumer_state_Lx.index)
-                        pipeline_Lx.consumer_release(consumer_state_Lx)
-                        consumer_state_Lx.advance()
-                    pipeline_S_P.sync_object_full.arrive(0, pipeline_S_P.producer_mask, cta_group)
-                    if const_expr(self.split_P_dS):
-                        producer_phase_S ^= 1
-
-                    # 2) dP.T = V @ dO.T
-                    pipeline_dO.consumer_wait(consumer_state_dO)
-                    pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)
-                    pipeline_dQ.sync_object_empty.wait(0, producer_phase_acc)
-                    if const_expr(self.fold_LSE_dPsum):
-                        pipeline_Dx.consumer_wait(consumer_state_Dx)
-                    mma_dov_fn(B_idx=consumer_state_dO.index)
-                    if const_expr(self.fold_LSE_dPsum):
-                        mma_dovx_fn(B_idx=consumer_state_Dx.index)
-                        pipeline_Dx.consumer_release(consumer_state_Dx)
-                        consumer_state_Dx.advance()
-                    pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
-
-                    producer_phase_acc ^= 1
-                    # 3) dV = P.T @ dO
-                    if const_expr(not self.split_P_dS):
-                        pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
-                        mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=True)
-                        pipeline_dO.consumer_release(consumer_state_dO)
-                        consumer_state_dO.advance()
-
-                    # -----------------------------------------------------------
-                    ###### MAIN LOOP
-                    # -----------------------------------------------------------
-                    # Per trip t (the CTA owns a KV tile, so S and dP come out transposed):
-                    # 1.  S.T  = K    @ Q.T    (tile t+1)
-                    # 1b. dV  += P.T  @ dO     (tile t; split_P_dS only -- otherwise at 5)
-                    # 2.  dK  += dS.T @ Q
-                    # 3.  dQ   = dS   @ K
-                    # 4.  dP.T = V    @ dO.T   (tile t+1)
-                    # 5.  dV  += P.T  @ dO     (tile t+1; aliased layout only)
-
-                    # For block sparsity, we use block_iter_count; for dense, use m_block range
-                    # MMA doesn't need actual m_block indices, just the iteration count
-                    main_loop_iters = (
-                        block_iter_count - 1
-                        if const_expr(self.use_block_sparsity)
-                        else m_block_max - m_block_min - 1
-                    )
-
-                    handle_Q_next = handle_Q
-                    for _ in cutlass.range(main_loop_iters, unroll=1):
-                        # (1) S.T = K @ Q.T
-                        handle_Q_next = pipeline_Q_consumer.wait_and_advance()
+                        # 1) S.T = K @ Q.T
+                        handle_Q = pipeline_Q_consumer.wait_and_advance()
                         if const_expr(self.split_P_dS):
-                            # S empty means "S_t loaded", not "P_t stored", so this QK
-                            # overlaps the softmax of tile t.
                             pipeline_S_P.sync_object_empty.wait(0, producer_phase_S)
+                        else:
+                            pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
                         if const_expr(self.fold_LSE_dPsum):
                             pipeline_Lx.consumer_wait(consumer_state_Lx)
-                        mma_qk_fn(B_idx=handle_Q_next.index)
+                        mma_qk_fn(B_idx=handle_Q.index)
                         if const_expr(self.fold_LSE_dPsum):
                             mma_qkx_fn(B_idx=consumer_state_Lx.index)
                             pipeline_Lx.consumer_release(consumer_state_Lx)
                             consumer_state_Lx.advance()
-                        pipeline_S_P.sync_object_full.arrive(
-                            0, pipeline_S_P.producer_mask, cta_group
-                        )
+                        pipeline_S_P.sync_object_full.arrive(0, pipeline_S_P.producer_mask, cta_group)
                         if const_expr(self.split_P_dS):
                             producer_phase_S ^= 1
-                            # (1b) dV += P_t.T @ dO_t, issued after QK_{t+1} so QK never
-                            # waits behind the P store.
-                            pipeline_P.consumer_wait(consumer_state_P)
-                            mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not accumulate_dV)
-                            accumulate_dV = True
-                            pipeline_P.consumer_release(consumer_state_P)
-                            consumer_state_P.advance()
-                            pipeline_dO.consumer_release(consumer_state_dO)
-                            consumer_state_dO.advance()
 
-                        # (2) dK += dS.T @ Q
-                        pipeline_dS.consumer_wait(consumer_state_dS)
-                        mma_dsq_fn(B_idx=handle_Q.index, zero_init=not accumulate_dK)
-                        accumulate_dK = True
-                        handle_Q.release()
-
-                        # (3) dQ = dS @ K
-                        mma_dsk_fn()
-                        pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
-                        pipeline_dS.consumer_release(consumer_state_dS)
-                        consumer_state_dS.advance()
-
-                        # (4) dP.T = V @ dO.T
+                        # 2) dP.T = V @ dO.T
                         pipeline_dO.consumer_wait(consumer_state_dO)
+                        pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)
                         pipeline_dQ.sync_object_empty.wait(0, producer_phase_acc)
                         if const_expr(self.fold_LSE_dPsum):
                             pipeline_Dx.consumer_wait(consumer_state_Dx)
@@ -3684,56 +3648,137 @@ class FlashAttentionBackwardSm100:
                             consumer_state_Dx.advance()
                         pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
 
-                        # (5) dV += P.T @ dO   (split_P_dS: done at (1b) of the next trip)
                         producer_phase_acc ^= 1
+                        # 3) dV = P.T @ dO
                         if const_expr(not self.split_P_dS):
                             pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
-                            mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=False)
+                            mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=True)
                             pipeline_dO.consumer_release(consumer_state_dO)
                             consumer_state_dO.advance()
 
-                        handle_Q = handle_Q_next
+                        # -----------------------------------------------------------
+                        ###### MAIN LOOP
+                        # -----------------------------------------------------------
+                        # Per trip t (the CTA owns a KV tile, so S and dP come out transposed):
+                        # 1.  S.T  = K    @ Q.T    (tile t+1)
+                        # 1b. dV  += P.T  @ dO     (tile t; split_P_dS only -- otherwise at 5)
+                        # 2.  dK  += dS.T @ Q
+                        # 3.  dQ   = dS   @ K
+                        # 4.  dP.T = V    @ dO.T   (tile t+1)
+                        # 5.  dV  += P.T  @ dO     (tile t+1; aliased layout only)
 
-                    if const_expr(self.split_P_dS):
-                        # the last tile's dV += P.T @ dO; there is no further QK to overlap
-                        pipeline_P.consumer_wait(consumer_state_P)
-                        mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not accumulate_dV)
-                        pipeline_P.consumer_release(consumer_state_P)
-                        consumer_state_P.advance()
-                        pipeline_dO.consumer_release(consumer_state_dO)
-                        consumer_state_dO.advance()
-                    else:
-                        pipeline_S_P.sync_object_full.arrive(
-                            0, pipeline_S_P.producer_mask, cta_group
+                        # For block sparsity, we use block_iter_count; for dense, use m_block range
+                        # MMA doesn't need actual m_block indices, just the iteration count
+                        main_loop_iters = (
+                            block_iter_count - 1
+                            if const_expr(self.use_block_sparsity)
+                            else m_block_max - m_block_min - 1
                         )
 
-                    # signal to the epilogue that dV is ready
-                    # pipeline_dKV.producer_acquire(producer_state_dKV)
-                    pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
-                    # pipeline_dKV.producer_commit(producer_state_dKV)
-                    pipeline_dKV.sync_object_full.arrive(0, pipeline_dKV.producer_mask, cta_group)
-                    # producer_state_dKV.advance()
-                    # pipeline_dKV.producer_acquire(producer_state_dKV)
-                    pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
+                        handle_Q_next = handle_Q
+                        for _ in cutlass.range(main_loop_iters, unroll=1):
+                            # (1) S.T = K @ Q.T
+                            handle_Q_next = pipeline_Q_consumer.wait_and_advance()
+                            if const_expr(self.split_P_dS):
+                                # S empty means "S_t loaded", not "P_t stored", so this QK
+                                # overlaps the softmax of tile t.
+                                pipeline_S_P.sync_object_empty.wait(0, producer_phase_S)
+                            if const_expr(self.fold_LSE_dPsum):
+                                pipeline_Lx.consumer_wait(consumer_state_Lx)
+                            mma_qk_fn(B_idx=handle_Q_next.index)
+                            if const_expr(self.fold_LSE_dPsum):
+                                mma_qkx_fn(B_idx=consumer_state_Lx.index)
+                                pipeline_Lx.consumer_release(consumer_state_Lx)
+                                consumer_state_Lx.advance()
+                            pipeline_S_P.sync_object_full.arrive(
+                                0, pipeline_S_P.producer_mask, cta_group
+                            )
+                            if const_expr(self.split_P_dS):
+                                producer_phase_S ^= 1
+                                # (1b) dV += P_t.T @ dO_t, issued after QK_{t+1} so QK never
+                                # waits behind the P store.
+                                pipeline_P.consumer_wait(consumer_state_P)
+                                mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not accumulate_dV)
+                                accumulate_dV = True
+                                pipeline_P.consumer_release(consumer_state_P)
+                                consumer_state_P.advance()
+                                pipeline_dO.consumer_release(consumer_state_dO)
+                                consumer_state_dO.advance()
 
-                    # -----------------------------------------------------------
-                    # Tail: Remaining dK and dQ
-                    # -----------------------------------------------------------
-                    # 1) dK += dS.T @ Q
-                    pipeline_dS.consumer_wait(consumer_state_dS)
-                    mma_dsq_fn(B_idx=handle_Q.index, zero_init=not accumulate_dK)
-                    # signal to the epilogue that dK is ready
-                    pipeline_dKV.sync_object_full.arrive(1, pipeline_dKV.producer_mask, cta_group)
-                    producer_phase_dKV ^= 1
+                            # (2) dK += dS.T @ Q
+                            pipeline_dS.consumer_wait(consumer_state_dS)
+                            mma_dsq_fn(B_idx=handle_Q.index, zero_init=not accumulate_dK)
+                            accumulate_dK = True
+                            handle_Q.release()
 
-                    # 2) dQ = dS @ K
-                    mma_dsk_fn()
-                    pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
-                    handle_Q.release()
-                    pipeline_dS.consumer_release(consumer_state_dS)
-                    consumer_state_dS.advance()
+                            # (3) dQ = dS @ K
+                            mma_dsk_fn()
+                            pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
+                            pipeline_dS.consumer_release(consumer_state_dS)
+                            consumer_state_dS.advance()
 
-                    producer_phase_acc ^= 1
+                            # (4) dP.T = V @ dO.T
+                            pipeline_dO.consumer_wait(consumer_state_dO)
+                            pipeline_dQ.sync_object_empty.wait(0, producer_phase_acc)
+                            if const_expr(self.fold_LSE_dPsum):
+                                pipeline_Dx.consumer_wait(consumer_state_Dx)
+                            mma_dov_fn(B_idx=consumer_state_dO.index)
+                            if const_expr(self.fold_LSE_dPsum):
+                                mma_dovx_fn(B_idx=consumer_state_Dx.index)
+                                pipeline_Dx.consumer_release(consumer_state_Dx)
+                                consumer_state_Dx.advance()
+                            pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
+
+                            # (5) dV += P.T @ dO   (split_P_dS: done at (1b) of the next trip)
+                            producer_phase_acc ^= 1
+                            if const_expr(not self.split_P_dS):
+                                pipeline_S_P.sync_object_empty.wait(0, producer_phase_acc)
+                                mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=False)
+                                pipeline_dO.consumer_release(consumer_state_dO)
+                                consumer_state_dO.advance()
+
+                            handle_Q = handle_Q_next
+
+                        if const_expr(self.split_P_dS):
+                            # the last tile's dV += P.T @ dO; there is no further QK to overlap
+                            pipeline_P.consumer_wait(consumer_state_P)
+                            mma_pdo_fn(B_idx=consumer_state_dO.index, zero_init=not accumulate_dV)
+                            pipeline_P.consumer_release(consumer_state_P)
+                            consumer_state_P.advance()
+                            pipeline_dO.consumer_release(consumer_state_dO)
+                            consumer_state_dO.advance()
+                        else:
+                            pipeline_S_P.sync_object_full.arrive(
+                                0, pipeline_S_P.producer_mask, cta_group
+                            )
+
+                        # signal to the epilogue that dV is ready
+                        # pipeline_dKV.producer_acquire(producer_state_dKV)
+                        pipeline_dKV.sync_object_empty.wait(0, producer_phase_dKV)
+                        # pipeline_dKV.producer_commit(producer_state_dKV)
+                        pipeline_dKV.sync_object_full.arrive(0, pipeline_dKV.producer_mask, cta_group)
+                        # producer_state_dKV.advance()
+                        # pipeline_dKV.producer_acquire(producer_state_dKV)
+                        pipeline_dKV.sync_object_empty.wait(1, producer_phase_dKV)
+
+                        # -----------------------------------------------------------
+                        # Tail: Remaining dK and dQ
+                        # -----------------------------------------------------------
+                        # 1) dK += dS.T @ Q
+                        pipeline_dS.consumer_wait(consumer_state_dS)
+                        mma_dsq_fn(B_idx=handle_Q.index, zero_init=not accumulate_dK)
+                        # signal to the epilogue that dK is ready
+                        pipeline_dKV.sync_object_full.arrive(1, pipeline_dKV.producer_mask, cta_group)
+                        producer_phase_dKV ^= 1
+
+                        # 2) dQ = dS @ K
+                        mma_dsk_fn()
+                        pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
+                        handle_Q.release()
+                        pipeline_dS.consumer_release(consumer_state_dS)
+                        consumer_state_dS.advance()
+
+                        producer_phase_acc ^= 1
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
         # Currently it hangs if we have this S_P.producer_tail, will need to understand why
@@ -3785,18 +3830,21 @@ class FlashAttentionBackwardSm100:
         return bwd_kv_head(head_idx, kv_group=self.kv_group, head_loop=self.head_loop)
 
     @cute.jit
-    def _work_tile(self, work_tile, cta_rank, SeqlenInfoCls, block_info):
+    def _work_tile(self, work_tile, cta_rank, SeqlenInfoCls, block_info, section_idx: cutlass.Constexpr[int] = 0):
         """Decode a scheduler work tile (NOTE [SM100 backward coordinate spaces]): the logical
         KV tile and this CTA's block of it, the scheduler and KV heads, the sequence, the
         m_block range and whether the tile has work at all (block sparsity refines that from
         its own block count)."""
         work_n, head_idx, batch_idx, _ = work_tile.tile_idx
+        if const_expr(self.two_section_causal_bwd):
+            batch_idx = Int32(section_idx)
         kv_block = work_kv_block(work_n, cta_rank, cta_group_size=self.cta_group_size)
         kv_head = self.kv_head_of(head_idx)
         seqlen = SeqlenInfoCls(batch_idx)
         m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, work_n)
         process_tile = (
-            const_expr(not self.is_local and not self.is_varlen_q) or m_block_min < m_block_max
+            m_block_min < m_block_max if const_expr(self.two_section_causal_bwd)
+            else const_expr(not self.is_local and not self.is_varlen_q) or m_block_min < m_block_max
         )
         return (
             work_n,
@@ -4312,189 +4360,199 @@ class FlashAttentionBackwardSm100:
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            (
-                work_n,
-                kv_block,
-                head_idx,
-                kv_head,
-                batch_idx,
-                seqlen,
-                m_block_min,
-                m_block_max,
-                process_tile,
-            ) = self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info)
-
-            recompute_fastdiv_mods_q = const_expr(
-                aux_data.tensors is not None and (seqlen.has_cu_seqlens_q or seqlen.has_seqused_q)
-            )
-            recompute_fastdiv_mods_k = const_expr(
-                aux_data.tensors is not None and (seqlen.has_cu_seqlens_k or seqlen.has_seqused_k)
-            )
-
-            if const_expr(fastdiv_mods is not None and fastdiv_mods[0] is not None):
-                seqlen_q_divmod, seqlen_k_divmod = fastdiv_mods
-                fastdiv_mods = (
-                    seqlen_q_divmod
-                    if not recompute_fastdiv_mods_q
-                    else FastDivmodDivisorV2(seqlen.seqlen_q),
-                    seqlen_k_divmod
-                    if not recompute_fastdiv_mods_k
-                    else FastDivmodDivisorV2(seqlen.seqlen_k),
-                )
-            mask = AttentionMaskCls(seqlen)
-            # TODO: condition mask_seqlen
-            mask_fn = partial(
-                mask.apply_mask_sm100_transposed,
-                tScS_t2r=tScS_t2r,
-                t0ScS_t2r=t0ScS_t2r,
-                n_block=work_n,
-                mask_seqlen=True,
-                mask_causal=self.is_causal,
-                mask_local=self.is_local,
-                mask_mod=self.mask_mod,
-                batch_idx=batch_idx,
-                head_idx=head_idx,
-                aux_data=aux_data,
-                fastdiv_mods=fastdiv_mods,
-            )
-
-            # prefetch_LSE = not self.is_causal
-            prefetch_LSE = False
-
-            curr_q_cnt = Int32(0)
-            curr_q_idx = None
-            curr_full_cnt = Int32(0)
-            curr_full_idx = None
-            loop_count = m_block_max - m_block_min
-            n_m_blocks = loop_count
-            if const_expr(self.head_loop):
-                loop_count = loop_count * self.kv_group
-            if const_expr(self.use_block_sparsity):
-                assert blocksparse_tensors is not None
+            num_sections = 2 if const_expr(self.two_section_causal_bwd) else 1
+            for section_idx in cutlass.range_constexpr(num_sections):
                 (
-                    curr_q_cnt,
-                    curr_q_idx,
-                    curr_full_cnt,
-                    curr_full_idx,
-                    loop_count,
-                ) = get_block_sparse_iteration_info_bwd(
-                    blocksparse_tensors,
-                    batch_idx,
+                    work_n,
+                    kv_block,
                     head_idx,
-                    kv_block // self.kv_subtile_factor,
-                    q_subtile_factor=self.q_subtile_factor,
-                    m_block_max=m_block_max,
-                )
-                process_tile = loop_count > Int32(0)
+                    kv_head,
+                    batch_idx,
+                    seqlen,
+                    m_block_min,
+                    m_block_max,
+                    process_tile,
+                ) = self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info, section_idx)
 
-            # Mainloop
-            # Block sparsity: iterate over sparse m_block count and derive actual m_block
-            # from Q_IDX/FULL_Q_IDX tensors. Dense: iterate m_block_min..m_block_max directly.
-            for iter_idx in cutlass.range(loop_count, unroll=1):
-                # trip -> (sub-group, m_block); head_q is the trip's scratch head, what score_mod /
-                # mask_mod / aux tensors index (the tile's head without the head loop)
-                g, m_block = bwd_fold_trip(
-                    iter_idx, n_m_blocks=n_m_blocks, head_loop=self.head_loop
+                recompute_fastdiv_mods_q = const_expr(
+                    aux_data.tensors is not None and (seqlen.has_cu_seqlens_q or seqlen.has_seqused_q)
                 )
-                m_block = m_block_min + m_block
-                head_q = bwd_scratch_head(
-                    head_idx, g, kv_group=self.kv_group, head_loop=self.head_loop
+                recompute_fastdiv_mods_k = const_expr(
+                    aux_data.tensors is not None and (seqlen.has_cu_seqlens_k or seqlen.has_seqused_k)
                 )
-                m_block_oob = False
-                is_full_block = False
+
+                if const_expr(fastdiv_mods is not None and fastdiv_mods[0] is not None):
+                    seqlen_q_divmod, seqlen_k_divmod = fastdiv_mods
+                    fastdiv_mods = (
+                        seqlen_q_divmod
+                        if not recompute_fastdiv_mods_q
+                        else FastDivmodDivisorV2(seqlen.seqlen_q),
+                        seqlen_k_divmod
+                        if not recompute_fastdiv_mods_k
+                        else FastDivmodDivisorV2(seqlen.seqlen_k),
+                    )
+                mask = AttentionMaskCls(seqlen)
+                # TODO: condition mask_seqlen
+                mask_fn = partial(
+                    mask.apply_mask_sm100_transposed,
+                    tScS_t2r=tScS_t2r,
+                    t0ScS_t2r=t0ScS_t2r,
+                    n_block=work_n,
+                    mask_seqlen=True,
+                    mask_causal=self.is_causal,
+                    mask_local=self.is_local,
+                    mask_mod=self.mask_mod,
+                    batch_idx=batch_idx,
+                    head_idx=head_idx,
+                    aux_data=aux_data,
+                    fastdiv_mods=fastdiv_mods,
+                )
+
+                # prefetch_LSE = not self.is_causal
+                prefetch_LSE = False
+
+                curr_q_cnt = Int32(0)
+                curr_q_idx = None
+                curr_full_cnt = Int32(0)
+                curr_full_idx = None
+                loop_count = m_block_max - m_block_min
+                n_m_blocks = loop_count
+                if const_expr(self.head_loop):
+                    loop_count = loop_count * self.kv_group
                 if const_expr(self.use_block_sparsity):
-                    m_block, is_full_block = get_m_block_from_iter_bwd(
-                        iter_idx,
+                    assert blocksparse_tensors is not None
+                    (
                         curr_q_cnt,
                         curr_q_idx,
                         curr_full_cnt,
                         curr_full_idx,
+                        loop_count,
+                    ) = get_block_sparse_iteration_info_bwd(
+                        blocksparse_tensors,
+                        batch_idx,
+                        head_idx,
+                        kv_block // self.kv_subtile_factor,
                         q_subtile_factor=self.q_subtile_factor,
                         m_block_max=m_block_max,
                     )
-                    m_block_oob = m_block >= m_block_max
-                # Prefetch 1 stage of LSE (fold: S already holds S - LSE / scale_log2)
-                if const_expr(not self.fold_LSE_dPsum):
-                    pipeline_LSE.consumer_wait(consumer_state_LSE)
-                tSrLSE_s2r = cute.make_rmem_tensor(tScS_t2r[None, 0, 0, 0].shape, Float32)
-                if const_expr(prefetch_LSE and not self.shuffle_LSE):
-                    cute.autovec_copy(tSsLSE[None, 0, 0, 0, consumer_state_LSE.index], tSrLSE_s2r)
+                    process_tile = loop_count > Int32(0)
 
-                if const_expr(self.split_P_dS):
-                    pipeline_S_P.consumer_wait(consumer_state_S)
-                else:
-                    pipeline_S_P.consumer_wait(consumer_state_S_P_dP)
-                # pipeline_S_P.sync_object_full.wait(0, consumer_phase_S_P_dP)
-                #### TMEM->RMEM (Load S from TMEM)
-                tSrS_t2r = cute.make_rmem_tensor(tScS_t2r.shape, Float32)
-                cute.copy(thr_copy_t2r, tStS_t2r, tSrS_t2r)
+                # Mainloop
+                # Block sparsity: iterate over sparse m_block count and derive actual m_block
+                # from Q_IDX/FULL_Q_IDX tensors. Dense: iterate m_block_min..m_block_max directly.
+                for iter_idx in cutlass.range(loop_count, unroll=1):
+                    # trip -> (sub-group, m_block); head_q is the trip's scratch head, what score_mod /
+                    # mask_mod / aux tensors index (the tile's head without the head loop)
+                    g, m_block = bwd_fold_trip(
+                        iter_idx, n_m_blocks=n_m_blocks, head_loop=self.head_loop
+                    )
+                    m_block = m_block_min + m_block
+                    head_q = bwd_scratch_head(
+                        head_idx, g, kv_group=self.kv_group, head_loop=self.head_loop
+                    )
+                    m_block_oob = False
+                    is_full_block = False
+                    if const_expr(self.use_block_sparsity):
+                        m_block, is_full_block = get_m_block_from_iter_bwd(
+                            iter_idx,
+                            curr_q_cnt,
+                            curr_q_idx,
+                            curr_full_cnt,
+                            curr_full_idx,
+                            q_subtile_factor=self.q_subtile_factor,
+                            m_block_max=m_block_max,
+                        )
+                        m_block_oob = m_block >= m_block_max
+                    # Prefetch 1 stage of LSE (fold: S already holds S - LSE / scale_log2)
+                    if const_expr(not self.fold_LSE_dPsum):
+                        pipeline_LSE.consumer_wait(consumer_state_LSE)
+                    tSrLSE_s2r = cute.make_rmem_tensor(tScS_t2r[None, 0, 0, 0].shape, Float32)
+                    if const_expr(prefetch_LSE and not self.shuffle_LSE):
+                        cute.autovec_copy(tSsLSE[None, 0, 0, 0, consumer_state_LSE.index], tSrLSE_s2r)
 
-                if const_expr(self.split_P_dS):
-                    # S is in registers: release it before the softmax so the MMA warp can
-                    # issue the next QK into the slot
-                    cute.arch.fence_view_async_tmem_load()
-                    cute.arch.sync_warp()
-                    with cute.arch.elect_one():
-                        pipeline_S_P.consumer_release(consumer_state_S)
-                    consumer_state_S.advance()
-                elif const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
-                    # Signal S tmem load completion using pipeline_S_P: dP overlaps S
-                    cute.arch.fence_view_async_tmem_load()
-                    with cute.arch.elect_one():
-                        pipeline_S_P.consumer_release(consumer_state_S_P_dP)
-                elif const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED):
-                    # Signal S tmem load completion using pipeline_dS: dQ overlaps S
-                    if iter_idx > 0:
+                    if const_expr(self.split_P_dS):
+                        pipeline_S_P.consumer_wait(consumer_state_S)
+                    else:
+                        pipeline_S_P.consumer_wait(consumer_state_S_P_dP)
+                    # pipeline_S_P.sync_object_full.wait(0, consumer_phase_S_P_dP)
+                    #### TMEM->RMEM (Load S from TMEM)
+                    tSrS_t2r = cute.make_rmem_tensor(tScS_t2r.shape, Float32)
+                    cute.copy(thr_copy_t2r, tStS_t2r, tSrS_t2r)
+
+                    if const_expr(self.split_P_dS):
+                        # S is in registers: release it before the softmax so the MMA warp can
+                        # issue the next QK into the slot
+                        cute.arch.fence_view_async_tmem_load()
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            pipeline_S_P.consumer_release(consumer_state_S)
+                        consumer_state_S.advance()
+                    elif const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
+                        # Signal S tmem load completion using pipeline_S_P: dP overlaps S
                         cute.arch.fence_view_async_tmem_load()
                         with cute.arch.elect_one():
-                            pipeline_dS.producer_commit(producer_state_dS)
-                        producer_state_dS.advance()
+                            pipeline_S_P.consumer_release(consumer_state_S_P_dP)
+                    elif const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED):
+                        # Signal S tmem load completion using pipeline_dS: dQ overlaps S
+                        if iter_idx > 0:
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                pipeline_dS.producer_commit(producer_state_dS)
+                            producer_state_dS.advance()
 
-                if const_expr(self.score_mod_bwd is not None):
-                    tSrS_pre = cute.make_fragment_like(tSrS_t2r)
-                    cute.autovec_copy(tSrS_t2r, tSrS_pre)
+                    if const_expr(self.score_mod_bwd is not None):
+                        tSrS_pre = cute.make_fragment_like(tSrS_t2r)
+                        cute.autovec_copy(tSrS_t2r, tSrS_pre)
 
-                if const_expr(self.score_mod is not None):
-                    # Apply score_mod FIRST -> matches forward
-                    self.apply_score_mod(
-                        tSrS_t2r,
-                        thr_copy_t2r,
-                        thr_mma_S,
-                        batch_idx,
-                        head_q,
-                        m_block,
-                        work_n,
-                        softmax_scale,
-                        seqlen,
-                        aux_data,
-                        fastdiv_mods,
-                        wg_split=(wg_idx, num_wg) if const_expr(self.acc_m64) else None,
-                    )
+                    if const_expr(self.score_mod is not None):
+                        # Apply score_mod FIRST -> matches forward
+                        self.apply_score_mod(
+                            tSrS_t2r,
+                            thr_copy_t2r,
+                            thr_mma_S,
+                            batch_idx,
+                            head_q,
+                            m_block,
+                            work_n,
+                            softmax_scale,
+                            seqlen,
+                            aux_data,
+                            fastdiv_mods,
+                            wg_split=(wg_idx, num_wg) if const_expr(self.acc_m64) else None,
+                        )
 
-                #### APPLY MASK (after score_mod, matching forward pass order)
-                check_m_boundary = (m_block + 1) * self.tile_m > seqlen.seqlen_q
-                if const_expr(
-                    self.is_causal
-                    and not self.is_local
-                    and self.mask_mod is None
-                    and not self.use_block_sparsity
-                    and (self.use_2cta_instrs or self.tile_hdim < 128)
-                ):
-                    # Dense causal: only the tiles that touch the diagonal or a sequence
-                    # boundary contain masked elements; skip the mask on the others. This
-                    # pays where the compute warps bound the iteration (2CTA, and the small
-                    # head dims); the 1CTA hdim 128 kernel measured 1.6% slower with it.
-                    # Tile rows are packed query rows (pack_factor per position), so compare
-                    # positions: the tile's first position vs the last KV row of the work tile.
-                    kv_end = (work_n + 1) * self.cluster_tile_n
-                    q_pos_min = (m_block * self.tile_m) // self.pack_factor
-                    q_rows_end = (m_block + 1) * self.tile_m
-                    need_mask = (
-                        (kv_end - 1 > q_pos_min + seqlen.seqlen_k - seqlen.seqlen_q)
-                        or (kv_end > seqlen.seqlen_k)
-                        or (q_rows_end > seqlen.seqlen_q * self.pack_factor)
-                    )
-                    if need_mask:
+                    #### APPLY MASK (after score_mod, matching forward pass order)
+                    check_m_boundary = (m_block + 1) * self.tile_m > seqlen.seqlen_q
+                    if const_expr(
+                        self.is_causal
+                        and not self.is_local
+                        and self.mask_mod is None
+                        and not self.use_block_sparsity
+                        and (self.use_2cta_instrs or self.tile_hdim < 128)
+                    ):
+                        # Dense causal: only the tiles that touch the diagonal or a sequence
+                        # boundary contain masked elements; skip the mask on the others. This
+                        # pays where the compute warps bound the iteration (2CTA, and the small
+                        # head dims); the 1CTA hdim 128 kernel measured 1.6% slower with it.
+                        # Tile rows are packed query rows (pack_factor per position), so compare
+                        # positions: the tile's first position vs the last KV row of the work tile.
+                        kv_end = (work_n + 1) * self.cluster_tile_n
+                        q_pos_min = (m_block * self.tile_m) // self.pack_factor
+                        q_rows_end = (m_block + 1) * self.tile_m
+                        need_mask = (
+                            (kv_end - 1 > q_pos_min + seqlen.seqlen_k - seqlen.seqlen_q)
+                            or (kv_end > seqlen.seqlen_k)
+                            or (q_rows_end > seqlen.seqlen_q * self.pack_factor)
+                        )
+                        if need_mask:
+                            mask_fn(
+                                tSrS_t2r,
+                                m_block=m_block,
+                                is_full_block=is_full_block,
+                                check_m_boundary=check_m_boundary,
+                                head_idx=head_q,
+                            )
+                    else:
                         mask_fn(
                             tSrS_t2r,
                             m_block=m_block,
@@ -4502,385 +4560,379 @@ class FlashAttentionBackwardSm100:
                             check_m_boundary=check_m_boundary,
                             head_idx=head_q,
                         )
-                else:
-                    mask_fn(
-                        tSrS_t2r,
-                        m_block=m_block,
-                        is_full_block=is_full_block,
-                        check_m_boundary=check_m_boundary,
-                        head_idx=head_q,
-                    )
-                num_stages = cute.size(tScS_t2r, mode=[1])
-                # ---------------------------------------------
-                #### P = exp(S - LSE)
-                # ---------------------------------------------
-                lane_idx = cute.arch.lane_idx()
-                if const_expr(not self.acc_m64):
-                    tSrP_r2t_f32 = cute.make_rmem_tensor(tScP_r2t.shape, Float32)  # 64
-                    tSrP_r2t = cute.recast_tensor(tSrP_r2t_f32, self.q_dtype)
-                for stage in cutlass.range_constexpr(num_stages):
-                    tSrS_cur = tSrS_t2r[None, stage, 0, 0]
-                    if const_expr(not self.fold_LSE_dPsum):
-                        tSsLSE_cur = tSsLSE[None, stage, 0, 0, consumer_state_LSE.index]
-                        if const_expr(not self.shuffle_LSE):
-                            if const_expr(stage > 0 or not prefetch_LSE):
-                                cute.autovec_copy(tSsLSE_cur, tSrLSE_s2r)
-                            tSrLSE = tSrLSE_s2r
-                        else:
-                            tSrLSE = tSsLSE_cur[lane_idx]
-                    for v in cutlass.range_constexpr(cute.size(tSrS_t2r, mode=[0]) // 2):
-                        if const_expr(self.fold_LSE_dPsum):
-                            tSrS_cur[2 * v], tSrS_cur[2 * v + 1] = cute.arch.mul_packed_f32x2(
-                                (tSrS_cur[2 * v], tSrS_cur[2 * v + 1]),
-                                (softmax_scale_log2, softmax_scale_log2),
-                            )
-                        else:
-                            if const_expr(not self.shuffle_LSE):
-                                lse_pair = (tSrLSE[2 * v], tSrLSE[2 * v + 1])
-                            else:
-                                lse_pair = (
-                                    utils.shuffle_sync(tSrLSE, offset=2 * v),
-                                    utils.shuffle_sync(tSrLSE, offset=2 * v + 1),
-                                )
-                            tSrS_cur[2 * v], tSrS_cur[2 * v + 1] = cute.arch.fma_packed_f32x2(
-                                ((tSrS_cur[2 * v], tSrS_cur[2 * v + 1])),
-                                (softmax_scale_log2, softmax_scale_log2),
-                                (-lse_pair[0], -lse_pair[1]),
-                            )
-                        tSrS_cur[2 * v] = cute.math.exp2(tSrS_cur[2 * v], fastmath=True)
-                        tSrS_cur[2 * v + 1] = cute.math.exp2(tSrS_cur[2 * v + 1], fastmath=True)
-                    if const_expr(self.acc_m64):
-                        # P^T goes to SMEM; S stays untouched in TMEM until the dS pipeline
-                        # releases it, so no cross-warp barrier is needed before the store.
-                        tSrP_cvt = cute.make_fragment_like(tSrS_cur, self.q_dtype)
-                        utils.cvt_f16(tSrS_cur, tSrP_cvt)
-                        cute.autovec_copy(tSrP_cvt, tRS_sP[None, 0, 0, 0])
-                    else:
-                        utils.cvt_f16(tSrS_cur, tSrP_r2t[None, stage, 0, 0])
-                        if const_expr(stage == 0):
-                            if const_expr(self.split_P_dS):
-                                # wait until the previous pdo UMMA has consumed the P slot
-                                pipeline_P.producer_acquire(producer_state_P)
-                            else:
-                                cute.arch.fence_view_async_tmem_load()
-                                # P overwrites S lanes another warp may still be loading, so
-                                # every warp must have loaded S before any stores P.
-                                self.compute_sync_barrier.arrive_and_wait()
-                        cute.copy(
-                            thr_copy_r2t,
-                            tSrP_r2t_f32[None, stage, None, None],
-                            tStP_r2t[None, stage, None, None],
-                        )
-
-                if const_expr(not self.acc_m64):
-                    cute.arch.fence_view_async_tmem_store()
-                # fold: P goes to TMEM and the LSE is not read, so this phase touched no SMEM
-                if const_expr(not self.fold_LSE_dPsum):
-                    cute.arch.fence_view_async_shared()
-                # The P (or S_P) and LSE mbarriers expect one arrival per compute warp
-                if const_expr(self.split_P_dS):
-                    cute.arch.sync_warp()
-                else:
-                    self.compute_sync_barrier.arrive_and_wait()
-                if const_expr(self.split_P_dS):
-                    with cute.arch.elect_one():
-                        pipeline_P.producer_commit(producer_state_P)
-                    producer_state_P.advance()
-                elif const_expr(self.cta_schedule != CtaSchedule.TWO_CTA_SERIAL):
-                    # Signal tmem store P completion with pipeline_S_P
-                    with cute.arch.elect_one():
-                        pipeline_S_P.consumer_release(consumer_state_S_P_dP)
-                        # pipeline_S_P.sync_object_empty.arrive(0, pipeline_S_P.consumer_mask)
-                # Normally we'd need syncwarp here since only 1 thread will signal in
-                # consumer_release, but we already have the barrier or sync_warp before this
-                if const_expr(not self.fold_LSE_dPsum):
-                    pipeline_LSE.consumer_release(consumer_state_LSE)
-                    consumer_state_LSE.advance()
-                # ---------------------------------------------
-                # dS.T = P.T * (dP.T - D)   (fold: dP already holds dP - D)
-                # ---------------------------------------------
-                if const_expr(not self.fold_LSE_dPsum):
-                    pipeline_dPsum.consumer_wait(consumer_state_dPsum)
-                pipeline_dP.consumer_wait(consumer_state_S_P_dP)
-                # pipeline_dP.sync_object_full.wait(0, consumer_phase_S_P_dP)
-                ### Now delayed to after loop
-                # consumer_state_S_P_dP.advance()
-                # consumer_phase_S_P_dP ^= 1
-
-                ##### dS.T = P.T * (dP.T - Psum)
-                for stage in cutlass.range_constexpr(num_stages):
-                    tdPrdP_t2r = cute.make_rmem_tensor(tScS_t2r[None, 0, None, None].shape, Float32)
-                    cute.copy(thr_copy_t2r, tdPtdP_t2r[None, stage, None, None], tdPrdP_t2r)
-                    cute.arch.fence_view_async_tmem_load()
-                    if const_expr(not self.split_P_dS):
-                        # dS overwrites dP with the same cross-warp lane sharing as P over S
-                        self.compute_sync_barrier.arrive_and_wait()
-                    tdPrdP_cur = tdPrdP_t2r[None, 0, 0]
-                    tSrS_cur = tSrS_t2r[None, stage, 0, 0]
-                    if const_expr(not self.fold_LSE_dPsum):
-                        tSsdPsum_cur = tSsdPsum[None, stage, 0, 0, consumer_state_dPsum.index]
-                        if const_expr(not self.shuffle_dPsum):
-                            tSrdPsum = cute.make_fragment_like(tSsdPsum_cur, Float32)
-                            cute.autovec_copy(tSsdPsum_cur, tSrdPsum)
-                        else:
-                            tSrdPsum = tSsdPsum_cur[lane_idx]
-                    for v in cutlass.range_constexpr(cute.size(tdPrdP_t2r, mode=[0]) // 2):
+                    num_stages = cute.size(tScS_t2r, mode=[1])
+                    # ---------------------------------------------
+                    #### P = exp(S - LSE)
+                    # ---------------------------------------------
+                    lane_idx = cute.arch.lane_idx()
+                    if const_expr(not self.acc_m64):
+                        tSrP_r2t_f32 = cute.make_rmem_tensor(tScP_r2t.shape, Float32)  # 64
+                        tSrP_r2t = cute.recast_tensor(tSrP_r2t_f32, self.q_dtype)
+                    for stage in cutlass.range_constexpr(num_stages):
+                        tSrS_cur = tSrS_t2r[None, stage, 0, 0]
                         if const_expr(not self.fold_LSE_dPsum):
-                            if const_expr(not self.shuffle_dPsum):
-                                dPsum_pair = (tSrdPsum[2 * v], tSrdPsum[2 * v + 1])
+                            tSsLSE_cur = tSsLSE[None, stage, 0, 0, consumer_state_LSE.index]
+                            if const_expr(not self.shuffle_LSE):
+                                if const_expr(stage > 0 or not prefetch_LSE):
+                                    cute.autovec_copy(tSsLSE_cur, tSrLSE_s2r)
+                                tSrLSE = tSrLSE_s2r
                             else:
-                                dPsum_pair = (
-                                    utils.shuffle_sync(tSrdPsum, offset=2 * v),
-                                    utils.shuffle_sync(tSrdPsum, offset=2 * v + 1),
+                                tSrLSE = tSsLSE_cur[lane_idx]
+                        for v in cutlass.range_constexpr(cute.size(tSrS_t2r, mode=[0]) // 2):
+                            if const_expr(self.fold_LSE_dPsum):
+                                tSrS_cur[2 * v], tSrS_cur[2 * v + 1] = cute.arch.mul_packed_f32x2(
+                                    (tSrS_cur[2 * v], tSrS_cur[2 * v + 1]),
+                                    (softmax_scale_log2, softmax_scale_log2),
                                 )
-                            tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.sub_packed_f32x2(
-                                (tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1]), dPsum_pair
-                            )
-                        tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.mul_packed_f32x2(
-                            (tSrS_cur[2 * v], tSrS_cur[2 * v + 1]),
-                            (tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1]),
-                        )
-
-                    if const_expr(self.score_mod_bwd is not None):
-                        tSrS_pre_cur = tSrS_pre[None, stage, 0, 0]
-                        tScS_bwd = self._cluster_S_coords(thr_mma_S, work_n, m_block)
-                        tScS_idx_bwd = thr_copy_t2r.partition_D(tScS_bwd)
+                            else:
+                                if const_expr(not self.shuffle_LSE):
+                                    lse_pair = (tSrLSE[2 * v], tSrLSE[2 * v + 1])
+                                else:
+                                    lse_pair = (
+                                        utils.shuffle_sync(tSrLSE, offset=2 * v),
+                                        utils.shuffle_sync(tSrLSE, offset=2 * v + 1),
+                                    )
+                                tSrS_cur[2 * v], tSrS_cur[2 * v + 1] = cute.arch.fma_packed_f32x2(
+                                    ((tSrS_cur[2 * v], tSrS_cur[2 * v + 1])),
+                                    (softmax_scale_log2, softmax_scale_log2),
+                                    (-lse_pair[0], -lse_pair[1]),
+                                )
+                            tSrS_cur[2 * v] = cute.math.exp2(tSrS_cur[2 * v], fastmath=True)
+                            tSrS_cur[2 * v + 1] = cute.math.exp2(tSrS_cur[2 * v + 1], fastmath=True)
                         if const_expr(self.acc_m64):
-                            tScS_idx_bwd = self.split_wg(tScS_idx_bwd, wg_idx, num_wg)
-                        tScS_idx_cur = tScS_idx_bwd[None, stage, 0, 0]
-                        self.apply_score_mod_bwd(
-                            tdPrdP_cur,
-                            tSrS_pre_cur,
-                            tScS_idx_cur,
-                            batch_idx,
-                            head_q,
-                            softmax_scale,
-                            seqlen,
-                            aux_data,
-                            fastdiv_mods,
-                        )
-                        # Zero out OOB positions (kv_idx >= seqlen_k) after score_mod_bwd
-                        for i in cutlass.range(cute.size(tdPrdP_cur), unroll_full=True):
-                            kv_idx = tScS_idx_cur[i][0]
-                            tdPrdP_cur[i] = 0.0 if kv_idx >= seqlen.seqlen_k else tdPrdP_cur[i]
+                            # P^T goes to SMEM; S stays untouched in TMEM until the dS pipeline
+                            # releases it, so no cross-warp barrier is needed before the store.
+                            tSrP_cvt = cute.make_fragment_like(tSrS_cur, self.q_dtype)
+                            utils.cvt_f16(tSrS_cur, tSrP_cvt)
+                            cute.autovec_copy(tSrP_cvt, tRS_sP[None, 0, 0, 0])
+                        else:
+                            utils.cvt_f16(tSrS_cur, tSrP_r2t[None, stage, 0, 0])
+                            if const_expr(stage == 0):
+                                if const_expr(self.split_P_dS):
+                                    # wait until the previous pdo UMMA has consumed the P slot
+                                    pipeline_P.producer_acquire(producer_state_P)
+                                else:
+                                    cute.arch.fence_view_async_tmem_load()
+                                    # P overwrites S lanes another warp may still be loading, so
+                                    # every warp must have loaded S before any stores P.
+                                    self.compute_sync_barrier.arrive_and_wait()
+                            cute.copy(
+                                thr_copy_r2t,
+                                tSrP_r2t_f32[None, stage, None, None],
+                                tStP_r2t[None, stage, None, None],
+                            )
 
-                    tdPrdS_cvt = cute.make_fragment_like(tdPrdP_cur, self.ds_dtype)
-                    utils.cvt_f16(tdPrdP_cur, tdPrdS_cvt)
-                    if const_expr(stage == 0):
-                        pipeline_dS.producer_acquire(producer_state_dS)
-                        if const_expr(self.use_2cta_instrs and not self.acc_m64):
-                            tdPrdS_xchg = cute.make_fragment_like(tdPrdS_cvt, self.ds_dtype)
-
-                    if const_expr(self.acc_m64):
-                        # dS^T for the dK MMA: this CTA's rows, both Q-column halves; the half
-                        # the peer needs for its dQ MMA is exchanged straight from here.
-                        cute.autovec_copy(tdPrdS_cvt, tRS_sdS_dK[None, 0, 0, 0])
-                        # dS for this CTA's own dQ MMA: the Q-column half it owns.
-                        if q_half == cta_rank_in_cluster:
-                            cute.autovec_copy(tdPrdS_cvt, tRS_sdS[None, 0, 0, 0])
+                    if const_expr(not self.acc_m64):
+                        cute.arch.fence_view_async_tmem_store()
+                    # fold: P goes to TMEM and the LSE is not read, so this phase touched no SMEM
+                    if const_expr(not self.fold_LSE_dPsum):
+                        cute.arch.fence_view_async_shared()
+                    # The P (or S_P) and LSE mbarriers expect one arrival per compute warp
+                    if const_expr(self.split_P_dS):
+                        cute.arch.sync_warp()
                     else:
-                        # RMEM->TMEM: always write to TMEM for MMA
-                        if const_expr(not self.use_smem_dS_for_mma_dK or self.use_2cta_instrs):
-                            tdPrdS_r2t_f32 = cute.recast_tensor(tdPrdS_cvt, Float32)
-                            cute.copy(thr_copy_r2t, tdPrdS_r2t_f32, tdPtdS_r2t[None, stage, 0, 0])
+                        self.compute_sync_barrier.arrive_and_wait()
+                    if const_expr(self.split_P_dS):
+                        with cute.arch.elect_one():
+                            pipeline_P.producer_commit(producer_state_P)
+                        producer_state_P.advance()
+                    elif const_expr(self.cta_schedule != CtaSchedule.TWO_CTA_SERIAL):
+                        # Signal tmem store P completion with pipeline_S_P
+                        with cute.arch.elect_one():
+                            pipeline_S_P.consumer_release(consumer_state_S_P_dP)
+                            # pipeline_S_P.sync_object_empty.arrive(0, pipeline_S_P.consumer_mask)
+                    # Normally we'd need syncwarp here since only 1 thread will signal in
+                    # consumer_release, but we already have the barrier or sync_warp before this
+                    if const_expr(not self.fold_LSE_dPsum):
+                        pipeline_LSE.consumer_release(consumer_state_LSE)
+                        consumer_state_LSE.advance()
+                    # ---------------------------------------------
+                    # dS.T = P.T * (dP.T - D)   (fold: dP already holds dP - D)
+                    # ---------------------------------------------
+                    if const_expr(not self.fold_LSE_dPsum):
+                        pipeline_dPsum.consumer_wait(consumer_state_dPsum)
+                    pipeline_dP.consumer_wait(consumer_state_S_P_dP)
+                    # pipeline_dP.sync_object_full.wait(0, consumer_phase_S_P_dP)
+                    ### Now delayed to after loop
+                    # consumer_state_S_P_dP.advance()
+                    # consumer_phase_S_P_dP ^= 1
 
-                        # RMEM->SMEM: For 2-CTA, keep exchange stage in registers, write
-                        # non-exchange to sdS
-                        if const_expr(self.use_2cta_instrs):
-                            if exchange_stage == stage:
-                                cute.autovec_copy(tdPrdS_cvt, tdPrdS_xchg)
+                    ##### dS.T = P.T * (dP.T - Psum)
+                    for stage in cutlass.range_constexpr(num_stages):
+                        tdPrdP_t2r = cute.make_rmem_tensor(tScS_t2r[None, 0, None, None].shape, Float32)
+                        cute.copy(thr_copy_t2r, tdPtdP_t2r[None, stage, None, None], tdPrdP_t2r)
+                        cute.arch.fence_view_async_tmem_load()
+                        if const_expr(not self.split_P_dS):
+                            # dS overwrites dP with the same cross-warp lane sharing as P over S
+                            self.compute_sync_barrier.arrive_and_wait()
+                        tdPrdP_cur = tdPrdP_t2r[None, 0, 0]
+                        tSrS_cur = tSrS_t2r[None, stage, 0, 0]
+                        if const_expr(not self.fold_LSE_dPsum):
+                            tSsdPsum_cur = tSsdPsum[None, stage, 0, 0, consumer_state_dPsum.index]
+                            if const_expr(not self.shuffle_dPsum):
+                                tSrdPsum = cute.make_fragment_like(tSsdPsum_cur, Float32)
+                                cute.autovec_copy(tSsdPsum_cur, tSrdPsum)
+                            else:
+                                tSrdPsum = tSsdPsum_cur[lane_idx]
+                        for v in cutlass.range_constexpr(cute.size(tdPrdP_t2r, mode=[0]) // 2):
+                            if const_expr(not self.fold_LSE_dPsum):
+                                if const_expr(not self.shuffle_dPsum):
+                                    dPsum_pair = (tSrdPsum[2 * v], tSrdPsum[2 * v + 1])
+                                else:
+                                    dPsum_pair = (
+                                        utils.shuffle_sync(tSrdPsum, offset=2 * v),
+                                        utils.shuffle_sync(tSrdPsum, offset=2 * v + 1),
+                                    )
+                                tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.sub_packed_f32x2(
+                                    (tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1]), dPsum_pair
+                                )
+                            tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.mul_packed_f32x2(
+                                (tSrS_cur[2 * v], tSrS_cur[2 * v + 1]),
+                                (tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1]),
+                            )
+
+                        if const_expr(self.score_mod_bwd is not None):
+                            tSrS_pre_cur = tSrS_pre[None, stage, 0, 0]
+                            tScS_bwd = self._cluster_S_coords(thr_mma_S, work_n, m_block)
+                            tScS_idx_bwd = thr_copy_t2r.partition_D(tScS_bwd)
+                            if const_expr(self.acc_m64):
+                                tScS_idx_bwd = self.split_wg(tScS_idx_bwd, wg_idx, num_wg)
+                            tScS_idx_cur = tScS_idx_bwd[None, stage, 0, 0]
+                            self.apply_score_mod_bwd(
+                                tdPrdP_cur,
+                                tSrS_pre_cur,
+                                tScS_idx_cur,
+                                batch_idx,
+                                head_q,
+                                softmax_scale,
+                                seqlen,
+                                aux_data,
+                                fastdiv_mods,
+                            )
+                            # Zero out OOB positions (kv_idx >= seqlen_k) after score_mod_bwd
+                            for i in cutlass.range(cute.size(tdPrdP_cur), unroll_full=True):
+                                kv_idx = tScS_idx_cur[i][0]
+                                tdPrdP_cur[i] = 0.0 if kv_idx >= seqlen.seqlen_k else tdPrdP_cur[i]
+
+                        tdPrdS_cvt = cute.make_fragment_like(tdPrdP_cur, self.ds_dtype)
+                        utils.cvt_f16(tdPrdP_cur, tdPrdS_cvt)
+                        if const_expr(stage == 0):
+                            pipeline_dS.producer_acquire(producer_state_dS)
+                            if const_expr(self.use_2cta_instrs and not self.acc_m64):
+                                tdPrdS_xchg = cute.make_fragment_like(tdPrdS_cvt, self.ds_dtype)
+
+                        if const_expr(self.acc_m64):
+                            # dS^T for the dK MMA: this CTA's rows, both Q-column halves; the half
+                            # the peer needs for its dQ MMA is exchanged straight from here.
+                            cute.autovec_copy(tdPrdS_cvt, tRS_sdS_dK[None, 0, 0, 0])
+                            # dS for this CTA's own dQ MMA: the Q-column half it owns.
+                            if q_half == cta_rank_in_cluster:
+                                cute.autovec_copy(tdPrdS_cvt, tRS_sdS[None, 0, 0, 0])
+                        else:
+                            # RMEM->TMEM: always write to TMEM for MMA
+                            if const_expr(not self.use_smem_dS_for_mma_dK or self.use_2cta_instrs):
+                                tdPrdS_r2t_f32 = cute.recast_tensor(tdPrdS_cvt, Float32)
+                                cute.copy(thr_copy_r2t, tdPrdS_r2t_f32, tdPtdS_r2t[None, stage, 0, 0])
+
+                            # RMEM->SMEM: For 2-CTA, keep exchange stage in registers, write
+                            # non-exchange to sdS
+                            if const_expr(self.use_2cta_instrs):
+                                if exchange_stage == stage:
+                                    cute.autovec_copy(tdPrdS_cvt, tdPrdS_xchg)
+                                else:
+                                    cute.autovec_copy(tdPrdS_cvt, tRS_sdS[None, stage])
                             else:
                                 cute.autovec_copy(tdPrdS_cvt, tRS_sdS[None, stage])
-                        else:
-                            cute.autovec_copy(tdPrdS_cvt, tRS_sdS[None, stage])
 
-                if const_expr(self.acc_m64):
-                    # dS^T is in SMEM: make this warp's stores visible to the async proxy before
-                    # the per-warp arrival the MMA warp waits on.
+                    if const_expr(self.acc_m64):
+                        # dS^T is in SMEM: make this warp's stores visible to the async proxy before
+                        # the per-warp arrival the MMA warp waits on.
+                        cute.arch.fence_view_async_shared()
+                    elif const_expr(not self.use_smem_dS_for_mma_dK):
+                        cute.arch.fence_view_async_tmem_store()
+
+                    if const_expr(self.use_2cta_instrs):
+                        # use pipeline_dP to signal the dS store (TMEM, or SMEM with acc_m64)
+                        with cute.arch.elect_one():
+                            pipeline_dP.consumer_release(consumer_state_S_P_dP)
+                    consumer_state_S_P_dP.advance()
+
+                    # After the loop: copy exchange registers to sdS_xchg buffer
+                    if const_expr(sdS_xchg is not None):
+                        # sdS_xchg aliases sdQaccum: wait until the dQ reduce has read it
+                        if const_expr(dQaccum_empty_mbar_ptr is not None):
+                            cute.arch.mbarrier_wait(
+                                dQaccum_empty_mbar_ptr, phase=producer_state_dS.phase
+                            )
+                        cute.autovec_copy(tdPrdS_xchg, tRS_sdS_xchg[None, 0])
+
                     cute.arch.fence_view_async_shared()
-                elif const_expr(not self.use_smem_dS_for_mma_dK):
-                    cute.arch.fence_view_async_tmem_store()
-
-                if const_expr(self.use_2cta_instrs):
-                    # use pipeline_dP to signal the dS store (TMEM, or SMEM with acc_m64)
-                    with cute.arch.elect_one():
-                        pipeline_dP.consumer_release(consumer_state_S_P_dP)
-                consumer_state_S_P_dP.advance()
-
-                # After the loop: copy exchange registers to sdS_xchg buffer
-                if const_expr(sdS_xchg is not None):
-                    # sdS_xchg aliases sdQaccum: wait until the dQ reduce has read it
-                    if const_expr(dQaccum_empty_mbar_ptr is not None):
-                        cute.arch.mbarrier_wait(
-                            dQaccum_empty_mbar_ptr, phase=producer_state_dS.phase
-                        )
-                    cute.autovec_copy(tdPrdS_xchg, tRS_sdS_xchg[None, 0])
-
-                cute.arch.fence_view_async_shared()
-                # The dS and dPsum mbarriers expect one arrival per compute warp
-                if const_expr(self.split_P_dS):
-                    cute.arch.sync_warp()
-                else:
-                    self.compute_sync_barrier.arrive_and_wait()
-                # Normally we'd need syncwarp here since only 1 thread will signal in
-                # consumer_release, but we already have the barrier or sync_warp before this
-                if const_expr(not self.fold_LSE_dPsum):
-                    pipeline_dPsum.consumer_release(consumer_state_dPsum)
-                    consumer_state_dPsum.advance()
-                # pipelined 2CTA schedule: pipeline_dS also signals S tmem load completion so is deferred
-                if const_expr(self.cta_schedule != CtaSchedule.TWO_CTA_PIPELINED):
-                    with cute.arch.elect_one():
-                        pipeline_dS.producer_commit(producer_state_dS)
-                    producer_state_dS.advance()
-
-                # 2-CTA: DSMEM copy of the exchanged dS half to the peer's sdS buffer
-                if const_expr(self.use_2cta_instrs):
-                    stage_copy_bytes = const_expr(self.tma_copy_bytes["dS"] // 2)
-                    stage_copy_elems = const_expr(stage_copy_bytes // (self.ds_dtype.width // 8))
-                    if tidx == 0:
-                        smem_src_ptr = sdS_xchg_src.iterator
-                        # Destination is peer's sdS at our CTA's offset (exchange_stage position)
-                        smem_dst_ptr = sdS.iterator + cta_rank_in_cluster * stage_copy_elems
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            dS_cluster_full_mbar_ptr,
-                            stage_copy_bytes,
-                            peer_cta_rank_in_cluster=peer_cta_rank_in_cluster,
-                        )
-                        copy_utils.cpasync_bulk_s2cluster(
-                            smem_src_ptr,
-                            smem_dst_ptr,
-                            dS_cluster_full_mbar_ptr,
-                            stage_copy_bytes,
-                            peer_cta_rank_in_cluster=peer_cta_rank_in_cluster,
-                        )
-
-            # Final signal for dS smem store completion
-            if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED):
-                if process_tile:
-                    with cute.arch.elect_one():
-                        pipeline_dS.producer_commit(producer_state_dS)
-                    producer_state_dS.advance()
-
-            # Epilogue
-            # Run epilogue if we processed any m_blocks for this n_block
-            if process_tile:
-                if const_expr(not self.use_tma_store):
-                    consumer_state_dKV = self.epilogue_dKV(
-                        dp_idx,
-                        warp_idx,
-                        batch_idx,
-                        head_idx,
-                        work_n,
-                        kv_block,
-                        seqlen,
-                        thr_mma_dV,
-                        thr_mma_dK,
-                        tdVtdV,
-                        tdKtdK,
-                        mdV,
-                        mdK,
-                        pipeline_dKV,
-                        consumer_state_dKV,
-                        softmax_scale,
-                    )
-                else:
-                    thr_copy_r2s_dKV = tiled_copy_r2s_dKV.get_slice(dp_idx)
-                    #### STORE dV
-                    consumer_state_dKV = self.epilogue_dK_or_dV_tma(
-                        dp_idx,
-                        batch_idx,
-                        head_idx,
-                        kv_head,
-                        kv_block,
-                        seqlen,
-                        thr_mma_dV,
-                        tdVtdV,
-                        mdV_tma_tensor,
-                        sdV,
-                        tma_atom_dV,
-                        thr_copy_r2s_dKV,
-                        pipeline_dKV,
-                        consumer_state_dKV,
-                        None,  # Don't scale
-                        int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
-                        mdV_semaphore,
-                        "V",
-                    )
-                    #### STORE dK
-                    consumer_state_dKV = self.epilogue_dK_or_dV_tma(
-                        dp_idx,
-                        batch_idx,
-                        head_idx,
-                        kv_head,
-                        kv_block,
-                        seqlen,
-                        thr_mma_dK,
-                        tdKtdK,
-                        mdK_tma_tensor,
-                        sdK,
-                        tma_atom_dK,
-                        thr_copy_r2s_dKV,
-                        pipeline_dKV,
-                        consumer_state_dKV,
-                        softmax_scale if const_expr(not self.dKV_postprocess) else None,
-                        int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
-                        mdK_semaphore,
-                        "K",
-                    )
-            # Zero dK/dV for empty tiles (local attention or block sparsity)
-            # When total_m_block_cnt == 0 for block sparsity, no Q tiles contribute to this KV tile
-            if const_expr(not self.dKV_postprocess):
-                should_zero_dKV = False
-                if const_expr(self.is_local or self.is_varlen_q):
-                    should_zero_dKV = m_block_min >= m_block_max
-                if const_expr(self.use_block_sparsity):
-                    # For block sparsity, zero when no m_blocks contribute to this n_block
-                    if not process_tile:
-                        should_zero_dKV = True
-
-                if should_zero_dKV:
-                    # Both CTAs zero the whole work tile (the same rows twice).
-                    gmem_tiled_copy_zero_dK = copy_utils.tiled_copy_2d(
-                        self.dk_dtype,
-                        math.gcd(64, self.tile_hdim),
-                        128,  # num_threads
-                    )
-                    gmem_tiled_copy_zero_dV = copy_utils.tiled_copy_2d(
-                        self.dv_dtype,
-                        math.gcd(64, self.tile_hdimv),
-                        128,  # num_threads
-                    )
-                    gmem_thr_copy_zero_dK = gmem_tiled_copy_zero_dK.get_slice(dp_idx)
-                    gmem_thr_copy_zero_dV = gmem_tiled_copy_zero_dV.get_slice(dp_idx)
-                    mdV_cur = seqlen.offset_batch_K(mdV, batch_idx, dim=3)[None, None, head_idx]
-                    mdK_cur = seqlen.offset_batch_K(mdK, batch_idx, dim=3)[None, None, head_idx]
-                    gdK = cute.local_tile(
-                        mdK_cur, (self.cluster_tile_n, self.tile_hdim), (work_n, 0)
-                    )
-                    gdV = cute.local_tile(
-                        mdV_cur, (self.cluster_tile_n, self.tile_hdimv), (work_n, 0)
-                    )
-                    tdKgdK = gmem_thr_copy_zero_dK.partition_D(gdK)
-                    tdVgdV = gmem_thr_copy_zero_dV.partition_D(gdV)
-                    cdK = cute.make_identity_tensor((self.cluster_tile_n, self.tile_hdim))
-                    cdV = cute.make_identity_tensor((self.cluster_tile_n, self.tile_hdimv))
-                    tdKcdK = gmem_thr_copy_zero_dK.partition_D(cdK)
-                    tdVcdV = gmem_thr_copy_zero_dV.partition_D(cdV)
-                    assert cute.size(tdKgdK[None, 0, 0]) == cute.size(tdVgdV[None, 0, 0])
-                    zero = cute.make_fragment_like(tdKgdK[None, 0, 0])
-                    zero.fill(0.0)
-                    if tidx < 128:
-                        for i in cutlass.range_constexpr(tdKgdK.shape[1]):
-                            row_idx = tdKcdK[0, i, 0][0]
-                            if row_idx < seqlen.seqlen_k - self.cluster_tile_n * work_n:
-                                for j in cutlass.range_constexpr(tdKgdK.shape[2]):
-                                    cute.copy(gmem_tiled_copy_zero_dK, zero, tdKgdK[None, i, j])
+                    # The dS and dPsum mbarriers expect one arrival per compute warp
+                    if const_expr(self.split_P_dS):
+                        cute.arch.sync_warp()
                     else:
-                        for i in cutlass.range_constexpr(tdVgdV.shape[1]):
-                            row_idx = tdVcdV[0, i, 0][0]
-                            if row_idx < seqlen.seqlen_k - self.cluster_tile_n * work_n:
-                                for j in cutlass.range_constexpr(tdVgdV.shape[2]):
-                                    cute.copy(gmem_tiled_copy_zero_dV, zero, tdVgdV[None, i, j])
+                        self.compute_sync_barrier.arrive_and_wait()
+                    # Normally we'd need syncwarp here since only 1 thread will signal in
+                    # consumer_release, but we already have the barrier or sync_warp before this
+                    if const_expr(not self.fold_LSE_dPsum):
+                        pipeline_dPsum.consumer_release(consumer_state_dPsum)
+                        consumer_state_dPsum.advance()
+                    # pipelined 2CTA schedule: pipeline_dS also signals S tmem load completion so is deferred
+                    if const_expr(self.cta_schedule != CtaSchedule.TWO_CTA_PIPELINED):
+                        with cute.arch.elect_one():
+                            pipeline_dS.producer_commit(producer_state_dS)
+                        producer_state_dS.advance()
+
+                    # 2-CTA: DSMEM copy of the exchanged dS half to the peer's sdS buffer
+                    if const_expr(self.use_2cta_instrs):
+                        stage_copy_bytes = const_expr(self.tma_copy_bytes["dS"] // 2)
+                        stage_copy_elems = const_expr(stage_copy_bytes // (self.ds_dtype.width // 8))
+                        if tidx == 0:
+                            smem_src_ptr = sdS_xchg_src.iterator
+                            # Destination is peer's sdS at our CTA's offset (exchange_stage position)
+                            smem_dst_ptr = sdS.iterator + cta_rank_in_cluster * stage_copy_elems
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                dS_cluster_full_mbar_ptr,
+                                stage_copy_bytes,
+                                peer_cta_rank_in_cluster=peer_cta_rank_in_cluster,
+                            )
+                            copy_utils.cpasync_bulk_s2cluster(
+                                smem_src_ptr,
+                                smem_dst_ptr,
+                                dS_cluster_full_mbar_ptr,
+                                stage_copy_bytes,
+                                peer_cta_rank_in_cluster=peer_cta_rank_in_cluster,
+                            )
+
+                # Final signal for dS smem store completion
+                if const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED):
+                    if process_tile:
+                        with cute.arch.elect_one():
+                            pipeline_dS.producer_commit(producer_state_dS)
+                        producer_state_dS.advance()
+
+                # Epilogue
+                # Run epilogue if we processed any m_blocks for this n_block
+                emit_dkv = const_expr(not self.two_section_causal_bwd) or batch_idx == 1
+                if process_tile and emit_dkv:
+                    owner_batch_idx = Int32(0) if const_expr(self.two_section_causal_bwd) else batch_idx
+                    if const_expr(not self.use_tma_store):
+                        consumer_state_dKV = self.epilogue_dKV(
+                            dp_idx,
+                            warp_idx,
+                            owner_batch_idx,
+                            head_idx,
+                            work_n,
+                            kv_block,
+                            seqlen,
+                            thr_mma_dV,
+                            thr_mma_dK,
+                            tdVtdV,
+                            tdKtdK,
+                            mdV,
+                            mdK,
+                            pipeline_dKV,
+                            consumer_state_dKV,
+                            softmax_scale,
+                        )
+                    else:
+                        thr_copy_r2s_dKV = tiled_copy_r2s_dKV.get_slice(dp_idx)
+                        #### STORE dV
+                        consumer_state_dKV = self.epilogue_dK_or_dV_tma(
+                            dp_idx,
+                            owner_batch_idx,
+                            head_idx,
+                            kv_head,
+                            kv_block,
+                            seqlen,
+                            thr_mma_dV,
+                            tdVtdV,
+                            mdV_tma_tensor,
+                            sdV,
+                            tma_atom_dV,
+                            thr_copy_r2s_dKV,
+                            pipeline_dKV,
+                            consumer_state_dKV,
+                            None,  # Don't scale
+                            int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
+                            mdV_semaphore,
+                            "V",
+                        )
+                        #### STORE dK
+                        consumer_state_dKV = self.epilogue_dK_or_dV_tma(
+                            dp_idx,
+                            owner_batch_idx,
+                            head_idx,
+                            kv_head,
+                            kv_block,
+                            seqlen,
+                            thr_mma_dK,
+                            tdKtdK,
+                            mdK_tma_tensor,
+                            sdK,
+                            tma_atom_dK,
+                            thr_copy_r2s_dKV,
+                            pipeline_dKV,
+                            consumer_state_dKV,
+                            softmax_scale if const_expr(not self.dKV_postprocess) else None,
+                            int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
+                            mdK_semaphore,
+                            "K",
+                        )
+                # Zero dK/dV for empty tiles (local attention or block sparsity)
+                # When total_m_block_cnt == 0 for block sparsity, no Q tiles contribute to this KV tile
+                if const_expr(not self.dKV_postprocess):
+                    should_zero_dKV = False
+                    if const_expr(self.is_local or self.is_varlen_q):
+                        should_zero_dKV = m_block_min >= m_block_max
+                    if const_expr(self.use_block_sparsity):
+                        # For block sparsity, zero when no m_blocks contribute to this n_block
+                        if not process_tile:
+                            should_zero_dKV = True
+
+                    if should_zero_dKV:
+                        # Both CTAs zero the whole work tile (the same rows twice).
+                        gmem_tiled_copy_zero_dK = copy_utils.tiled_copy_2d(
+                            self.dk_dtype,
+                            math.gcd(64, self.tile_hdim),
+                            128,  # num_threads
+                        )
+                        gmem_tiled_copy_zero_dV = copy_utils.tiled_copy_2d(
+                            self.dv_dtype,
+                            math.gcd(64, self.tile_hdimv),
+                            128,  # num_threads
+                        )
+                        gmem_thr_copy_zero_dK = gmem_tiled_copy_zero_dK.get_slice(dp_idx)
+                        gmem_thr_copy_zero_dV = gmem_tiled_copy_zero_dV.get_slice(dp_idx)
+                        mdV_cur = seqlen.offset_batch_K(mdV, batch_idx, dim=3)[None, None, head_idx]
+                        mdK_cur = seqlen.offset_batch_K(mdK, batch_idx, dim=3)[None, None, head_idx]
+                        gdK = cute.local_tile(
+                            mdK_cur, (self.cluster_tile_n, self.tile_hdim), (work_n, 0)
+                        )
+                        gdV = cute.local_tile(
+                            mdV_cur, (self.cluster_tile_n, self.tile_hdimv), (work_n, 0)
+                        )
+                        tdKgdK = gmem_thr_copy_zero_dK.partition_D(gdK)
+                        tdVgdV = gmem_thr_copy_zero_dV.partition_D(gdV)
+                        cdK = cute.make_identity_tensor((self.cluster_tile_n, self.tile_hdim))
+                        cdV = cute.make_identity_tensor((self.cluster_tile_n, self.tile_hdimv))
+                        tdKcdK = gmem_thr_copy_zero_dK.partition_D(cdK)
+                        tdVcdV = gmem_thr_copy_zero_dV.partition_D(cdV)
+                        assert cute.size(tdKgdK[None, 0, 0]) == cute.size(tdVgdV[None, 0, 0])
+                        zero = cute.make_fragment_like(tdKgdK[None, 0, 0])
+                        zero.fill(0.0)
+                        if tidx < 128:
+                            for i in cutlass.range_constexpr(tdKgdK.shape[1]):
+                                row_idx = tdKcdK[0, i, 0][0]
+                                if row_idx < seqlen.seqlen_k - self.cluster_tile_n * work_n:
+                                    for j in cutlass.range_constexpr(tdKgdK.shape[2]):
+                                        cute.copy(gmem_tiled_copy_zero_dK, zero, tdKgdK[None, i, j])
+                        else:
+                            for i in cutlass.range_constexpr(tdVgdV.shape[1]):
+                                row_idx = tdVcdV[0, i, 0][0]
+                                if row_idx < seqlen.seqlen_k - self.cluster_tile_n * work_n:
+                                    for j in cutlass.range_constexpr(tdVgdV.shape[2]):
+                                        cute.copy(gmem_tiled_copy_zero_dV, zero, tdVgdV[None, i, j])
 
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
@@ -4996,274 +5048,279 @@ class FlashAttentionBackwardSm100:
             pipeline.PipelineUserType.Producer, self.sdQaccum_stage
         )
         while work_tile.is_valid_tile:
-            (
-                work_n,
-                kv_block,
-                head_idx,
-                _,
-                batch_idx,
-                seqlen,
-                m_block_min,
-                m_block_max,
-                process_tile,
-            ) = self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info)
-            n_block_sparse = kv_block // self.kv_subtile_factor
-
-            dq_sem_release_inc = Int32(1)
-            if const_expr(
-                self.deterministic
-                and self.use_block_sparsity
-                and self.spt
-                and self.kv_subtile_factor > self.cta_group_size
-            ):
-                # A truncated tail block's last writer releases the missing increments,
-                # see: [NOTE] KV_subtile determ + spt
-                groups_per_sparse_block = self.kv_subtile_factor // self.cta_group_size
-                total_groups = cute.ceil_div(seqlen.seqlen_k, self.cluster_tile_n)
-                tail_sparse_block_idx = (total_groups - 1) // groups_per_sparse_block
-                groups_in_tail = total_groups - tail_sparse_block_idx * groups_per_sparse_block
-                is_tail_bridge_group = (
-                    work_n // groups_per_sparse_block == tail_sparse_block_idx
-                    and work_n % groups_per_sparse_block == 0
-                )
-                if is_tail_bridge_group:
-                    dq_sem_release_inc = Int32(1) + groups_per_sparse_block - groups_in_tail
-
-            curr_q_cnt = Int32(0)
-            curr_q_idx = None
-            curr_full_cnt = Int32(0)
-            curr_full_idx = None
-            curr_dq_write_order = None
-            curr_dq_write_order_full = None
-            loop_count = m_block_max - m_block_min
-            if const_expr(self.use_block_sparsity):
-                assert blocksparse_tensors is not None
+            num_sections = 2 if const_expr(self.two_section_causal_bwd) else 1
+            for section_idx in cutlass.range_constexpr(num_sections):
+                section_dQ_consumer_state = dQ_consumer_state.clone()
                 (
-                    curr_q_cnt,
-                    curr_q_idx,
-                    curr_full_cnt,
-                    curr_full_idx,
-                    loop_count,
-                ) = get_block_sparse_iteration_info_bwd(
-                    blocksparse_tensors,
-                    batch_idx,
+                    work_n,
+                    kv_block,
                     head_idx,
-                    n_block_sparse,
-                    q_subtile_factor=self.q_subtile_factor,
-                    m_block_max=m_block_max,
-                )
-                process_tile = loop_count > Int32(0)
-            if const_expr(self.deterministic and self.use_block_sparsity):
-                assert blocksparse_tensors is not None
-                if const_expr(blocksparse_tensors.dq_write_order is not None):
-                    assert blocksparse_tensors.dq_write_order is not None
-                    curr_dq_write_order = blocksparse_tensors.dq_write_order[
-                        batch_idx, head_idx, n_block_sparse, None
-                    ]
-                    if const_expr(blocksparse_tensors.dq_write_order_full is not None):
-                        assert blocksparse_tensors.dq_write_order_full is not None
-                        curr_dq_write_order_full = blocksparse_tensors.dq_write_order_full[
+                    _,
+                    batch_idx,
+                    seqlen,
+                    m_block_min,
+                    m_block_max,
+                    process_tile,
+                ) = self._work_tile(work_tile, cta_rank_in_cluster, SeqlenInfoCls, block_info, section_idx)
+                n_block_sparse = kv_block // self.kv_subtile_factor
+
+                dq_sem_release_inc = Int32(1)
+                if const_expr(
+                    self.deterministic
+                    and self.use_block_sparsity
+                    and self.spt
+                    and self.kv_subtile_factor > self.cta_group_size
+                ):
+                    # A truncated tail block's last writer releases the missing increments,
+                    # see: [NOTE] KV_subtile determ + spt
+                    groups_per_sparse_block = self.kv_subtile_factor // self.cta_group_size
+                    total_groups = cute.ceil_div(seqlen.seqlen_k, self.cluster_tile_n)
+                    tail_sparse_block_idx = (total_groups - 1) // groups_per_sparse_block
+                    groups_in_tail = total_groups - tail_sparse_block_idx * groups_per_sparse_block
+                    is_tail_bridge_group = (
+                        work_n // groups_per_sparse_block == tail_sparse_block_idx
+                        and work_n % groups_per_sparse_block == 0
+                    )
+                    if is_tail_bridge_group:
+                        dq_sem_release_inc = Int32(1) + groups_per_sparse_block - groups_in_tail
+
+                curr_q_cnt = Int32(0)
+                curr_q_idx = None
+                curr_full_cnt = Int32(0)
+                curr_full_idx = None
+                curr_dq_write_order = None
+                curr_dq_write_order_full = None
+                loop_count = m_block_max - m_block_min
+                if const_expr(self.use_block_sparsity):
+                    assert blocksparse_tensors is not None
+                    (
+                        curr_q_cnt,
+                        curr_q_idx,
+                        curr_full_cnt,
+                        curr_full_idx,
+                        loop_count,
+                    ) = get_block_sparse_iteration_info_bwd(
+                        blocksparse_tensors,
+                        batch_idx,
+                        head_idx,
+                        n_block_sparse,
+                        q_subtile_factor=self.q_subtile_factor,
+                        m_block_max=m_block_max,
+                    )
+                    process_tile = loop_count > Int32(0)
+                if const_expr(self.deterministic and self.use_block_sparsity):
+                    assert blocksparse_tensors is not None
+                    if const_expr(blocksparse_tensors.dq_write_order is not None):
+                        assert blocksparse_tensors.dq_write_order is not None
+                        curr_dq_write_order = blocksparse_tensors.dq_write_order[
                             batch_idx, head_idx, n_block_sparse, None
                         ]
+                        if const_expr(blocksparse_tensors.dq_write_order_full is not None):
+                            assert blocksparse_tensors.dq_write_order_full is not None
+                            curr_dq_write_order_full = blocksparse_tensors.dq_write_order_full[
+                                batch_idx, head_idx, n_block_sparse, None
+                            ]
 
-            # Overlapped release: m_block - 1 is released while m_block's adds are issued, unless
-            # the tile order is block sparse or sdQaccum aliases the dS exchange buffer (M=128
-            # serial), which is handed back to the peer at every m_block.
-            delay_semaphore_release = not self.use_block_sparsity and not self.xchg_aliases_dQaccum
-            if const_expr(self.deterministic and delay_semaphore_release):
-                assert self.sdQaccum_stage <= 2, (
-                    "Delayed dQ release requires at most two staging buffers"
-                )
-            # release_now: each m_block is released right after its own adds complete instead.
-            # Short tiles (few m_blocks: short varlen sequences, local windows) do so too: the
-            # sibling n_blocks of a chain run in lockstep there and the delayed hop stalls them,
-            # up to a 2-4x deterministic slowdown of local attention at long sequences.
-            release_now = cutlass.Boolean(self.deterministic and not delay_semaphore_release)
-            if const_expr(self.deterministic and delay_semaphore_release):
-                release_now = loop_count < self.delay_release_min_m_blocks
-
-            # head_loop: the sub-groups of the KV head, in order, each with its own dQaccum /
-            # semaphore slice (its scratch head)
-            for g in cutlass.range_constexpr(self.groups_per_tile):
-                head_q = bwd_scratch_head(
-                    head_idx, g, kv_group=self.kv_group, head_loop=self.head_loop
-                )
-                if const_expr(not seqlen.has_cu_seqlens_q):
-                    mdQaccum_cur = mdQaccum[None, head_q, batch_idx]
-                else:
-                    # dQaccum rows of this sequence (pack_gqa: per KV head, pack_factor per token)
-                    row_offset = sequence_row_offset(
-                        seqlen.offset_q, batch_idx, self.pack_factor, self.tile_m
+                # Overlapped release: m_block - 1 is released while m_block's adds are issued, unless
+                # the tile order is block sparse or sdQaccum aliases the dS exchange buffer (M=128
+                # serial), which is handed back to the peer at every m_block.
+                delay_semaphore_release = not self.use_block_sparsity and not self.xchg_aliases_dQaccum
+                if const_expr(self.deterministic and delay_semaphore_release):
+                    assert self.sdQaccum_stage <= 2, (
+                        "Delayed dQ release requires at most two staging buffers"
                     )
-                    mdQaccum_cur = cute.domain_offset(
-                        (row_offset * self.tile_hdim,), mdQaccum[None, head_q]
+                # release_now: each m_block is released right after its own adds complete instead.
+                # Short tiles (few m_blocks: short varlen sequences, local windows) do so too: the
+                # sibling n_blocks of a chain run in lockstep there and the delayed hop stalls them,
+                # up to a 2-4x deterministic slowdown of local attention at long sequences.
+                release_now = cutlass.Boolean(self.deterministic and not delay_semaphore_release)
+                if const_expr(self.deterministic and delay_semaphore_release):
+                    release_now = loop_count < self.delay_release_min_m_blocks
+
+                # head_loop: the sub-groups of the KV head, in order, each with its own dQaccum /
+                # semaphore slice (its scratch head)
+                for g in cutlass.range_constexpr(self.groups_per_tile):
+                    head_q = bwd_scratch_head(
+                        head_idx, g, kv_group=self.kv_group, head_loop=self.head_loop
                     )
-                gdQaccum_ = cute.local_tile(mdQaccum_cur, (self.tile_m * self.tile_hdim,), (None,))
-                # (M * K / STAGE, STAGE, _)
-                gdQaccum = cute.flat_divide(
-                    gdQaccum_, (self.tile_m * self.tile_hdim // self.dQaccum_reduce_stage,)
-                )
-
-                if const_expr(self.deterministic):
-                    assert mdQ_semaphore is not None
-                    mdQ_semaphore_cur = mdQ_semaphore[None, None, head_q, batch_idx]
-
-                # dQacc_reduce mainloop
-                # Block sparsity: iterate over sparse m_block count and derive actual m_block
-                # from Q_IDX/FULL_Q_IDX tensors. Dense: iterate m_block_min..m_block_max directly.
-                for iter_idx in cutlass.range(loop_count, unroll=1):
-                    m_block = m_block_min + iter_idx
-                    m_block_oob_upper = False
-                    if const_expr(self.use_block_sparsity):
-                        m_block, _ = get_m_block_from_iter_bwd(
-                            iter_idx,
-                            curr_q_cnt,
-                            curr_q_idx,
-                            curr_full_cnt,
-                            curr_full_idx,
-                            q_subtile_factor=self.q_subtile_factor,
-                            m_block_max=m_block_max,
+                    if const_expr(not seqlen.has_cu_seqlens_q):
+                        mdQaccum_cur = mdQaccum[None, head_q, batch_idx]
+                    else:
+                        # dQaccum rows of this sequence (pack_gqa: per KV head, pack_factor per token)
+                        row_offset = sequence_row_offset(
+                            seqlen.offset_q, batch_idx, self.pack_factor, self.tile_m
                         )
-                        m_block_oob_upper = m_block >= m_block_max
-                    # semaphore acquire, before waiting for the MMA's dQ tile. On main the acquire
-                    # followed consumer_release, so the MMA warp could start the next dQ MMA during
-                    # the poll; now the poll overlaps the current dQ MMA instead, which measured
-                    # faster. This m_block's adds are only issued below, after the acquire.
+                        mdQaccum_cur = cute.domain_offset(
+                            (row_offset * self.tile_hdim,), mdQaccum[None, head_q]
+                        )
+                    gdQaccum_ = cute.local_tile(mdQaccum_cur, (self.tile_m * self.tile_hdim,), (None,))
+                    # (M * K / STAGE, STAGE, _)
+                    gdQaccum = cute.flat_divide(
+                        gdQaccum_, (self.tile_m * self.tile_hdim // self.dQaccum_reduce_stage,)
+                    )
+
                     if const_expr(self.deterministic):
-                        if not m_block_oob_upper:
-                            lock_value = self._dq_semaphore_lock_value(
+                        assert mdQ_semaphore is not None
+                        mdQ_semaphore_cur = mdQ_semaphore[None, None, head_q, batch_idx]
+
+                    # dQacc_reduce mainloop
+                    # Block sparsity: iterate over sparse m_block count and derive actual m_block
+                    # from Q_IDX/FULL_Q_IDX tensors. Dense: iterate m_block_min..m_block_max directly.
+                    for iter_idx in cutlass.range(loop_count, unroll=1):
+                        m_block = m_block_min + iter_idx
+                        m_block_oob_upper = False
+                        if const_expr(self.use_block_sparsity):
+                            m_block, _ = get_m_block_from_iter_bwd(
                                 iter_idx,
                                 curr_q_cnt,
-                                curr_dq_write_order,
-                                curr_dq_write_order_full,
-                                blocksparse_tensors,
-                                block_info,
-                                seqlen,
-                                m_block,
-                                work_n,
+                                curr_q_idx,
+                                curr_full_cnt,
+                                curr_full_idx,
+                                q_subtile_factor=self.q_subtile_factor,
+                                m_block_max=m_block_max,
                             )
-                            barrier.wait_eq(
-                                mdQ_semaphore_cur[(m_block, None)].iterator,
-                                tidx,
-                                cta_rank_in_cluster,
-                                lock_value,
-                            )
-                    pipeline_dQ.consumer_wait(dQ_consumer_state)
-                    # TMEM -> RMEM
-                    tdQrdQ_t2r = cute.make_rmem_tensor(tdQrdQ_t2r_shape, Float32)
-                    cute.copy(thr_copy_t2r, tdQtdQ_t2r, tdQrdQ_t2r)
-                    cute.arch.fence_view_async_tmem_load()
-                    cute.arch.sync_warp()
-                    with cute.arch.elect_one():
-                        pipeline_dQ.consumer_release(dQ_consumer_state)
-                    dQ_consumer_state.advance()
-
-                    if m_block_max > 0:
-                        m_block = cutlass.min(m_block, m_block_max - 1)
-                    gdQaccum_cur = gdQaccum[None, None, m_block]
-
-                    tdQrdQ_shape = (
-                        self.dQ_reduce_ncol,
-                        self.tile_hdim // self.cta_group_size // self.dQ_reduce_ncol,
-                    )
-                    tdQrdQ = cute.make_tensor(tdQrdQ_t2r.iterator, tdQrdQ_shape)
-
-                    for stage in cutlass.range_constexpr(cute.size(tdQrdQ, mode=[1])):
-                        smem_idx = dQ_tma_store_producer_state.index
-                        tdQsdQ_r2s = tdQsdQ[None, None, smem_idx]
-                        tdQrdQ_r2s = cute.make_tensor(
-                            tdQrdQ[None, stage].iterator, tdQsdQ_r2s.shape
-                        )
-                        cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
-                        cute.arch.fence_view_async_shared()
-                        self.reduce_sync_barrier.arrive_and_wait()
-                        # Copy from shared memory to global memory
-                        if is_tma_warp and not m_block_oob_upper:
-                            with cute.arch.elect_one():
-                                copy_utils.cpasync_reduce_bulk_add_f32(
-                                    sdQaccum[None, smem_idx].iterator,
-                                    gdQaccum_cur[None, stage + stage_offset].iterator,
-                                    self.tma_copy_bytes["dQ"] // 1,
+                            m_block_oob_upper = m_block >= m_block_max
+                        # semaphore acquire, before waiting for the MMA's dQ tile. On main the acquire
+                        # followed consumer_release, so the MMA warp could start the next dQ MMA during
+                        # the poll; now the poll overlaps the current dQ MMA instead, which measured
+                        # faster. This m_block's adds are only issued below, after the acquire.
+                        if const_expr(self.deterministic):
+                            if not m_block_oob_upper:
+                                lock_value = self._dq_semaphore_lock_value(
+                                    iter_idx,
+                                    curr_q_cnt,
+                                    curr_dq_write_order,
+                                    curr_dq_write_order_full,
+                                    blocksparse_tensors,
+                                    block_info,
+                                    seqlen,
+                                    m_block,
+                                    work_n,
                                 )
-                            cute.arch.cp_async_bulk_commit_group()
-                            cute.arch.cp_async_bulk_wait_group(
-                                self.sdQaccum_stage - 1, read=read_flag
+                                barrier.wait_eq(
+                                    mdQ_semaphore_cur[(m_block, None)].iterator,
+                                    tidx,
+                                    cta_rank_in_cluster,
+                                    lock_value,
+                                )
+                        pipeline_dQ.consumer_wait(section_dQ_consumer_state)
+                        # TMEM -> RMEM
+                        tdQrdQ_t2r = cute.make_rmem_tensor(tdQrdQ_t2r_shape, Float32)
+                        cute.copy(thr_copy_t2r, tdQtdQ_t2r, tdQrdQ_t2r)
+                        cute.arch.fence_view_async_tmem_load()
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            pipeline_dQ.consumer_release(section_dQ_consumer_state)
+                        section_dQ_consumer_state.advance()
+
+                        if m_block_max > 0:
+                            m_block = cutlass.min(m_block, m_block_max - 1)
+                        gdQaccum_cur = gdQaccum[None, None, m_block]
+
+                        tdQrdQ_shape = (
+                            self.dQ_reduce_ncol,
+                            self.tile_hdim // self.cta_group_size // self.dQ_reduce_ncol,
+                        )
+                        tdQrdQ = cute.make_tensor(tdQrdQ_t2r.iterator, tdQrdQ_shape)
+
+                        for stage in cutlass.range_constexpr(cute.size(tdQrdQ, mode=[1])):
+                            smem_idx = dQ_tma_store_producer_state.index
+                            tdQsdQ_r2s = tdQsdQ[None, None, smem_idx]
+                            tdQrdQ_r2s = cute.make_tensor(
+                                tdQrdQ[None, stage].iterator, tdQsdQ_r2s.shape
                             )
-                        elif is_tma_warp:
-                            # Drain pending TMA stores so SMEM buffers are safe to reuse
+                            cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
+                            # Fence and barrier to make sure shared memory store is visible to TMA store
+                            cute.arch.fence_view_async_shared()
+                            self.reduce_sync_barrier.arrive_and_wait()
+                            # Copy from shared memory to global memory
+                            if is_tma_warp and not m_block_oob_upper:
+                                with cute.arch.elect_one():
+                                    copy_utils.cpasync_reduce_bulk_add_f32(
+                                        sdQaccum[None, smem_idx].iterator,
+                                        gdQaccum_cur[None, stage + stage_offset].iterator,
+                                        self.tma_copy_bytes["dQ"] // 1,
+                                    )
+                                cute.arch.cp_async_bulk_commit_group()
+                                cute.arch.cp_async_bulk_wait_group(
+                                    self.sdQaccum_stage - 1, read=read_flag
+                                )
+                            elif is_tma_warp:
+                                # Drain pending TMA stores so SMEM buffers are safe to reuse
+                                cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
+                            self.reduce_sync_barrier.arrive_and_wait()
+                            dQ_tma_store_producer_state.advance()
+
+                            if const_expr(
+                                self.deterministic and stage == 0 and delay_semaphore_release
+                            ):
+                                if not release_now and m_block > m_block_min:
+                                    barrier.arrive_inc_async(
+                                        mdQ_semaphore_cur[(m_block - 1, None)].iterator,
+                                        tidx,
+                                        cta_rank_in_cluster,
+                                        1,
+                                    )
+
+                        # With more than one staging stage the tile's newest bulk adds are still in
+                        # flight here (each stage only waits for the older groups). Drain them once
+                        # when something below needs them complete: the deterministic release of this
+                        # m_block (the next CTA in order must find the adds performed, which the
+                        # deterministic read_flag = False waits for) and the exchange-buffer alias
+                        # handshake (the peer's dS exchange reuses sdQaccum once its reads are done).
+                        if const_expr(
+                            self.sdQaccum_stage > 1
+                            and (self.deterministic or dQaccum_empty_mbar_ptr is not None)
+                        ):
+                            if const_expr(dQaccum_empty_mbar_ptr is not None) or release_now:
+                                if is_tma_warp and not m_block_oob_upper:
+                                    cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
+                                self.reduce_sync_barrier.arrive_and_wait()
+                        if const_expr(dQaccum_empty_mbar_ptr is not None):
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive(dQaccum_empty_mbar_ptr)
+
+                        # semaphore release: red.async.release.gpu, every release of an m_block's adds
+                        # in this role follows their wait_group + barrier, see barrier.arrive_inc_async.
+                        if const_expr(self.deterministic):
+                            if release_now and not m_block_oob_upper:
+                                barrier.arrive_inc_async(
+                                    mdQ_semaphore_cur[m_block, None].iterator,
+                                    tidx,
+                                    cta_rank_in_cluster,
+                                    dq_sem_release_inc,
+                                )
+
+                    if process_tile:
+                        if is_tma_warp:
                             cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
                         self.reduce_sync_barrier.arrive_and_wait()
-                        dQ_tma_store_producer_state.advance()
-
-                        if const_expr(
-                            self.deterministic and stage == 0 and delay_semaphore_release
-                        ):
-                            if not release_now and m_block > m_block_min:
+                        # final semaphore release
+                        if const_expr(self.deterministic and delay_semaphore_release):
+                            if not release_now:
                                 barrier.arrive_inc_async(
-                                    mdQ_semaphore_cur[(m_block - 1, None)].iterator,
+                                    mdQ_semaphore_cur[(m_block_max - 1, None)].iterator,
                                     tidx,
                                     cta_rank_in_cluster,
                                     1,
                                 )
 
-                    # With more than one staging stage the tile's newest bulk adds are still in
-                    # flight here (each stage only waits for the older groups). Drain them once
-                    # when something below needs them complete: the deterministic release of this
-                    # m_block (the next CTA in order must find the adds performed, which the
-                    # deterministic read_flag = False waits for) and the exchange-buffer alias
-                    # handshake (the peer's dS exchange reuses sdQaccum once its reads are done).
                     if const_expr(
-                        self.sdQaccum_stage > 1
-                        and (self.deterministic or dQaccum_empty_mbar_ptr is not None)
+                        self.deterministic
+                        and not self.spt
+                        and not self.use_block_sparsity
+                        and block_info.window_size_left is not None
                     ):
-                        if const_expr(dQaccum_empty_mbar_ptr is not None) or release_now:
-                            if is_tma_warp and not m_block_oob_upper:
-                                cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
-                            self.reduce_sync_barrier.arrive_and_wait()
-                    if const_expr(dQaccum_empty_mbar_ptr is not None):
-                        with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive(dQaccum_empty_mbar_ptr)
-
-                    # semaphore release: red.async.release.gpu, every release of an m_block's adds
-                    # in this role follows their wait_group + barrier, see barrier.arrive_inc_async.
-                    if const_expr(self.deterministic):
-                        if release_now and not m_block_oob_upper:
-                            barrier.arrive_inc_async(
-                                mdQ_semaphore_cur[m_block, None].iterator,
-                                tidx,
-                                cta_rank_in_cluster,
-                                dq_sem_release_inc,
-                            )
-
-                if process_tile:
-                    if is_tma_warp:
-                        cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
-                    self.reduce_sync_barrier.arrive_and_wait()
-                    # final semaphore release
-                    if const_expr(self.deterministic and delay_semaphore_release):
-                        if not release_now:
-                            barrier.arrive_inc_async(
-                                mdQ_semaphore_cur[(m_block_max - 1, None)].iterator,
+                        m_block_global_max = cute.ceil_div(seqlen.seqlen_q, self.tile_m)
+                        for m_block in cutlass.range(m_block_max, m_block_global_max, unroll=1):
+                            barrier.arrive_inc(
+                                mdQ_semaphore_cur[(m_block, None)].iterator,
                                 tidx,
                                 cta_rank_in_cluster,
                                 1,
                             )
 
-                if const_expr(
-                    self.deterministic
-                    and not self.spt
-                    and not self.use_block_sparsity
-                    and block_info.window_size_left is not None
-                ):
-                    m_block_global_max = cute.ceil_div(seqlen.seqlen_q, self.tile_m)
-                    for m_block in cutlass.range(m_block_max, m_block_global_max, unroll=1):
-                        barrier.arrive_inc(
-                            mdQ_semaphore_cur[(m_block, None)].iterator,
-                            tidx,
-                            cta_rank_in_cluster,
-                            1,
-                        )
+                dQ_consumer_state = section_dQ_consumer_state
 
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
