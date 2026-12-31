@@ -36,6 +36,18 @@ namespace {
 inline tsa::DeviceGuard make_device_guard(const Tensor& t) {
   return tsa::DeviceGuard(static_cast<tsa::DeviceIndex>(t.get_device()));
 }
+
+// The TMA descriptors are built with cuTensorMapEncodeTiled, a driver API call that needs the CUDA
+// context to be current on the calling thread. Only a runtime API call makes it current, and a
+// thread whose first use of CUDA is this operator may not have made one yet: the device guard does
+// not call cudaSetDevice when the device is unchanged, and tensors served from PyTorch's caching
+// allocator are allocated without a CUDA call. cudaSetDevice binds the context (and costs ~50ns
+// when it is already bound).
+inline void bind_cuda_context_to_thread(const Tensor& t) {
+  cudaError_t err = cudaSetDevice(static_cast<int>(t.get_device()));
+  STD_TORCH_CHECK(err == cudaSuccess, "cudaSetDevice failed: " + std::string(cudaGetErrorString(err)));
+}
+
 std::deque<std::once_flag> device_flags;
 std::vector<cudaDeviceProp> device_properties;
 
@@ -950,6 +962,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     // Otherwise the kernel will be launched from cuda:0 device
     // Cast to char to avoid compiler warning about narrowing
     auto device_guard = make_device_guard(q);
+    bind_cuda_context_to_thread(q);
 
     Tensor softmax_lse;
     if (!is_varlen_q) {
@@ -1544,6 +1557,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     // Otherwise the kernel will be launched from cuda:0 device
     // Cast to char to avoid compiler warning about narrowing
     auto device_guard = make_device_guard(q);
+    bind_cuda_context_to_thread(q);
 
     // auto opts = q.options();
     // Need softmax_d to have total_q_padded_rounded since we want its address to be aligned by 16/8 bytes for TMA / LDG.64
