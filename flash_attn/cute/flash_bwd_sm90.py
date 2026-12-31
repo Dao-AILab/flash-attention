@@ -21,6 +21,7 @@ from flash_attn.cute.config import Sm90BwdRegisters
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute import utils
 from flash_attn.cute import copy_utils as fa_copy_utils
+from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows
 from flash_attn.cute.mask import AttentionMask
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
@@ -377,7 +378,7 @@ class FlashAttentionBackwardSm90:
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
         tensormap_workspace: Optional[
             cute.Tensor
-        ] = None,  # (num_ctas, 2, 16) Int64: K, V descriptors per CTA
+        ] = None,  # (num_ctas, n_desc, 16) Int64: K/V then Q/dO when present
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -440,12 +441,13 @@ class FlashAttentionBackwardSm90:
         self.num_producer_threads = 32
 
         self._setup_attributes()
-        # Bound the K/V loads by the logical seqlen_k (see below); decided here because the
-        # shared storage needs descriptor slots for it.
-        self.ragged_kv_tma = mCuSeqlensK is not None or mSeqUsedK is not None
-        if const_expr(self.ragged_kv_tma):
+        # Bound ragged K/V and Q/dO TMA loads by their logical sequence lengths; decided here
+        # because each participating load atom needs a per-CTA descriptor slot.
+        self.ragged_kv_tma = self.varlen_k
+        self.ragged_q_tma = self.is_varlen_q
+        if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
             assert tensormap_workspace is not None, (
-                "ragged K/V TMA loads need a tensormap workspace"
+                "ragged Q/dO or K/V TMA loads need a tensormap workspace"
             )
         SharedStorage = self._get_shared_storage_cls()
 
@@ -472,16 +474,13 @@ class FlashAttentionBackwardSm90:
             cute.select(self.sQ_layout, mode=[0, 1]),
             (self.tile_m, self.tile_hdim),
         )
-        # Bound the K and V TMA loads by the logical seqlen_k (cu_seqlens_k and/or seqused_k) so
-        # rows in [seqlen_k, tile_n) arrive zero-filled instead of as whatever the buffer holds.
-        # The masked P / dS are exactly zero there, but 0 * NaN = NaN in dP = dO @ V.T and
-        # dQ = dS @ K. The descriptors use the load-safe form of flash_attn.cute.copy_utils
-        # (quack's ptr_shift form is store-only, and its wraparound form needs rank <= 3, i.e.
-        # only the packed layout); it covers the packed (t, d, h) and the dense (s, d, h, b)
-        # layout alike.
-        # The load warp rewrites its CTA's copies of the K and V descriptors per work tile with
-        # the sequence's row extent (tensormap.replace); a descriptor with a per-launch extent
-        # cannot do this (TMA prefetches past the footprint it is given, #3068).
+        # Bound ragged K, V, Q, and dO TMA loads by each sequence's logical row end so rows past
+        # seqlen_k / seqlen_q arrive zero-filled instead of as whatever the buffer holds: masked
+        # P and dS are zero there, but 0 * NaN = NaN in S = Q @ K.T, dP = dO @ V.T, dV = P.T @ dO,
+        # dK = dS.T @ Q, and dQ = dS @ K (#3071, #3135). The load warp rewrites its CTA's
+        # descriptor copies per sequence (tensormap.replace) so TMA never prefetches past the
+        # sequence footprint (#3068), covering packed (t, d, h) and dense (s, d, h, b) layouts.
+        mQ_gmem, mdO_gmem = (mQ, mdO) if const_expr(self.ragged_q_tma) else (None, None)
         mK_tma, mV_tma = mK, mV
         mK_gmem, mV_gmem = (mK, mV) if const_expr(self.ragged_kv_tma) else (None, None)
         tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
@@ -595,7 +594,9 @@ class FlashAttentionBackwardSm90:
             tma_tensor_V,
             mK_gmem,
             mV_gmem,
-            tensormap_workspace if const_expr(self.ragged_kv_tma) else None,
+            mQ_gmem,
+            mdO_gmem,
+            tensormap_workspace if const_expr(self.ragged_kv_tma or self.ragged_q_tma) else None,
             tma_tensor_dO,
             tma_tensor_dK if const_expr(self.qhead_per_kvhead == 1) else mdK,
             tma_tensor_dV if const_expr(self.qhead_per_kvhead == 1) else mdV,
@@ -653,7 +654,9 @@ class FlashAttentionBackwardSm90:
         mV: cute.Tensor,
         mK_gmem: Optional[cute.Tensor],  # gmem K/V behind tma_atom_K/V (ragged K/V only)
         mV_gmem: Optional[cute.Tensor],
-        tensormap_workspace: Optional[cute.Tensor],  # (num_ctas, 2, 16) Int64 (ragged K/V only)
+        mQ_gmem: Optional[cute.Tensor],  # gmem Q/dO behind tma_atom_Q/dO (ragged Q only)
+        mdO_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],  # (num_ctas, n_desc, 16) Int64
         mdO: cute.Tensor,
         mdK: cute.Tensor,
         mdV: cute.Tensor,
@@ -792,6 +795,8 @@ class FlashAttentionBackwardSm90:
                     mV,
                     mK_gmem,
                     mV_gmem,
+                    mQ_gmem,
+                    mdO_gmem,
                     tensormap_workspace,
                     mdO,
                     mLSE,
@@ -885,6 +890,8 @@ class FlashAttentionBackwardSm90:
         mV: cute.Tensor,
         mK_gmem: Optional[cute.Tensor],
         mV_gmem: Optional[cute.Tensor],
+        mQ_gmem: Optional[cute.Tensor],
+        mdO_gmem: Optional[cute.Tensor],
         tensormap_workspace: Optional[cute.Tensor],
         mdO: cute.Tensor,
         mLSE: cute.Tensor,
@@ -916,64 +923,41 @@ class FlashAttentionBackwardSm90:
             producer_state_dO = cutlass.pipeline.make_pipeline_state(
                 cutlass.pipeline.PipelineUserType.Producer, self.dO_stage
             )
+            ragged_atoms = ((tma_atom_K, tma_atom_V) if const_expr(self.ragged_kv_tma) else ()) + (
+                (tma_atom_Q, tma_atom_dO) if const_expr(self.ragged_q_tma) else ()
+            )
             tensormap_manager = None
             tensormap_gmem = ()
-            desc_ptrs = (None, None)
-            if const_expr(self.ragged_kv_tma):
+            desc_ptrs = ()
+            if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
                 tensormap_manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
                 bidx, bidy, bidz = cute.arch.block_idx()
                 gdx, gdy, _ = cute.arch.grid_dim()
                 cta_linear_idx = bidx + bidy * gdx + bidz * gdx * gdy
-                if cta_linear_idx >= cute.size(tensormap_workspace, mode=[0]):
+                if cta_linear_idx >= cute.size(tensormap_workspace, mode=[0]) or len(
+                    ragged_atoms
+                ) > cute.size(tensormap_workspace, mode=[1]):
                     # An undersized workspace would silently corrupt memory: fail loudly instead.
                     cute.arch.inline_ptx("trap;", read_only_args=[])
                 tensormap_gmem = tuple(
                     tensormap_manager.get_tensormap_ptr(
                         tensormap_workspace[(cta_linear_idx, i, None)].iterator
                     )
-                    for i in range(2)
+                    for i in range(len(ragged_atoms))
                 )
                 desc_ptrs = tuple(
                     tensormap_manager.get_tensormap_ptr(p, cute.AddressSpace.generic)
                     for p in tensormap_gmem
                 )
-                for atom, gmem_ptr in zip((tma_atom_K, tma_atom_V), tensormap_gmem):
-                    tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, 0)
-                tensormap_manager.fence_tensormap_initialization()
-            # The K/V extent depends on the batch only: rewrite the descriptors when it changes.
-            kv_desc_batch_idx = Int32(-1)
+            # Sequence extents depend only on batch_idx; initialize and rewrite descriptors lazily
+            # on active tiles so padded or empty-window CTAs touch no workspace memory.
+            desc_initialized = False
+            desc_batch_idx = Int32(-1)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 n_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
-                if const_expr(self.ragged_kv_tma) and batch_idx != kv_desc_batch_idx:
-                    # Shrink the rows extent (mode 0) of K and V to this sequence's end: packed
-                    # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
-                    kv_desc_batch_idx = batch_idx
-                    kv_rows_end = (
-                        seqlen.offset_k + seqlen.seqlen_k
-                        if const_expr(seqlen.has_cu_seqlens_k)
-                        else seqlen.seqlen_k
-                    )
-                    kv_rows_end = cutlass.max(kv_rows_end, 1)
-                    bounded = []
-                    for t in (mK_gmem, mV_gmem):
-                        shape = list(t.shape)
-                        shape[0] = kv_rows_end
-                        bounded.append(
-                            cute.make_tensor(
-                                t.iterator, cute.make_layout(tuple(shape), stride=t.stride)
-                            )
-                        )
-                    tensormap_manager.update_tensormap(
-                        tuple(bounded), (tma_atom_K, tma_atom_V), tensormap_gmem, 0, (None, None)
-                    )
-                    for p in tensormap_gmem:
-                        tensormap_manager.fence_tensormap_update(p)
-                        cute.arch.inline_ptx(
-                            "prefetch.tensormap [{$r0}];", read_only_args=[p.toint()]
-                        )
                 head_idx_kv = (
                     head_idx
                     if const_expr(self.qhead_per_kvhead == 1)
@@ -1019,11 +1003,21 @@ class FlashAttentionBackwardSm90:
                     **({"tma_desc_ptr": desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
                 )
                 load_Q, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_Q, 0, cute.make_layout(1), gQ, sQ
+                    tma_atom_Q,
+                    0,
+                    cute.make_layout(1),
+                    gQ,
+                    sQ,
+                    **({"tma_desc_ptr": desc_ptrs[-2]} if const_expr(self.ragged_q_tma) else {}),
                 )
                 load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
                 load_dO, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_dO, 0, cute.make_layout(1), gdO, sdO
+                    tma_atom_dO,
+                    0,
+                    cute.make_layout(1),
+                    gdO,
+                    sdO,
+                    **({"tma_desc_ptr": desc_ptrs[-1]} if const_expr(self.ragged_q_tma) else {}),
                 )
                 load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
                 load_LSE = copy_utils.cpasync_bulk_get_copy_fn(gLSE, sLSE)
@@ -1051,6 +1045,37 @@ class FlashAttentionBackwardSm90:
                     process_tile = total_m_block_cnt > Int32(0)
 
                 if process_tile:
+                    if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
+                        if batch_idx != desc_batch_idx:
+                            if not desc_initialized:
+                                for atom, slot in zip(ragged_atoms, tensormap_gmem):
+                                    tensormap_manager.init_tensormap_from_atom(atom, slot, 0)
+                                tensormap_manager.fence_tensormap_initialization()
+                                desc_initialized = True
+                            # Shrink mode 0 of K/V and Q/dO to this sequence's end: packed layouts
+                            # count absolute rows (offset + seqlen), dense layouts per-batch rows
+                            # (offset == 0). Extents stay >= 1.
+                            desc_batch_idx = batch_idx
+                            bounded = []
+                            if const_expr(self.ragged_kv_tma):
+                                for t in (mK_gmem, mV_gmem):
+                                    bounded.append(
+                                        bound_rows(t, seqlen.offset_k + seqlen.seqlen_k, mode=0)
+                                    )
+                            if const_expr(self.ragged_q_tma):
+                                for t in (mQ_gmem, mdO_gmem):
+                                    bounded.append(
+                                        bound_rows(t, seqlen.offset_q + seqlen.seqlen_q, mode=0)
+                                    )
+                            tensormap_manager.update_tensormap(
+                                tuple(bounded),
+                                ragged_atoms,
+                                tensormap_gmem,
+                                0,
+                                (None,) * len(ragged_atoms),
+                            )
+                            for slot in tensormap_gmem:
+                                acquire_tensormap(tensormap_manager, slot)
                     if const_expr(not self.use_block_sparsity):
                         first_m_block = m_block_min
                         pipeline_Q.producer_acquire(
