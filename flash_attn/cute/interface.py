@@ -2403,6 +2403,33 @@ def _get_bwd_inputs(
     return inputs
 
 
+def _bwd_mixed_medium(q, k, v, out, dout, lse, cu, dq, dk, dv):
+    from flash_attn.cute.flash_bwd_mixed_medium import MixedMediumBackward
+
+    cache = _bwd_mixed_medium.compile_cache
+    # Fixed SM100 BF16 causal MHA specialization; shapes and strides are dynamic.
+    key = ()
+    if key not in cache:
+        total, heads = cute.sym_int(), cute.sym_int()
+
+        def thd():
+            return fake_tensor(cutlass.BFloat16, (total, heads, 128), divisibility=8)
+
+        cache[key] = cute.compile(
+            MixedMediumBackward(), thd(), thd(), thd(), thd(), thd(),
+            fake_tensor(Float32, (heads, total), divisibility=1),
+            fake_tensor(Int32, (cute.sym_int(),), divisibility=1),
+            thd(), thd(), thd(),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options=_compile_options(),
+        )
+    if not is_fake_mode():
+        cache[key](q, k, v, out, dout, lse, cu, dq, dk, dv)
+
+
+_bwd_mixed_medium.compile_cache = get_jit_cache("bwd_mixed_medium")
+
+
 def _flash_attn_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2546,7 +2573,7 @@ def _flash_attn_bwd(
         has_mask_mod=mask_mod is not None,
         has_learnable_sink=learnable_sink is not None,
     )
-    if (
+    mixed_eligible = (
         config is None and utils._mixed_varlen_bwd_enabled()
         and arch // 10 == 10 and causal and deterministic and not local
         and q.dtype == torch.bfloat16 and head_dim == head_dim_v == 128
@@ -2564,7 +2591,21 @@ def _flash_attn_bwd(
         and block_sparse_tensors is None and not aux_tensors and not aux_scalars
         and not inputs.disable_2cta and inputs.requested_tile_n is None
         and inputs.requested_pack_gqa is None and inputs.requested_head_loop is None
-    ):
+    )
+    fuse_pack = (
+        mixed_eligible and arch == 100 and max_seqlen_q <= 384 and batch_size <= 65535
+        and (softmax_scale is None or (
+            type(softmax_scale) is float and softmax_scale == 1.0 / math.sqrt(128)
+        ))
+        and cu_seqlens_q.device == lse.device == q.device and lse.is_contiguous()
+        and cu_seqlens_q.is_contiguous()
+        and all(
+            t is None or (t.device == q.device and t.stride()[1:] == (128, 1)
+            and t.stride(0) % 8 == 0 and t.storage_offset() % 8 == 0)
+            for t in (q, k, v, out, dout, dq, dk, dv)
+        )
+    )
+    if mixed_eligible and not fuse_pack:
         # Both passes index the original packed tensors. Zero used length removes
         # the other group's work, including its dQ conversion and gradient stores.
         # Keep multi-tile dQ reductions on their original 2CTA math path.
@@ -2725,6 +2766,10 @@ def _flash_attn_bwd(
         dv = torch.empty_like(v)
     else:
         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
+
+    if fuse_pack:
+        _bwd_mixed_medium(q, k, v, out, dout, lse, cu_seqlens_q, dq, dk, dv)
+        return dq, dk, dv
 
     hdim_multiple_of = config.hdim_multiple_of
     head_dim_rounded = (head_dim + hdim_multiple_of - 1) // hdim_multiple_of * hdim_multiple_of
