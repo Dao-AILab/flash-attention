@@ -496,6 +496,42 @@ def test_flash_attn_sm90_hdim_padding_fp16(d):
     check_sm90_hdim_padding(d, dtype=torch.float16)
 
 
+@pytest.mark.skipif(not IS_SM90, reason="SM90 persistent forward")
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize(
+    "seqused_k", [[2047, 1537, 1025, 0], [2047, 1537, 1025, 1], [0, 2048, 0, 700]]
+)
+@pytest.mark.parametrize("window_size", [(127, 0), (None, None)], ids=["local", "dense"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm90_persistent_empty_tiles(d, seqused_k, window_size):
+    """Persistent CTAs that run tiles with no keys before, between or after non-empty ones must
+    match the single-tile kernel bitwise."""
+    batch, seqlen_q, seqlen_k, nheads, nheads_kv = 4, 2048, 3072, 16, 4
+    torch.random.manual_seed(0)
+    q = torch.randn(batch, seqlen_q, nheads, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch, seqlen_k, nheads_kv, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(batch, seqlen_k, nheads_kv, d, device="cuda", dtype=torch.bfloat16)
+    # Under the (127, 0) window most Q tiles of the short sequences see no keys.
+    seqused_k = torch.tensor(seqused_k, device="cuda", dtype=torch.int32)
+    kwargs = dict(seqused_k=seqused_k, window_size=window_size, return_lse=True)
+    with capture_selected_fwd_config() as selected:
+        out, lse = flash_attn_varlen_func(q, k, v, **kwargs)
+    config = selected["config"]
+    assert config.use_dynamic_persistent == (window_size == (127, 0))
+    assert config.is_static_persistent == (window_size == (None, None))
+    single_tile = derive_fwd_config(
+        config, selected["inputs"], is_static_persistent=False, use_dynamic_persistent=False
+    )
+    out_ref, lse_ref = flash_attn_varlen_func(q, k, v, config=single_tile, **kwargs)
+    if is_fake_mode():
+        return
+    assert torch.equal(out, out_ref)
+    assert torch.equal(lse, lse_ref)
+    no_keys = seqused_k == 0
+    assert (out[no_keys] == 0).all()
+    assert (lse[no_keys] == float("-inf")).all()
+
+
 @pytest.mark.parametrize("head_dim", [72, 104])
 @pytest.mark.parametrize("causal", [False, True])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
