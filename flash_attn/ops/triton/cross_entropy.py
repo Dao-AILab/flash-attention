@@ -8,6 +8,15 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+_SM_COUNT_CACHE = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index
+    if idx not in _SM_COUNT_CACHE:
+        _SM_COUNT_CACHE[idx] = torch.cuda.get_device_properties(device).multi_processor_count
+    return _SM_COUNT_CACHE[idx]
+
 # `all_gather_into_tensor` and `reduce_scatter_tensor` are new placeholders for
 # `_all_gather_base` and `_reduce_scatter_base`. They require the most recent
 # version of PyTorch. The following 2 lines are for backward compatibility with
@@ -98,6 +107,139 @@ def cross_entropy_fwd_kernel(
     if not SPLIT:
         tl.store(z_loss_ptr + row_idx, z_loss)
 
+
+
+@triton.heuristics(
+    {
+        "HAS_SMOOTHING": lambda args: args["smoothing"] > 0.0,
+    }
+)
+@triton.jit
+def _cross_entropy_fwd_split_kernel(
+    partial_m_ptr,
+    partial_l_ptr,
+    partial_sum_ptr,
+    logits_ptr,
+    smoothing,
+    logit_scale,
+    n_cols,
+    logits_row_stride,
+    num_splits,
+    cols_per_split,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_SMOOTHING: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    split_idx = tl.program_id(1).to(tl.int64)
+    logits_ptr = logits_ptr + row_idx * logits_row_stride.to(tl.int64)
+    col_start = split_idx * cols_per_split
+    col_end = tl.minimum(col_start + cols_per_split, n_cols)
+
+    m_i = -float("inf")
+    l_i = 0.0
+    sum_logits = 0.0
+    for col_offset in range(col_start, col_end, BLOCK_SIZE):
+        cols = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = cols < col_end
+        logits = tl.load(logits_ptr + cols, mask=mask, other=-float("inf")).to(
+            tl.float32
+        ) * logit_scale
+        if HAS_SMOOTHING:
+            sum_logits += tl.sum(tl.where(mask, logits, 0.0))
+        m_i_new = tl.maximum(m_i, tl.max(logits))
+        l_i = tl.where(
+            m_i_new == -float("inf"),
+            0.0,
+            tl.exp(m_i - m_i_new) * l_i + tl.sum(tl.exp(logits - m_i_new)),
+        )
+        m_i = m_i_new
+
+    out_off = row_idx * num_splits + split_idx
+    tl.store(partial_m_ptr + out_off, m_i)
+    tl.store(partial_l_ptr + out_off, l_i)
+    if HAS_SMOOTHING:
+        tl.store(partial_sum_ptr + out_off, sum_logits)
+
+
+@triton.heuristics(
+    {
+        "HAS_SMOOTHING": lambda args: args["smoothing"] > 0.0,
+    }
+)
+@triton.jit
+def _cross_entropy_fwd_combine_kernel(
+    loss_ptr,
+    lse_ptr,
+    z_loss_ptr,
+    partial_m_ptr,
+    partial_l_ptr,
+    partial_sum_ptr,
+    logits_ptr,
+    labels_ptr,
+    smoothing,
+    logit_scale,
+    lse_square_scale,
+    ignore_index,
+    total_classes,
+    class_start_idx,
+    n_cols,
+    logits_row_stride,
+    num_splits,
+    BLOCK_SPLITS: tl.constexpr,
+    HAS_SMOOTHING: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    logits_ptr = logits_ptr + row_idx * logits_row_stride.to(tl.int64)
+    offs = tl.arange(0, BLOCK_SPLITS)
+    mask = offs < num_splits
+    base = row_idx * num_splits
+
+    m_vals = tl.load(partial_m_ptr + base + offs, mask=mask, other=-float("inf"))
+    l_vals = tl.load(partial_l_ptr + base + offs, mask=mask, other=0.0)
+    m_max = tl.max(m_vals)
+    l_total = tl.where(
+        m_max == -float("inf"),
+        0.0,
+        tl.sum(tl.where(mask, tl.exp(m_vals - m_max) * l_vals, 0.0)),
+    )
+    lse = tl.where(m_max == -float("inf"), -float("inf"), tl.log(l_total) + m_max)
+    tl.store(lse_ptr + row_idx, lse)
+
+    sum_logits = 0.0
+    if HAS_SMOOTHING:
+        s_vals = tl.load(partial_sum_ptr + base + offs, mask=mask, other=0.0)
+        sum_logits = tl.sum(s_vals)
+
+    label_idx = tl.load(labels_ptr + row_idx)
+    if label_idx == ignore_index:
+        loss = 0.0
+        z_loss = 0.0
+    else:
+        label_idx -= class_start_idx
+        if label_idx >= 0 and label_idx < n_cols:
+            logits_label = tl.load(logits_ptr + label_idx).to(tl.float32) * logit_scale
+            if HAS_SMOOTHING:
+                loss = (
+                    (lse if not SPLIT else 0.0)
+                    - smoothing * sum_logits / total_classes
+                    - (1 - smoothing) * logits_label
+                )
+            else:
+                loss = (lse if not SPLIT else 0.0) - logits_label
+        else:
+            if HAS_SMOOTHING:
+                loss = smoothing * ((lse if not SPLIT else 0.0) - sum_logits / total_classes)
+            else:
+                loss = 0.0
+        if not SPLIT:
+            z_loss = lse_square_scale * lse * lse
+            loss += z_loss
+        else:
+            z_loss = 0.0
+    tl.store(loss_ptr + row_idx, loss)
+    if not SPLIT:
+        tl.store(z_loss_ptr + row_idx, z_loss)
 
 @triton.heuristics(
     {
@@ -197,26 +339,87 @@ class CrossEntropyLoss(torch.autograd.Function):
         z_losses = torch.empty(n_rows, dtype=torch.float, device=logits.device)
         # Need this, otherwise Triton tries to launch from cuda:0 and we get
         # ValueError: Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)
+        # When n_rows is small relative to the device SM count and the vocab
+        # spans multiple blocks, split the vocab reduction across CTAs to
+        # saturate memory bandwidth instead of running one CTA per row.
+        sm_count = _get_sm_count(logits.device)
+        use_split_vocab = (
+            not use_precomputed_lse
+            and n_rows > 0
+            and n_rows < sm_count
+            and n_cols > 16384
+        )
         with torch.cuda.device(logits.device.index):
-            cross_entropy_fwd_kernel[(n_rows,)](
-                losses,  # data ptrs
-                lse,
-                z_losses,
-                logits,
-                labels,
-                smoothing,
-                logit_scale,
-                lse_square_scale,
-                ignore_index,
-                total_classes,
-                class_start_idx,
-                n_cols,  # shapes
-                logits.stride(0),  # strides
-                BLOCK_SIZE=BLOCK_SIZE,  # constants
-                SPLIT=world_size > 1,
-                PRECOMPUTED_LSE=use_precomputed_lse,
-                num_warps=num_warps,
-            )
+            if use_split_vocab:
+                split_block = 4096
+                target_splits = max(2, triton.cdiv(sm_count * 2, n_rows))
+                max_splits = min(64, triton.cdiv(n_cols, split_block))
+                num_splits = min(target_splits, max_splits)
+                cols_per_split = triton.cdiv(triton.cdiv(n_cols, num_splits), split_block) * split_block
+                num_splits = triton.cdiv(n_cols, cols_per_split)
+                partial_m = torch.empty((n_rows, num_splits), dtype=torch.float32, device=logits.device)
+                partial_l = torch.empty((n_rows, num_splits), dtype=torch.float32, device=logits.device)
+                partial_sum = (
+                    torch.empty((n_rows, num_splits), dtype=torch.float32, device=logits.device)
+                    if smoothing > 0.0
+                    else partial_l
+                )
+                _cross_entropy_fwd_split_kernel[(n_rows, num_splits)](
+                    partial_m,
+                    partial_l,
+                    partial_sum,
+                    logits,
+                    smoothing,
+                    logit_scale,
+                    n_cols,
+                    logits.stride(0),
+                    num_splits,
+                    cols_per_split,
+                    BLOCK_SIZE=split_block,
+                    num_warps=8,
+                )
+                _cross_entropy_fwd_combine_kernel[(n_rows,)](
+                    losses,
+                    lse,
+                    z_losses,
+                    partial_m,
+                    partial_l,
+                    partial_sum,
+                    logits,
+                    labels,
+                    smoothing,
+                    logit_scale,
+                    lse_square_scale,
+                    ignore_index,
+                    total_classes,
+                    class_start_idx,
+                    n_cols,
+                    logits.stride(0),
+                    num_splits,
+                    BLOCK_SPLITS=max(16, triton.next_power_of_2(num_splits)),
+                    SPLIT=world_size > 1,
+                    num_warps=4,
+                )
+            else:
+                cross_entropy_fwd_kernel[(n_rows,)](
+                    losses,  # data ptrs
+                    lse,
+                    z_losses,
+                    logits,
+                    labels,
+                    smoothing,
+                    logit_scale,
+                    lse_square_scale,
+                    ignore_index,
+                    total_classes,
+                    class_start_idx,
+                    n_cols,  # shapes
+                    logits.stride(0),  # strides
+                    BLOCK_SIZE=BLOCK_SIZE,  # constants
+                    SPLIT=world_size > 1,
+                    PRECOMPUTED_LSE=use_precomputed_lse,
+                    num_warps=num_warps,
+                )
 
         if world_size > 1:
             # If there's no smoothing, if labels are in the vocab of this partition, losses contains
