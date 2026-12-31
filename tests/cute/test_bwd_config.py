@@ -132,6 +132,10 @@ def legacy_bwd_policy(inputs: BwdHeuristicInputs) -> dict:
                 (192, 128): dict(n=64),
                 (256, 256): {},
             }[head_dim, head_dim_v])
+        # hdim 256 now runs FA3's 64x80 tile with dQ reduced from registers, except under
+        # deterministic mode or block sparsity.
+        if head_dim > 192 and sparse_q is None and not inputs.deterministic:
+            legacy.update(n=80, dQ=True)
         legacy.update(
             V_in_regs=inputs.requested_V_in_regs,
             num_threads=384,

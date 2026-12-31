@@ -17,7 +17,7 @@ from quack import sm90_utils
 from quack.sm90_utils import gemm_zero_init, gemm_w_idx
 
 from flash_attn.cute.compat import LayoutEnum, SmemAllocator, TensorMapManager, TensorMapUpdateMode
-from flash_attn.cute.config import Sm90BwdRegisters
+from flash_attn.cute.config import Sm90BwdRegisters, sm90_bwd_dQacc_use_TMA
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute import utils
 from flash_attn.cute import copy_utils as fa_copy_utils
@@ -314,19 +314,19 @@ class FlashAttentionBackwardSm90:
         return tiled_mma_SdP, tiled_mma_dK, tiled_mma_dV, tiled_mma_dQ
 
     def _get_shared_storage_cls(self):
-        sQ_struct, sK_struct, sV_struct, sdO_struct, sdQaccum_struct = [
+        sQ_struct, sK_struct, sV_struct, sdO_struct = [
             cute.struct.Align[cute.struct.MemRange[t, cute.cosize(layout)], self.buffer_align_bytes]
             for (layout, t) in [
                 (self.sQ_layout, self.dtype),
                 (self.sK_layout, self.dtype),
                 (self.sV_layout, self.dtype),
                 (self.sdO_layout, self.dtype),
-                (self.sdQaccum_layout, Float32),
             ]
         ]
 
         cosize_sdS = cute.cosize(self.sPdS_layout)
         cosize_sP = cute.cosize(self.sPdS_layout) if const_expr(not self.mma_dkv_is_rs) else 0
+        cosize_sdQaccum = cute.cosize(self.sdQaccum_layout) if const_expr(self.dQacc_use_TMA) else 0
         sLSE_struct = cute.struct.Align[
             cute.struct.MemRange[Float32, cute.round_up(self.tile_m, 64) * self.Q_stage], 128
         ]
@@ -346,7 +346,9 @@ class FlashAttentionBackwardSm90:
             sdO: sdO_struct
             sP: cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sP], 1024]
             sdS: cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sdS], 1024]
-            sdQaccum: sdQaccum_struct
+            sdQaccum: cute.struct.Align[
+                cute.struct.MemRange[Float32, cosize_sdQaccum], self.buffer_align_bytes
+            ]
 
         return SharedStorageQKV
 
@@ -439,6 +441,19 @@ class FlashAttentionBackwardSm90:
         self.num_threads_per_warp_group = 128
         self.num_producer_threads = 32
 
+        self.use_block_sparsity = cutlass.const_expr(blocksparse_tensors is not None)
+        self.dQacc_use_TMA = sm90_bwd_dQacc_use_TMA(
+            self.tile_hdim, self.deterministic, self.use_block_sparsity
+        )
+        # Without the smem staging, compute dQ in two halves of hdim (one M atom per warp group
+        # each) and reduce the first while the second runs, as C++ FA3 does (Slice_dQKV_Mma):
+        # half the dQ accumulator registers are live at a time.
+        self.slice_dQ_mma = (
+            not self.dQacc_use_TMA
+            and self.dQ_swapAB
+            and self.AtomLayoutMdQ == 1
+            and self.num_wg_dQ == 2
+        )
         self._setup_attributes()
         # Bound the K/V loads by the logical seqlen_k (see below); decided here because the
         # shared storage needs descriptor slots for it.
@@ -581,8 +596,6 @@ class FlashAttentionBackwardSm90:
         qhead_per_kvhead_divmod = None
         if const_expr(self.qhead_per_kvhead > 1):
             qhead_per_kvhead_divmod = FastDivmodDivisorV2(self.qhead_per_kvhead)
-
-        self.use_block_sparsity = cutlass.const_expr(blocksparse_tensors is not None)
 
         if const_expr(window_size_left is not None):
             window_size_left = Int32(window_size_left)
@@ -748,7 +761,9 @@ class FlashAttentionBackwardSm90:
                 stride=(1, cute.round_up(self.tile_m, 64)),
             )
         )
-        sdQaccum = storage.sdQaccum.get_tensor(sdQaccum_layout)
+        sdQaccum = None
+        if const_expr(self.dQacc_use_TMA):
+            sdQaccum = storage.sdQaccum.get_tensor(sdQaccum_layout)
 
         block_info = BlockInfo(
             self.tile_m,
@@ -814,7 +829,7 @@ class FlashAttentionBackwardSm90:
                     blocksparse_tensors,
                     qhead_per_kvhead_divmod,
                 )
-            if warp_idx == 1:
+            if const_expr(self.dQacc_use_TMA) and warp_idx == 1:
                 self.dQaccum_store(
                     mdQaccum,
                     sdQaccum,
@@ -1301,11 +1316,18 @@ class FlashAttentionBackwardSm90:
             mma_dsq_fn = partial(gemm_w_idx, tiled_mma_dK, acc_dK, tCrB=tdKrQt)
         # dQ = dS @ K
         sKt = layout_utils.transpose_view(sK)
-        shape_mnk_dQ = (self.tile_m, self.tile_hdim, self.tile_n)
+        # With slice_dQ_mma, half h of hdim is M atom h of each warp group, i.e. the h-th half of
+        # the unsliced accumulator registers.
+        shape_mnk_dQ = (self.tile_m, self.tile_hdim // (2 if self.slice_dQ_mma else 1), self.tile_n)
         mma_dsk_fn = None
+        mma_dsk_fn_half1 = None
         if const_expr(is_dQ_wg):
             _, tdQrdS, tdQrKt = sm90_utils.partition_fragment_ABC(
-                wg_mma_dQ, shape_mnk_dQ, sdS, sKt, swap_AB=self.dQ_swapAB
+                wg_mma_dQ,
+                shape_mnk_dQ,
+                sdS,
+                cute.local_tile(sKt, shape_mnk_dQ[1:], (0, 0)),
+                swap_AB=self.dQ_swapAB,
             )
             mma_dsk_fn = partial(
                 gemm_zero_init,
@@ -1315,6 +1337,24 @@ class FlashAttentionBackwardSm90:
                 tdQrKt,
                 swap_AB=self.dQ_swapAB,
             )
+            if const_expr(self.slice_dQ_mma):
+                _, _, tdQrKt_half1 = sm90_utils.partition_fragment_ABC(
+                    wg_mma_dQ,
+                    shape_mnk_dQ,
+                    sdS,
+                    cute.local_tile(sKt, shape_mnk_dQ[1:], (1, 0)),
+                    swap_AB=self.dQ_swapAB,
+                )
+                # Half 1 reuses half 0's registers: the reduce of half 0 must read them first,
+                # which keeps ptxas from issuing the second WGMMA ahead of it.
+                mma_dsk_fn_half1 = partial(
+                    gemm_w_idx,
+                    tiled_mma_dQ,
+                    tCrA=tdQrdS,
+                    tCrB=tdQrKt_half1,
+                    zero_init=True,
+                    swap_AB=self.dQ_swapAB,
+                )
 
         # Smem copy atom tiling for P/dS R2S
         copy_P_r2s = None
@@ -1357,9 +1397,11 @@ class FlashAttentionBackwardSm90:
             tLSEsdPsum = cute.group_modes(tLSEsdPsum, 0, 2)
 
         tdQsdQaccum = None
+        thr_copy_dQaccum = None
         if const_expr(is_dQ_wg):
-            smem_thr_copy_dQaccum = r2s_tiled_copy_dQaccum.get_slice(tidx)
-            tdQsdQaccum = smem_thr_copy_dQaccum.partition_D(sdQaccum)
+            thr_copy_dQaccum = r2s_tiled_copy_dQaccum.get_slice(tidx)
+            if const_expr(self.dQacc_use_TMA):
+                tdQsdQaccum = thr_copy_dQaccum.partition_D(sdQaccum)
 
         PdS_barrier = cutlass.pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierBwd.PdS), num_threads=self.num_mma_threads
@@ -1373,6 +1415,7 @@ class FlashAttentionBackwardSm90:
             mma_pdo_fn=mma_pdo_fn,
             mma_dsq_fn=mma_dsq_fn,
             mma_dsk_fn=mma_dsk_fn,
+            mma_dsk_fn_half1=mma_dsk_fn_half1,
             copy_P_r2s=copy_P_r2s,
             copy_dS_r2s=copy_dS_r2s,
             pipeline_Q=pipeline_Q,
@@ -1447,6 +1490,12 @@ class FlashAttentionBackwardSm90:
                 seqlen_info=seqlen,
             )
             m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
+            tdQgdQaccum = None
+            if const_expr(is_dQ_wg and not self.dQacc_use_TMA):
+                # Same element order as the smem staging, so the postprocess is unchanged.
+                tdQgdQaccum = thr_copy_dQaccum.partition_D(
+                    cute.flatten(self.tile_gdQaccum(mdQaccum, seqlen, head_idx, batch_idx))
+                )
 
             if const_expr(not self.use_block_sparsity):
                 process_tile = (
@@ -1488,6 +1537,7 @@ class FlashAttentionBackwardSm90:
                             score_mod_fn=score_mod_fn_cur,
                             score_mod_bwd_fn=score_mod_bwd_fn_cur,
                             dKV_accumulate=dKV_accumulate,
+                            tdQgdQaccum=tdQgdQaccum,
                         )
                         dKV_accumulate = True
                 else:
@@ -1594,6 +1644,7 @@ class FlashAttentionBackwardSm90:
         mma_pdo_fn: Callable,
         mma_dsq_fn: Callable,
         mma_dsk_fn: Callable,
+        mma_dsk_fn_half1: Optional[Callable],
         copy_P_r2s: Optional[Callable],
         copy_dS_r2s: Callable,
         pipeline_Q: cutlass.pipeline.PipelineAsync,
@@ -1608,6 +1659,7 @@ class FlashAttentionBackwardSm90:
         score_mod_fn: Optional[Callable] = None,
         score_mod_bwd_fn: Optional[Callable] = None,
         dKV_accumulate: Boolean = True,
+        tdQgdQaccum: Optional[cute.Tensor] = None,
     ):
         consumer_state_dO_cur = (
             consumer_state_Q if const_expr(self.Q_stage == self.dO_stage) else consumer_state_dO
@@ -1707,21 +1759,29 @@ class FlashAttentionBackwardSm90:
             else:
                 mma_dsq_fn(tCrA=tdKrdS, B_idx=smem_idx_Q, zero_init=not dKV_accumulate, wg_wait=1)
 
-            # dQ R2S: wait for dQaccum_store to free the smem buffer, then write dQ to smem
-            # When dQ_single_wg, only WG0 enters here so warp_group_idx == 0
-            cute.arch.barrier(
-                barrier_id=int(NamedBarrierBwd.dQEmptyWG0) + warp_group_idx,
-                number_of_threads=self.num_threads_per_warp_group + cute.arch.WARP_SIZE,
-            )
-            tdQrdQaccum_flat = cute.make_tensor(
-                acc_dQ.iterator, cute.make_layout(tdQsdQaccum.shape)
-            )
-            cute.autovec_copy(tdQrdQaccum_flat, tdQsdQaccum)
-            cute.arch.fence_view_async_shared()
-            cute.arch.barrier_arrive(
-                barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
-                number_of_threads=self.num_threads_per_warp_group + cute.arch.WARP_SIZE,
-            )
+            if const_expr(self.dQacc_use_TMA):
+                # dQ R2S: wait for dQaccum_store to free the smem buffer, then write dQ to smem
+                # When dQ_single_wg, only WG0 enters here so warp_group_idx == 0
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierBwd.dQEmptyWG0) + warp_group_idx,
+                    number_of_threads=self.num_threads_per_warp_group + cute.arch.WARP_SIZE,
+                )
+                tdQrdQaccum_flat = cute.make_tensor(
+                    acc_dQ.iterator, cute.make_layout(tdQsdQaccum.shape)
+                )
+                cute.autovec_copy(tdQrdQaccum_flat, tdQsdQaccum)
+                cute.arch.fence_view_async_shared()
+                cute.arch.barrier_arrive(
+                    barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
+                    number_of_threads=self.num_threads_per_warp_group + cute.arch.WARP_SIZE,
+                )
+            else:
+                tdQgdQaccum_cur = tdQgdQaccum[None, None, None, m_block]
+                self.dQaccum_red_add(acc_dQ, tdQgdQaccum_cur, 0)
+                if const_expr(self.slice_dQ_mma):
+                    # (6b) [GEMM 4] second half of dQ, after dK and the first half
+                    mma_dsk_fn_half1(acc_dQ, A_idx=smem_idx_PdS, wg_wait=0)
+                    self.dQaccum_red_add(acc_dQ, tdQgdQaccum_cur, 1)
 
             warpgroup.wait_group(0)
             pipeline_Q.consumer_release(consumer_state_Q)
@@ -1741,6 +1801,38 @@ class FlashAttentionBackwardSm90:
         consumer_state_Q.advance()
         consumer_state_dO.advance()
         return consumer_state_Q, consumer_state_dO
+
+    @cute.jit
+    def dQaccum_red_add(
+        self, acc_dQ: cute.Tensor, tdQgdQaccum: cute.Tensor, part: cutlass.Constexpr[int]
+    ):
+        """red.global.add.v4.f32 acc_dQ into part `part` of this thread's dQaccum elements."""
+        offset = part * cute.size(acc_dQ)
+        for i in cutlass.range_constexpr(cute.size(acc_dQ) // 4):
+            fa_copy_utils.atomic_add_fp32x4(
+                acc_dQ[4 * i],
+                acc_dQ[4 * i + 1],
+                acc_dQ[4 * i + 2],
+                acc_dQ[4 * i + 3],
+                utils.elem_pointer(tdQgdQaccum, offset + 4 * i),
+            )
+
+    @cute.jit
+    def tile_gdQaccum(
+        self, mdQaccum: cute.Tensor, seqlen: SeqlenInfoQK, head_idx: Int32, batch_idx: Int32
+    ) -> cute.Tensor:
+        """This head's dQaccum as ((tile_m * tile_hdim / num_wg_dQ, num_wg_dQ), num_m_blocks)."""
+        if const_expr(not seqlen.has_cu_seqlens_q):
+            mdQaccum_cur = mdQaccum[None, head_idx, batch_idx]
+        else:
+            mdQaccum_cur = cute.domain_offset(
+                (seqlen.padded_offset_q * self.tile_hdim,), mdQaccum[None, head_idx]
+            )
+        return cute.local_tile(
+            mdQaccum_cur,
+            (cute.make_layout((self.tile_m * self.tile_hdim // self.num_wg_dQ, self.num_wg_dQ)),),
+            (None,),
+        )
 
     @cute.jit
     def epilogue_dKV(
@@ -1914,22 +2006,7 @@ class FlashAttentionBackwardSm90:
         while work_tile.is_valid_tile:
             n_block, head_idx, batch_idx, _ = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
-            if const_expr(not seqlen.has_cu_seqlens_q):
-                mdQaccum_cur = mdQaccum[None, head_idx, batch_idx]
-            else:
-                mdQaccum_cur = cute.domain_offset(
-                    (seqlen.padded_offset_q * self.tile_hdim,), mdQaccum[None, head_idx]
-                )
-            # ((M * K / num_wg_dQ, num_wg_dQ), num_m_blocks)
-            gdQaccum = cute.local_tile(
-                mdQaccum_cur,
-                (
-                    cute.make_layout(
-                        (self.tile_m * self.tile_hdim // self.num_wg_dQ, self.num_wg_dQ)
-                    ),
-                ),
-                (None,),
-            )
+            gdQaccum = self.tile_gdQaccum(mdQaccum, seqlen, head_idx, batch_idx)
 
             if const_expr(mdQ_semaphore is not None):
                 # mdQ_semaphore is (num_m_blocks, cluster_size, num_head, batch) after transpose
