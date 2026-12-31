@@ -137,7 +137,9 @@ Tensor layout: `(batch, seqlen, num_heads, head_dim)`, last dim contiguous, 16-b
 
 Kernels are JIT-compiled. Cache key includes dtype, head_dim, causal, mask/score_mod hashes, architecture, block sizes. Caching levels: in-memory LRU + optional disk cache via `get_jit_cache()`.
 
-Env vars: `CUTE_CUBIN_PATH` (dump CUBIN/SASS), `CUTE_DSL_KEEP_PTX=1` (inspect PTX), `CUTE_DSL_PTXAS_PATH` (custom ptxas).
+Env vars: `CUTE_CUBIN_PATH` (dump CUBIN/SASS), `CUTE_DSL_KEEP_PTX=1` (inspect PTX).
+PTX is assembled by the ptxas bundled with the DSL wheel's CUDA flavor: 12.9 for the default cu12
+flavor, 13.x for `nvidia-cutlass-dsl[cu13]` (`flash-attn-4[cu13]`). The DSL never runs an external ptxas.
 
 ## Key Patterns
 
