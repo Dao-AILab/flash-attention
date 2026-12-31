@@ -2999,6 +2999,62 @@ def test_flash_attn_varlen_paged_kv_lse_empty_blocks(d, dtype):
     torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="FA2 CUDA backend")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("seqlen_q,nheads_k", [(3, 4), (1, 2)])
+def test_flash_attn_zero_batch(seqlen_q, nheads_k, deterministic, dtype):
+    # An empty batch may still have nonzero sequence lengths, e.g. after index_select (#1159).
+    q = torch.empty(0, seqlen_q, 4, 64, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.empty(0, 5, nheads_k, 64, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.empty_like(k, requires_grad=True)
+    kwargs = dict(deterministic=deterministic, return_attn_probs=True)
+
+    def check(result, inputs, lse_shape):
+        out, lse, _ = result
+        assert out.shape == inputs[0].shape
+        assert lse.shape == lse_shape
+        grads = torch.autograd.grad(out, inputs, torch.empty_like(out))
+        for grad, x in zip(grads, inputs):
+            assert grad.shape == x.shape
+
+    check(flash_attn_func(q, k, v, **kwargs), (q, k, v), (0, 4, seqlen_q))
+    cu = torch.zeros(1, device="cuda", dtype=torch.int32)
+    packed = tuple(x.flatten(0, 1) for x in (q, k, v))
+    check(flash_attn_varlen_func(*packed, cu, cu, seqlen_q, 5, **kwargs), packed, (4, 0))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="FA2 CUDA backend")
+@pytest.mark.parametrize("total_q,total_k,offsets", [(0, 0, 0), (1, 0, 1), (0, 1, 1)])
+def test_flash_attn_zero_batch_varlen_invalid(total_q, total_k, offsets):
+    q = torch.empty(total_q, 4, 64, device="cuda", dtype=torch.float16)
+    k = torch.empty(total_k, 2, 64, device="cuda", dtype=q.dtype)
+    cu = torch.zeros(offsets, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="initial offset|empty batch"):
+        flash_attn_varlen_func(q, k, k, cu, cu, 1, 5)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="FA2 CUDA backend")
+@pytest.mark.parametrize("paged", [False, True])
+def test_flash_attn_zero_batch_kvcache(paged):
+    # An empty append must not write back the shared cache, even for a padded head dimension.
+    q = torch.empty(0, 1, 4, 60, device="cuda", dtype=torch.float16)
+    cache = torch.randn(2, 256, 2, 60, device="cuda", dtype=q.dtype)
+    v_cache = torch.randn_like(cache)
+    idx = torch.empty(0, device="cuda", dtype=torch.int32)
+    versions = cache._version, v_cache._version
+    out, lse = flash_attn_with_kvcache(
+        q, cache, v_cache, k=cache[:0, :1], v=v_cache[:0, :1],
+        cache_seqlens=idx,
+        cache_batch_idx=None if paged else idx,
+        block_table=idx.view(0, 1) if paged else None,
+        return_softmax_lse=True,
+    )
+    assert out.shape == q.shape
+    assert lse.shape == (0, 4, 1)
+    assert (cache._version, v_cache._version) == versions
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
 def test_flash_attn_zero_seqlen_q(mha_type, dtype):

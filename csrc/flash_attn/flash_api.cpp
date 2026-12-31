@@ -367,6 +367,21 @@ void set_params_alibi(Flash_fwd_params &params, std::optional<at::Tensor> &alibi
 #endif
 }
 
+inline void check_num_heads(int num_heads, int num_heads_k) {
+    TORCH_CHECK(num_heads > 0 && num_heads_k > 0, "Number of heads must be positive");
+    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+}
+
+inline int varlen_batch_size(const at::Tensor &cu_seqlens_q, const at::Tensor &q,
+                             const at::Tensor &k, bool paged_KV = false) {
+    TORCH_CHECK(cu_seqlens_q.numel() >= 1, "cu_seqlens_q must contain an initial offset");
+    const int batch_size = cu_seqlens_q.numel() - 1;
+    // An empty batch has no packed tokens, but can still reference an allocated page pool.
+    TORCH_CHECK(batch_size > 0 || (q.size(0) == 0 && (paged_KV || k.size(0) == 0)),
+                "An empty batch requires empty query and packed key/value tensors");
+    return batch_size;
+}
+
 std::vector<at::Tensor>
 mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple(head_size, 8)
         const at::Tensor &k,         // batch_size x seqlen_k x num_heads_k x round_multiple(head_size, 8)
@@ -414,10 +429,9 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
     const int head_size = sizes[3];
     const int seqlen_k = k.size(1);
     const int num_heads_k = k.size(2);
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
     TORCH_CHECK(head_size % 8 == 0, "query, key, value, and out_ must have a head_size that is a multiple of 8");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    check_num_heads(num_heads, num_heads_k);
 
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
@@ -520,7 +534,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (seqlen_q > 0 && seqlen_k > 0) {
+    if (batch_size > 0 && seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         // Decode with packed query heads (seqlenq_ngroups_swapped) has only seqlen_q = ngroups query rows per KV head.
         // For head dims <= 128 the standard kernel tiles them with kBlockM = 128, the split-KV kernel with kBlockM = 64,
@@ -528,7 +542,6 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
         // uses the standard kernel's kBlockN (except hdim 128 on sm86/89).
         run_mha_fwd(params, stream, /*force_split_kernel=*/seqlenq_ngroups_swapped && head_size <= 128 && seqlen_q <= 64);
     } else {
-        // If seqlen_q == 0 or seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
@@ -606,10 +619,11 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 
     const auto sizes = q.sizes();
 
-    const int batch_size = cu_seqlens_q.numel() - 1;
+    const int batch_size = varlen_batch_size(cu_seqlens_q, q, k, paged_KV);
     int num_heads = sizes[1];
     const int head_size = sizes[2];
     const int num_heads_k = paged_KV ? k.size(2) : k.size(1);
+    check_num_heads(num_heads, num_heads_k);
 
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
@@ -636,10 +650,8 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 
     const int total_q = q.sizes()[0];
 
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
     TORCH_CHECK(head_size % 8 == 0, "query, key, value, and out_ must have a head_size that is a multiple of 8");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
@@ -777,7 +789,6 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_fwd(params, stream, paged_KV);
     } else {
-        // If max_seqlen_q == 0 or max_seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
@@ -869,10 +880,9 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
     const int head_size = sizes[3];
     const int seqlen_k = k.size(1);
     const int num_heads_k = k.size(2);
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    check_num_heads(num_heads, num_heads_k);
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, head_size <= 128 ? 32 : 64);
@@ -919,15 +929,14 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
         dv = torch::empty_like(v);
     }
 
-    // bool loop = seqlen_k > blocksize_c;
-    // TODO: change later, for now set to true for simplicity
-    bool loop = true;
+    // Deterministic dQ scratch sizing divides by batch_size * num_heads before launch.
+    const bool has_work = batch_size > 0 && seqlen_q > 0 && seqlen_k > 0;
 
     auto opts = q.options();
     auto softmax_d = torch::empty({batch_size, num_heads, seqlen_q_rounded}, opts.dtype(at::kFloat));
     at::Tensor dq_accum;
     at::Tensor dk_accum, dv_accum;
-    if (loop) {
+    if (has_work) {
         if (!deterministic) {
             dq_accum = torch::empty({batch_size, seqlen_q_rounded, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
         } else {
@@ -959,7 +968,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
                      dout, dq, dk_expanded, dv_expanded,
                      nullptr,
                      nullptr,
-                     loop ? dq_accum.data_ptr() : nullptr,
+                     has_work ? dq_accum.data_ptr() : nullptr,
                      // loop ? dk_accum.data_ptr() : nullptr,
                      // loop ? dv_accum.data_ptr() : nullptr,
                      nullptr,
@@ -973,14 +982,14 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
                      softcap,
                      deterministic,
                      /*unpadded_lse*/false);
-    params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
+    params.dq_accum_split_stride = has_work && deterministic ? dq_accum.stride(0) : 0;
 
     auto launch = &run_mha_bwd;
 
     if ( rng_state.has_value() ) {
         params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
 #ifndef FLASHATTENTION_DISABLE_DROPOUT
-    } else if( is_dropout ) {
+    } else if (has_work && is_dropout) {
         // We use a custom RNG that increases the offset by batch_size * nheads * 32.
         int64_t counter_offset = params.b * params.h * 32;
         auto gen = at::cuda::detail::getDefaultCUDAGenerator();
@@ -995,10 +1004,9 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (seqlen_q > 0 && seqlen_k > 0) {
+    if (has_work) {
         launch(params, stream);
     } else {
-        // If seqlen_q == 0 or seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
@@ -1085,15 +1093,14 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const auto sizes = q.sizes();
 
     const int total_q = sizes[0];
-    const int batch_size = cu_seqlens_q.numel() - 1;
+    const int batch_size = varlen_batch_size(cu_seqlens_q, q, k);
     const int num_heads = sizes[1];
     const int head_size = sizes[2];
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    check_num_heads(num_heads, num_heads_k);
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
@@ -1141,14 +1148,12 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         dv = torch::empty_like(v);
     }
 
-    // bool loop = max_seqlen_k > blocksize_c;
-    // TODO: change later, for now set to true for simplicity
-    bool loop = true;
+    const bool has_work = max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0;
 
     auto opts = q.options();
     auto softmax_d = torch::empty({num_heads, total_q + 128 * batch_size}, opts.dtype(at::kFloat));
     at::Tensor dq_accum;
-    if (loop) {
+    if (has_work) {
         // We don't want to allocate dq_accum of size (batch, seqlen_q_rounded, num_heads, head_size_rounded)
         // because that would be too large if there is a very long sequence and the rest of the sequences are short.
         // Instead, we allocate dq_accum of size (total_q + 128 * batch, num_heads, head_size_rounded).
@@ -1194,7 +1199,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
                      dout, dq, dk_expanded, dv_expanded,
                      cu_seqlens_q.data_ptr(),
                      cu_seqlens_k.data_ptr(),
-                     loop ? dq_accum.data_ptr() : nullptr,
+                     has_work ? dq_accum.data_ptr() : nullptr,
                      nullptr,
                      nullptr,
                      softmax_lse.data_ptr(),
@@ -1206,7 +1211,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
                      softcap,
                      deterministic,
                      /*unpadded_lse*/true);
-    params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
+    params.dq_accum_split_stride = has_work && deterministic ? dq_accum.stride(0) : 0;
     params.total_q = total_q;
 
     auto launch = &run_mha_bwd;
@@ -1214,7 +1219,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     if ( rng_state.has_value() ) {
         params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
 #ifndef FLASHATTENTION_DISABLE_DROPOUT
-    } else if( is_dropout ) {
+    } else if (has_work && is_dropout) {
         // We use a custom RNG that increases the offset by batch_size * nheads * 32.
         int64_t counter_offset = params.b * params.h * 32;
         auto gen = at::cuda::detail::getDefaultCUDAGenerator();
@@ -1229,10 +1234,9 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+    if (has_work) {
         launch(params, stream);
     } else {
-        // If max_seqlen_q == 0 or max_seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
@@ -1314,9 +1318,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
     const int seqlen_k = !paged_KV ? kcache.size(1) : max_num_blocks_per_seq * page_block_size;
     const int num_heads_k = kcache.size(2);
     const int batch_size_c = !paged_KV ? kcache.size(0) : batch_size;
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    check_num_heads(num_heads, num_heads_k);
 
     // causal=true is the same as causal=false in this case
     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
@@ -1324,7 +1327,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
 
     // Faster to transpose q from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d) in this case
     // H/t Daniel Haziza
-    const int seqlenq_ngroups_swapped = seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && head_size_og % 8 == 0 && !alibi_slopes_.has_value();
+    const int seqlenq_ngroups_swapped = batch_size > 0 && seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && head_size_og % 8 == 0 && !alibi_slopes_.has_value();
     if (seqlenq_ngroups_swapped) {
         const int ngroups = num_heads / num_heads_k;
         q = q.reshape({batch_size, num_heads_k, ngroups, head_size_og}).transpose(1, 2);
@@ -1345,8 +1348,10 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         CHECK_SHAPE(block_table, batch_size, max_num_blocks_per_seq);
     }
 
+    // Avoid copying a shared KV cache for an empty append.
+    const bool pad_head_size = batch_size > 0 && head_size_og % 8 != 0;
     at::Tensor q_padded, kcache_padded, vcache_padded;
-    if (head_size_og % 8 != 0) {
+    if (pad_head_size) {
         q_padded = torch::nn::functional::pad(q, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
         kcache_padded = torch::nn::functional::pad(kcache, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
         vcache_padded = torch::nn::functional::pad(vcache, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
@@ -1363,7 +1368,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         CHECK_DEVICE(out);
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
         CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_og);
-        if (head_size_og % 8 != 0) { out = torch::empty_like(q_padded); }
+        if (pad_head_size) { out = torch::empty_like(q_padded); }
     } else {
         out = torch::empty_like(q_padded);
     }
@@ -1413,7 +1418,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         int seqlen_knew = k.size(1);
         CHECK_SHAPE(k, batch_size, seqlen_knew, num_heads_k, head_size_og);
         CHECK_SHAPE(v, batch_size, seqlen_knew, num_heads_k, head_size_og);
-        if (head_size_og % 8 != 0) {
+        if (pad_head_size) {
             k_padded = torch::nn::functional::pad(k, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
             v_padded = torch::nn::functional::pad(v, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
         } else {
@@ -1440,7 +1445,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         CHECK_SHAPE(seqlens_k, batch_size);
         // .max().item() synchronizes with the host, so skip this check during graph capture.
         // Callers must keep sequence lengths within capacity on every graph replay.
-        if (paged_KV && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+        if (paged_KV && batch_size > 0 && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
             const int seqlen_knew = k_.has_value() ? k.size(1) : 0;
             const int max_seqlen_k = seqlens_k.max().item<int>() + seqlen_knew;
             TORCH_CHECK(max_seqlen_k <= max_num_blocks_per_seq * page_block_size,
@@ -1512,7 +1517,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (seqlen_q > 0 && seqlen_k > 0) {
+    if (batch_size > 0 && seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         // Only split kernel supports appending to KV cache, or indexing to the cache with cache_batch_idx,
         // or paged KV cache. Decode with packed query heads also uses it when the split count is left to the
@@ -1521,12 +1526,11 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
                                                           || (seqlenq_ngroups_swapped && num_splits < 1 && head_size <= 128
                                                               && seqlen_q <= 64));
     } else {
-        // If seqlen_q == 0 or seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
 
-    if (head_size_og % 8 != 0) {
+    if (pad_head_size) {
         out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
         if (out_.has_value()) { out_.value().copy_(out); }
         if (k_.has_value()) {
