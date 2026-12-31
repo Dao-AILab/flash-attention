@@ -774,9 +774,24 @@ def _layer_norm_bwd_impl(
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(N))
     if N > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    # Increasing the multiple (e.g. 8) will allow more thread blocks to be launched and hide the
-    # latency of the gmem reads/writes, but will increase the time of summing up dw / db.
-    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count * 8
+    # Increasing the multiple (e.g. 8) allows more thread blocks to hide gmem latency on large M,
+    # but inflates the (sm_count, N) partial reduction buffers for dw/db. Adapt the multiplier
+    # to row count, feature width, and number of partial buffers to avoid reduction overhead.
+    base_sm = torch.cuda.get_device_properties(x.device).multi_processor_count
+    n_partials = (
+        1
+        + int(bias is not None)
+        + int(weight1 is not None)
+        + int(bias1 is not None)
+    )
+    if M <= base_sm * 8:
+        sm_count = min(base_sm, max(1, M))
+    elif BLOCK_N > 4096:
+        sm_count = base_sm if n_partials >= 2 else base_sm * 2
+    elif BLOCK_N >= 4096 and (n_partials >= 2 or M <= base_sm * 64):
+        sm_count = base_sm * 2
+    else:
+        sm_count = base_sm * 8
     _dw = torch.empty((sm_count, N), dtype=torch.float32, device=weight.device)
     _db = (
         torch.empty((sm_count, N), dtype=torch.float32, device=bias.device)
