@@ -277,11 +277,15 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
     """The config a forward main kernel specializes on: SplitKV on or off, not the split count.
 
     The MLA kernels take neither tile_m nor q_stage; they size only the 1CTA split choice.
+    An in-cluster combine specializes on the split count, its cluster size; one split has none.
     """
-    num_splits = min(config.num_splits, 2)
     if isinstance(config, MlaFwdConfig):
-        return replace(config, num_splits=num_splits, tile_m=0, q_stage=0)
-    return replace(config, num_splits=num_splits, use_dynamic_varlen=False)
+        return replace(config, num_splits=min(config.num_splits, 2), tile_m=0, q_stage=0)
+    cluster_combine = config.use_cluster_combine and config.num_splits > 1
+    num_splits = config.num_splits if cluster_combine else min(config.num_splits, 2)
+    return replace(
+        config, num_splits=num_splits, use_cluster_combine=cluster_combine, use_dynamic_varlen=False
+    )
 
 
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
@@ -1018,7 +1022,9 @@ def _flash_attn_fwd(
         mla_kernel is None and config.use_dynamic_varlen and scheduler_metadata is None
     )
 
-    is_split_kv = num_splits > 1
+    # An in-cluster combine merges the splits inside the main kernel, which then writes out and
+    # lse like an unsplit forward: no partials and no combine kernel.
+    is_split_kv = num_splits > 1 and not (use_swapab and config.use_cluster_combine)
     if is_split_kv:
         out_partial = torch.empty(num_splits, *q_batch_seqlen_shape, num_head, head_dim_v, dtype=torch.float32, device=device)
         # Combine needs LSE partials seqlen-contiguous, (..., h, s); the MLA kernels take

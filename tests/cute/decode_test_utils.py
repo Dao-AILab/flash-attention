@@ -2,13 +2,14 @@
 tests."""
 
 import math
+from dataclasses import replace
 from typing import NamedTuple
 
 import pytest
 import torch
 
 from flash_attn.cute import interface
-from flash_attn.cute.config import FwdConfig
+from flash_attn.cute.config import SWAPAB, FwdConfig
 from flash_attn.cute.testing import attention_ref, check_tensor_vs_ref
 
 SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
@@ -35,10 +36,11 @@ def record_fwd_configs(monkeypatch: pytest.MonkeyPatch) -> list[FwdConfig]:
     return configs
 
 
-def require_swapab(monkeypatch: pytest.MonkeyPatch) -> None:
+def require_swapab(monkeypatch: pytest.MonkeyPatch, cluster_combine: bool = False) -> None:
     """Request SwapAB through FLASH_ATTENTION_SM100_BACKEND=swapab and fail every selection that
     falls back to the standard kernel, which the request alone does silently. The check stays
-    installed for the whole test; a later auto or standard setting passes it trivially."""
+    installed for the whole test; a later auto or standard setting passes it trivially.
+    cluster_combine=True merges the selected splits in-cluster wherever SwapAB allows it."""
     monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "swapab")
     select = interface.select_fwd_config
 
@@ -47,6 +49,9 @@ def require_swapab(monkeypatch: pytest.MonkeyPatch) -> None:
         assert config.use_swapab or not inputs.requested_use_swapab, (
             f"SwapAB request fell back to the standard kernel: {inputs}"
         )
+        if cluster_combine and config.use_swapab and config.num_splits > 1:
+            rejection = SWAPAB.cluster_combine_rejection(inputs, config.num_splits)
+            config = replace(config, use_cluster_combine=rejection is None)
         return config
 
     monkeypatch.setattr(interface, "select_fwd_config", select_swapab)

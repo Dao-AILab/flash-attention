@@ -203,6 +203,16 @@ def set_block_rank(
 
 
 @dsl_user_op
+def load_shared_remote_f32(
+    smem_ptr: cute.Pointer, peer_cta_rank_in_cluster: Int32, *, loc=None, ip=None
+) -> Float32:
+    """Load the Float32 at smem_ptr from the shared memory of another CTA rank in the cluster."""
+    remote = set_block_rank(smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip)
+    remote_ptr = cute.make_ptr(Float32, remote, cute.AddressSpace.smem, assumed_align=4)
+    return cute.arch.load(remote_ptr, Float32, ss="cluster", loc=loc, ip=ip)
+
+
+@dsl_user_op
 def store_shared_remote_fp32x4(
     a: Float32,
     b: Float32,

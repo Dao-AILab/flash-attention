@@ -5,6 +5,7 @@ variants and returns before the first data-dependent check.
 """
 
 import os
+from dataclasses import replace
 from functools import partial
 
 import cutlass
@@ -32,11 +33,12 @@ USE_FAKE_TENSOR = int(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", 0)) == 1
 pytestmark = pytest.mark.skipif(not SM100, reason="SM100 SwapAB integration")
 
 
-@pytest.fixture(autouse=True)
-def force_swapab(monkeypatch):
+@pytest.fixture(autouse=True, params=[True, False], ids=["cluster", "combine_kernel"])
+def force_swapab(monkeypatch, request):
     """Every forward requests SwapAB and fails if the request falls back to the standard kernel;
-    tests that set another backend opt out per call."""
-    require_swapab(monkeypatch)
+    tests that set another backend opt out per call. Each test runs with the selected splits on
+    the combine kernel, the default, and merged in-cluster wherever SwapAB allows it."""
+    require_swapab(monkeypatch, cluster_combine=request.param)
 
 
 @cute.jit
@@ -192,6 +194,40 @@ def test_oversplit_with_empty_splits():
     q, k, v = decode_inputs(length=513)
     used = torch.tensor([0, 257], device="cuda", dtype=torch.int32)
     check(q, k, v, ns=8, used=used, poison=True)
+
+
+# (decode_inputs kwargs, splits, forward kwargs): every head-dim family, odd and power-of-two
+# split counts, empty splits beside an empty sequence, and the combine options the forward takes
+# (fp16 or bf16 output, LSE or none).
+BITWISE_CASES = {
+    "hd128-ns5": (dict(ratio=4, length=4097), 5, {}),
+    "hd64-ns16": (dict(dq=64, dv=64, ratio=8, length=3000), 16, {}),
+    "hd96x128-ns3": (dict(dq=96, length=2049), 3, {}),
+    "hd256-ns8": (dict(dq=256, dv=256, length=2049), 8, {}),
+    "empty-ns7": (dict(length=1025), 7, dict(seqused_k=[0, 700])),
+    "fp16-ns4": (dict(length=2049, dtype=torch.float16), 4, {}),
+    "no_lse-ns6": (dict(length=2049), 6, dict(return_lse=False)),
+}
+
+
+@pytest.mark.parametrize("force_swapab", [False], indirect=True)
+@pytest.mark.parametrize("case", list(BITWISE_CASES))
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_cluster_combine_bitwise(case, monkeypatch):
+    """Merged in-cluster, the splits give the combine kernel's O and LSE bit for bit."""
+    inputs, ns, kwargs = BITWISE_CASES[case]
+    kwargs = dict(return_lse=True) | kwargs
+    if "seqused_k" in kwargs:
+        kwargs["seqused_k"] = torch.tensor(kwargs["seqused_k"], device="cuda", dtype=torch.int32)
+    q, k, v = decode_inputs(**inputs)
+    configs = record_fwd_configs(monkeypatch)
+    o, lse, *_ = _flash_attn_fwd(q, k, v, num_splits=ns, **kwargs)
+    cluster = replace(configs[-1], use_cluster_combine=True)
+    o_cluster, lse_cluster, *_ = _flash_attn_fwd(q, k, v, num_splits=ns, config=cluster, **kwargs)
+    if is_fake_mode():
+        return
+    assert torch.equal(o_cluster, o)
+    assert lse_cluster is lse is None or torch.equal(lse_cluster, lse)
 
 
 @pytest.mark.parametrize(
