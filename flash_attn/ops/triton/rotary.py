@@ -40,6 +40,7 @@ def rotary_kernel(
     CONJUGATE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    COPY_DIM: tl.constexpr = 0,
 ):
     BLOCK_K: tl.constexpr = triton.next_power_of_2(ROTARY_DIM)
     ROTARY_DIM_HALF = ROTARY_DIM // 2
@@ -74,6 +75,16 @@ def rotary_kernel(
     sin = tl.load(SIN, mask=mask_cs, other=0.0).to(tl.float32)
     if CONJUGATE:
         sin = -sin
+
+    # Copy the unrotated suffix in the same program as its prefix.
+    if COPY_DIM > 0:
+        rt = tl.arange(0, triton.next_power_of_2(COPY_DIM))
+        mask = (rh[:, None, None] < nheads) & (rm[None, :, None] < seqlen) & (rt[None, None, :] < COPY_DIM)
+        tail = (ROTARY_DIM + rt)[None, None, :]
+        x_tail = X + rh[:, None, None] * stride_x_nheads + rm[None, :, None] * stride_x_seqlen
+        out_tail = OUT + rh[:, None, None] * stride_out_nheads + rm[None, :, None] * stride_out_seqlen
+        values = tl.load(x_tail + tail * stride_x_headdim, mask=mask, other=0.0)
+        tl.store(out_tail + tail * stride_out_headdim, values, mask=mask)
 
     if not INTERLEAVED:
         # Load the 1st and 2nd halves of X, do calculation, then store to 1st and 2nd halves of OUT
@@ -147,8 +158,6 @@ def apply_rotary(
         assert seqlen_offsets + seqlen <= seqlen_ro
 
     output = torch.empty_like(x) if not inplace else x
-    if rotary_dim < headdim and not inplace:
-        output[..., rotary_dim:].copy_(x[..., rotary_dim:])
 
     grid = lambda META: (triton.cdiv(nheads, META["BLOCK_H"]), triton.cdiv(seqlen, META["BLOCK_M"]), batch)  # noqa
     BLOCK_M = 8 if rotary_dim <= 128 else 4
@@ -181,5 +190,6 @@ def apply_rotary(
             conjugate,
             BLOCK_M=BLOCK_M,
             BLOCK_H=2,
+            COPY_DIM=0 if inplace else headdim - rotary_dim,
         )
     return output

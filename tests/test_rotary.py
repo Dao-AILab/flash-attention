@@ -278,6 +278,20 @@ def test_rotary_emb_varlen_func(inplace, interleaved, rotary_fraction, seqlen_of
     assert torch.allclose(x_grad, x_pt.grad, rtol=rtol, atol=2 * atol)
 
 
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_partial_rotary_strided_suffix(interleaved):
+    # A non-power-of-two suffix, a partial head tile, and a strided input.
+    x = torch.randn(2, 13, 3, 224, device="cuda", dtype=torch.float16)[..., ::2].requires_grad_()
+    original = x.detach().clone()
+    cos, sin = generate_cos_sin(13, 64, x.device, x.dtype)
+    out = apply_rotary_emb(x, cos, sin, interleaved=interleaved)
+    grad = torch.randn_like(out)
+    dx, = torch.autograd.grad(out, x, grad)
+    assert torch.equal(out[..., 64:], original[..., 64:])
+    assert torch.equal(dx[..., 64:], grad[..., 64:])
+    assert torch.equal(x, original)
+
+
 def test_compilation_count():
     nheads = 4
     headdim = 128
