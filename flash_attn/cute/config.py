@@ -892,6 +892,17 @@ _SM80_FWD_99KIB_SMEM_BYTES = 99 * 1024
 
 def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> int:
     """Dynamic SMEM bytes for the one-stage, 16-bit SM80-style forward launch."""
+    if inputs.mxfp8_path == "qk":
+        qk_row_bytes = inputs.head_dim_padded
+        vo_row_bytes = inputs.head_dim_v_padded * 2
+        sf_bytes = 2 * round_up(ceil_div(inputs.head_dim_padded, 128) * 512, 128)
+        qkv_bytes = (
+            round_up(tile_m * qk_row_bytes, 1024)
+            + round_up(tile_n * qk_row_bytes, 1024)
+            + round_up(tile_n * vo_row_bytes, 1024)
+            + sf_bytes
+        )
+        return max(qkv_bytes, tile_m * vo_row_bytes)
     qk_row_bytes = inputs.head_dim_padded * 2
     vo_row_bytes = inputs.head_dim_v_padded * 2
     qkv_bytes = (
@@ -918,18 +929,21 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.sparse_q_block_size,
             )
         case 12:
-            tile_n = 64 if inputs.head_dim > 64 else 128
-            # These tiles were tuned for equal-width heads.
-            if (
-                inputs.dtype in ("torch.float16", "torch.bfloat16")
-                and inputs.head_dim == inputs.head_dim_v <= 256
-            ):
-                if inputs.head_dim > 64:
-                    tile_m, tile_n = 64, 64
-                elif inputs.causal:
-                    tile_m, tile_n = 64, 128
-                else:
-                    tile_m, tile_n = 128, 64
+            if inputs.mxfp8_path == "qk":
+                tile_m, tile_n = 128, 128
+            else:
+                tile_n = 64 if inputs.head_dim > 64 else 128
+                # These tiles were tuned for equal-width heads.
+                if (
+                    inputs.dtype in ("torch.float16", "torch.bfloat16")
+                    and inputs.head_dim == inputs.head_dim_v <= 256
+                ):
+                    if inputs.head_dim > 64:
+                        tile_m, tile_n = 64, 64
+                    elif inputs.causal:
+                        tile_m, tile_n = 64, 128
+                    else:
+                        tile_m, tile_n = 128, 64
 
     if (
         inputs.device_capacity in (8, 9, 12)
@@ -950,6 +964,7 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
         tile_m = inputs.sparse_q_block_size
     if (
         inputs.device_arch in _SM80_FWD_99KIB_ARCHS
+        and inputs.mxfp8_path != "qk"
         and sm80_fwd_smem_bytes(inputs, tile_m=tile_m, tile_n=tile_n) > _SM80_FWD_99KIB_SMEM_BYTES
     ):
         if fixed_sparse_m:
@@ -2532,13 +2547,21 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError(f"seqlen_k_per_split must be divisible by tile_n={config.tile_n}")
 
     capacity = inputs.device_capacity
-    if inputs.mxfp8_path is not None and capacity != 10:
-        raise ValueError(f"MXFP8 forward requires SM10x, got SM{capacity}")
+    if inputs.mxfp8_path == "pv" and capacity != 10:
+        raise ValueError(f"Native MXFP8 PV forward requires SM10x, got SM{capacity}")
+    if inputs.mxfp8_path == "qk" and capacity not in (10, 12):
+        raise ValueError(f"MXFP8 forward requires SM10x (or SM12x for QK-only), got SM{capacity}")
     if capacity != 9 and any(
         getattr(config, name) != value for name, value in _FWD_SM90_ONLY_NEUTRAL_FIELDS.items()
     ):
         raise ValueError(f"SM{capacity} forward does not expose SM90 MMA flags")
     if capacity not in (10, 11):
+        if inputs.mxfp8_path == "qk":
+            if inputs.head_dim not in (64, 128) or inputs.head_dim_v not in (64, 128):
+                raise ValueError(
+                    f"SM120 MXFP8 QK forward supports head dims 64 and 128, got "
+                    f"({inputs.head_dim}, {inputs.head_dim_v})"
+                )
         if inputs.device_arch in _SM80_FWD_99KIB_ARCHS:
             smem_bytes = sm80_fwd_smem_bytes(inputs, tile_m=config.tile_m, tile_n=config.tile_n)
             if smem_bytes > _SM80_FWD_99KIB_SMEM_BYTES:
@@ -2572,6 +2595,16 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 f"SM{capacity} forward does not support SM100-only options: "
                 + ", ".join(f"{n}={getattr(config, n)} (needs {neutral[n]})" for n in mismatched)
             )
+        if inputs.mxfp8_path == "qk":
+            if (
+                config.tile_m != 128
+                or config.tile_n != 128
+                or config.num_splits != 1
+                or config.pack_gqa
+            ):
+                raise ValueError(
+                    "MXFP8 forward requires 128 x 128 tiles, one split, and no PackGQA"
+                )
         validate_registers(config)
         return
 
