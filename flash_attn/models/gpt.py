@@ -59,6 +59,12 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _is_column_parallel_linear(module: nn.Module) -> bool:
+    # ColumnParallelLinear is None when fused_dense_lib is not installed, and isinstance
+    # raises a TypeError when given None as the class.
+    return ColumnParallelLinear is not None and isinstance(module, ColumnParallelLinear)
+
+
 def create_mixer_cls(config, layer_idx=None, process_group=None, device=None, dtype=None):
     factory_kwargs = {"device": device, "dtype": dtype}
     head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
@@ -658,11 +664,11 @@ class GPTLMHeadModel(GPTPreTrainedModel, GenerationMixin):
             lm_logits = self.lm_head(hidden_states)
         else:
             lm_head_weight = F.normalize(self.lm_head.weight)
-            if isinstance(self.lm_head, ColumnParallelLinear) and self.lm_head.sequence_parallel:
+            if _is_column_parallel_linear(self.lm_head) and self.lm_head.sequence_parallel:
                 hidden_states = all_gather(hidden_states, self.lm_head.process_group)
             lm_logits = F.linear(hidden_states, lm_head_weight, bias=self.lm_head.bias)
         # During inference, we want the full logit for sampling
-        if isinstance(self.lm_head, ColumnParallelLinear) and inference_params is not None:
+        if _is_column_parallel_linear(self.lm_head) and inference_params is not None:
             lm_logits, _ = all_gather_raw(lm_logits, self.lm_head.process_group)
             lm_logits = rearrange(lm_logits, "(n b) ... d -> b ... (n d)", b=b)
         CausalLMOutput = namedtuple("CausalLMOutput", ["logits"])
