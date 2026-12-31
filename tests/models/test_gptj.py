@@ -23,6 +23,37 @@ def test_gptj_state_dict(model_name):
         assert state_dict[k].shape == pretrained_state_dict[k].shape
 
 
+def test_gptj_remap_state_dict_without_attn_buffers():
+    """remap_state_dict_hf_gptj must accept checkpoints saved by recent versions of
+    transformers, where the causal-mask buffers (attn.bias, attn.masked_bias) are
+    non-persistent and not in the state dict. Compare with the HF model on a small random model.
+    """
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    hf_config = GPTJConfig(
+        vocab_size=128, n_embd=64, n_layer=2, n_head=4, rotary_dim=8, n_positions=64
+    )
+    model_hf = GPTJForCausalLM(hf_config).to(device=device, dtype=torch.float32).eval()
+    buffer_suffixes = (".attn.bias", ".attn.masked_bias")
+    hf_state_dict = {
+        k: v for k, v in model_hf.state_dict().items() if not k.endswith(buffer_suffixes)
+    }
+    config = gptj_config_to_gpt2_config(hf_config)
+    config.use_flash_attn = False
+    config.fused_bias_fc = False
+    config.fused_mlp = False
+    config.fused_dropout_add_ln = False
+    config.residual_in_fp32 = True
+    model = GPTLMHeadModel(config, device=device, dtype=torch.float32).eval()
+    model.load_state_dict(remap_state_dict_hf_gptj(hf_state_dict, config))
+
+    input_ids = torch.randint(0, hf_config.vocab_size, (2, 32), device=device)
+    with torch.no_grad():
+        logits = model(input_ids).logits[..., : hf_config.vocab_size]
+        logits_hf = model_hf(input_ids).logits
+    torch.testing.assert_close(logits, logits_hf, rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.parametrize("model_name", ["EleutherAI/gpt-j-6B", "togethercomputer/GPT-JT-6B-v1"])
 def test_gptj_optimized(model_name):
     """Check that our implementation of GPT-J (with all optimizations enabled) matches the

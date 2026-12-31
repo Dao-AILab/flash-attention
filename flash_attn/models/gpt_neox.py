@@ -66,8 +66,8 @@ def remap_state_dict_hf_gpt_neox(state_dict, config):
     # Attention
     for l in range(config.n_layer):
         # We don't store these biases
-        state_dict.pop(f"transformer.layers.{l}.attention.bias")
-        state_dict.pop(f"transformer.layers.{l}.attention.masked_bias")
+        state_dict.pop(f"transformer.layers.{l}.attention.bias", None)
+        state_dict.pop(f"transformer.layers.{l}.attention.masked_bias", None)
         # We don't store these
         state_dict.pop(f"transformer.layers.{l}.attention.rotary_emb.inv_freq", None)
         # GPT-NeoX stores Wqkv as ((nheads 3 headdim), hidden_dim)
