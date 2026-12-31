@@ -133,3 +133,52 @@ def test_cross_entropy_leading_neg_inf_blocks(
     out_pt.backward(grad_out)
     assert torch.isfinite(logits.grad).all()
     assert torch.allclose(logits.grad, logits_pt.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32] + ([torch.bfloat16] if is_sm8x else [])
+)
+@pytest.mark.parametrize("reduction", ["none", "mean"])
+@pytest.mark.parametrize("inplace_backward", [False, True])
+@pytest.mark.parametrize("lse_square_scale", [0.0, 1e-2])
+def test_cross_entropy_ignored_all_neg_inf_row(
+    reduction, inplace_backward, lse_square_scale, dtype
+):
+    """An ignored row whose entire logits are -inf must produce exact zero gradients (no NaN)."""
+    device = "cuda"
+    rtol, atol = (1e-5, 1e-6) if dtype == torch.float32 else (1e-3, 1e-4)
+    torch.random.manual_seed(0)
+
+    logits_pt = torch.randn((4, 1024), device=device, dtype=dtype)
+    logits_pt[0, :] = float("-inf")
+    labels = torch.tensor([-100, 3, 7, 11], device=device, dtype=torch.long)
+
+    logits_pt.requires_grad_(True)
+    logits = logits_pt.detach().clone().requires_grad_(True)
+
+    model = CrossEntropyLoss(
+        reduction=reduction,
+        inplace_backward=inplace_backward,
+        lse_square_scale=lse_square_scale,
+    )
+    out = model(logits, labels)
+    if reduction == "none":
+        loss = out.mean()
+    else:
+        loss = out
+
+    assert torch.isfinite(out).all()
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+    assert (logits.grad[0] == 0).all()
+
+    # Check non-ignored rows against PyTorch reference.
+    valid_logits = logits_pt[1:].detach().clone().requires_grad_(True)
+    valid_labels = labels[1:]
+    out_pt = F.cross_entropy(valid_logits.float(), valid_labels, reduction="none")
+    if lse_square_scale > 0.0:
+        lse_pt = torch.logsumexp(valid_logits.float(), dim=-1)
+        out_pt = out_pt + lse_square_scale * (lse_pt**2)
+    loss_pt = out_pt.sum() / (4 if reduction == "none" else 3)
+    loss_pt.backward()
+    assert torch.allclose(logits.grad[1:], valid_logits.grad, rtol=rtol, atol=atol)
