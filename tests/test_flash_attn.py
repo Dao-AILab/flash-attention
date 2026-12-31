@@ -3089,3 +3089,31 @@ def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
     assert torch.equal(out_kv, torch.zeros_like(q_kv))
     assert torch.isinf(lse_kv).all()
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_flash_attn_zero_head_dim_rejected(dtype):
+    # head_dim == 0 used to pass the forward and crash the backward with an illegal memory access.
+    from flash_attn.flash_attn_interface import flash_attn_gpu
+
+    device = "cuda"
+    match = "head_size must be positive"
+    batch, seqlen, nheads = 1, 16, 2
+    q, k, v = [torch.empty(batch, seqlen, nheads, 0, device=device, dtype=dtype) for _ in range(3)]
+    lse = torch.zeros(batch, nheads, seqlen, device=device, dtype=torch.float32)
+
+    with pytest.raises(RuntimeError, match=match):
+        flash_attn_func(q, k, v, softmax_scale=1.0)
+    with pytest.raises(RuntimeError, match=match):
+        flash_attn_with_kvcache(q, k, v, softmax_scale=1.0)
+    with pytest.raises(RuntimeError, match=match):
+        flash_attn_gpu.bwd(q, q, k, v, q, lse, None, None, None, None,
+                           0.0, 1.0, False, -1, -1, 0.0, False, None, None)
+
+    qf, kf, vf = [x.view(batch * seqlen, nheads, 0) for x in (q, k, v)]
+    cu = torch.arange(0, batch * seqlen + 1, seqlen, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match=match):
+        flash_attn_varlen_func(qf, kf, vf, cu, cu, seqlen, seqlen, softmax_scale=1.0)
+    with pytest.raises(RuntimeError, match=match):
+        flash_attn_gpu.varlen_bwd(qf, qf, kf, vf, qf, lse, None, None, None, cu, cu, None,
+                                  seqlen, seqlen, 0.0, 1.0, False, False, -1, -1, 0.0, False, None, None)
