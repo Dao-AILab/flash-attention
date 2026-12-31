@@ -1142,7 +1142,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
 
     const index_t lse_size = static_cast<index_t>(params.b) * params.h * params.seqlen_q;
 
-    const index_t row_offset_lse = bidx * kBlockM;
+    const index_t row_offset_lse = static_cast<index_t>(bidx) * kBlockM;
     Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lseaccum_ptr) + row_offset_lse),
                                    Shape<Int<kMaxSplits>, Int<kBlockM>>{},
                                    make_stride(lse_size, _1{}));
@@ -1154,9 +1154,12 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
 
     // This layout maps row_offset_lse to {bidh, q_offset, bidb} or {bidh, bidb, q_offset}.
     Layout flat_layout = make_layout(lse_size);
-    Layout orig_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b));
-    auto transposed_stride = params.seqlenq_ngroups_swapped ? make_stride(params.b, params.seqlen_q * params.b, 1) : make_stride(1, params.seqlen_q * params.b, params.seqlen_q);
-    Layout remapped_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b), transposed_stride);
+    auto lse_shape = make_shape(static_cast<index_t>(params.seqlen_q), static_cast<index_t>(params.h), static_cast<index_t>(params.b));
+    Layout orig_layout = make_layout(lse_shape);
+    auto transposed_stride = params.seqlenq_ngroups_swapped
+        ? make_stride(static_cast<index_t>(params.b), static_cast<index_t>(params.seqlen_q) * params.b, index_t(1))
+        : make_stride(index_t(1), static_cast<index_t>(params.seqlen_q) * params.b, static_cast<index_t>(params.seqlen_q));
+    Layout remapped_layout = make_layout(lse_shape, transposed_stride);
     Layout final_layout = cute::composition(remapped_layout, cute::composition(orig_layout, flat_layout));
 
     Tensor gLSE_unpadded = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr)), final_layout);
@@ -1169,7 +1172,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
     for (int l = 0; l < kNLsePerThread; ++l) {
         const int row = l * kRowsPerLoadLSE + tidx / kBlockM;
         const int col = tidx % kBlockM;
-        ElementAccum lse = (row < params.num_splits && col < lse_size - bidx * kBlockM) ? gLSEaccum(row, col) : -INFINITY;
+        ElementAccum lse = (row < params.num_splits && col < lse_size - row_offset_lse) ? gLSEaccum(row, col) : -INFINITY;
         if (row < kMaxSplits) { sLSE[row][col] = lse; }
         // if (bidx == 0 && tidx < 32) { printf("tidx = %d, row = %d, col = %d, lse = %f\n", tidx, row, col, lse); }
     }
@@ -1254,9 +1257,10 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
         for (int k = 0; k < size(tOpOaccum); ++k) { tOpOaccum(k) = get<1>(tOcOaccum(0, 0, k)) < params.d; }
     }
     // Load Oaccum in then scale and accumulate to O
+    const int max_MN = static_cast<int>(cute::min(static_cast<index_t>(kBlockM), cute::max(index_t(0), lse_size - row_offset_lse)));
     for (int split = 0; split < params.num_splits; ++split) {
         FLASH_NAMESPACE::copy</*Is_even_MN=*/false, Is_even_K>(
-            gmem_tiled_copy_Oaccum, tOgOaccum, tOrOaccum, tOcOaccum, tOpOaccum, params.b * params.h * params.seqlen_q - bidx * kBlockM
+            gmem_tiled_copy_Oaccum, tOgOaccum, tOrOaccum, tOcOaccum, tOpOaccum, max_MN
         );
         #pragma unroll
         for (int m = 0; m < size<1>(tOrOaccum); ++m) {
@@ -1277,14 +1281,15 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
 
     Tensor rO = FLASH_NAMESPACE::convert_type<Element>(tOrO);
     // Write to gO
+    const index_t h_seqlen_q = static_cast<index_t>(params.h) * params.seqlen_q;
     #pragma unroll
     for (int m = 0; m < size<1>(rO); ++m) {
-        const int idx = bidx * kBlockM + get<0>(tOcOaccum(0, m, 0));
-        if (idx < params.b * params.h * params.seqlen_q) {
-            const int batch_idx = idx / (params.h * params.seqlen_q);
-            const int head_idx = (idx - batch_idx * (params.h * params.seqlen_q)) / params.seqlen_q;
+        const index_t idx = row_offset_lse + get<0>(tOcOaccum(0, m, 0));
+        if (idx < lse_size) {
+            const index_t batch_idx = idx / h_seqlen_q;
+            const index_t head_idx = (idx - batch_idx * h_seqlen_q) / params.seqlen_q;
             // The index to the rows of Q
-            const int row = idx - batch_idx * (params.h * params.seqlen_q) - head_idx * params.seqlen_q;
+            const index_t row = idx - batch_idx * h_seqlen_q - head_idx * params.seqlen_q;
             auto o_ptr = reinterpret_cast<Element *>(params.o_ptr) + batch_idx * params.o_batch_stride
                 + head_idx * params.o_head_stride + row * params.o_row_stride;
             #pragma unroll
