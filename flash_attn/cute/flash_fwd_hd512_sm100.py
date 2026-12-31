@@ -1375,6 +1375,7 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                 stage_q = k_state.index
                 if const_expr(self.use_cpasync_kv):
                     pipeline_K.consumer_wait(k_state)
+                    cute.arch.fence_view_async_shared()
                     fa_sm100_utils.tcgen05_fence_after_thread_sync()
                     utccp(a_Q, tSrKd[None, None, None, stage_q], sKd[None, None, None, stage_q])
                 else:
@@ -1442,6 +1443,7 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         stage = k_state.index
         if const_expr(self.use_cpasync_kv):
             pipeline_K.consumer_wait(k_state)
+            cute.arch.fence_view_async_shared()
             fa_sm100_utils.tcgen05_fence_after_thread_sync()
             gemm_Sd(
                 tCrB=tSrKd[None, None, None, stage],
@@ -1492,6 +1494,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
     ):
         pipeline_P.consumer_wait(p_state)
         pipeline_V.consumer_wait(v_state)
+        if const_expr(self.use_cpasync_kv):
+            cute.arch.fence_view_async_shared()
         fa_sm100_utils.tcgen05_fence_after_thread_sync()
         stage = v_state.index
         pipeline_O0.producer_acquire(o0_state)
