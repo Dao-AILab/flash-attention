@@ -3888,3 +3888,90 @@ def test_flash_attn_mla_runs_from_disk_cache(mla_1cta, monkeypatch, tmp_path):
     if is_fake_mode():
         return
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("direction", ["fwd", "bwd"])
+def test_flash_attn_mla_2cta_sm100_clc_barrier_not_nested(direction, tmp_path):
+    """2-CTA SM100 MLA kernels must not nest barrier.cluster.arrive/wait around CLC init.
+
+    PTX ISA 9.7.13.15 forbids issuing another barrier.cluster.arrive before the prior
+    arrive is paired with barrier.cluster.wait. Passing defer_sync=True to
+    PipelineClcFetchAsync.create keeps initialization inside the single pipeline_init
+    bracket.
+    """
+    import re
+    import subprocess
+    import sys
+
+    if not (
+        IS_SM100
+        or IS_SM110
+        or (USE_FAKE_TENSOR and os.getenv("CUTE_DSL_ARCH", "").startswith("sm_100"))
+    ):
+        pytest.skip("requires SM100/SM110 or fake-tensor SM100 compilation")
+    if os.getenv("FLASH_ATTENTION_TEST_EXPECT_CACHED") == "1":
+        pytest.skip("compile-only PTX check runs in pass 1")
+    script = r"""
+import sys, torch
+from flash_attn.cute.interface import _flash_attn_bwd_sparse_mla, _flash_attn_fwd
+from flash_attn.cute.testing import maybe_fake_tensor_mode
+
+direction = sys.argv[1]
+
+@maybe_fake_tensor_mode(True)
+def compile_target():
+    q = torch.randn(1, 16, 128, 64, device="cuda", dtype=torch.bfloat16)
+    qv = torch.randn(1, 16, 128, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 256, 1, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 256, 1, 512, device="cuda", dtype=torch.bfloat16)
+    if direction == "fwd":
+        _flash_attn_fwd(q, k, v, qv=qv)
+    else:
+        o = torch.randn(1, 16, 128, 512, device="cuda", dtype=torch.bfloat16)
+        do = torch.randn_like(o)
+        lse = torch.randn(1, 128, 16, device="cuda", dtype=torch.float32)
+        topk = torch.zeros(1, 16, 128, device="cuda", dtype=torch.int32)
+        _flash_attn_bwd_sparse_mla(q, k, v, qv, o, do, lse, None, None, topk, recompute_p=True)
+
+compile_target()
+"""
+    env = dict(
+        os.environ,
+        FLASH_ATTENTION_FAKE_TENSOR="1",
+        FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED="0",
+        FLASH_ATTENTION_MLA_1CTA="0",
+        CUTE_DSL_KEEP_PTX="1",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+    )
+    env.setdefault("CUTE_DSL_ARCH", "sm_100a")
+    env.setdefault("FLASH_ATTENTION_NUM_SMS", "148")
+    proc = subprocess.run([sys.executable, "-c", script, direction], env=env, capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+
+    marker = "FlashAttentionMLAForwardSm100" if direction == "fwd" else "FlashAttentionSparseMLABackwardSm100"
+    ptx_files = [p for p in sorted(tmp_path.rglob("*.ptx")) if marker in p.name]
+    assert len(ptx_files) == 1, (
+        f"expected one PTX for {marker}, found {[p.name for p in sorted(tmp_path.rglob('*.ptx'))]}"
+    )
+
+    events = []
+    depth = 0
+    max_depth = 0
+    for lineno, line in enumerate(
+        ptx_files[0].read_text(encoding="utf-8").splitlines(), 1
+    ):
+        stripped = line.strip()
+        if re.match(r"barrier\.cluster\.arrive\b", stripped):
+            depth += 1
+            max_depth = max(max_depth, depth)
+            events.append((lineno, stripped, depth))
+        elif re.match(r"barrier\.cluster\.wait\b", stripped):
+            depth -= 1
+            assert depth >= 0, (
+                f"unmatched barrier.cluster.wait at line {lineno}: {events}"
+            )
+            events.append((lineno, stripped, depth))
+    assert events, f"expected barrier.cluster.arrive/wait in {ptx_files[0].name}"
+    assert max_depth == 1 and depth == 0, (
+        f"nested or unbalanced cluster barriers in {ptx_files[0].name}: max_depth={max_depth}, end_depth={depth}, events={events}"
+    )

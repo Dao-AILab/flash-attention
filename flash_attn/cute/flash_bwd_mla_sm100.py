@@ -1178,6 +1178,24 @@ class FlashAttentionSparseMLABackwardSm100:
                     pipeline_dKr = make_pipeline(UmmaAsync, storage.mbar_ptr_dKr, self.num_stages_dKr, mma_warp, epi_threads_cluster)
         # fmt: on
 
+        clc_pipeline = None
+        if const_expr(self.use_clc_scheduler):
+            clc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
+            num_clc_consumer_warps_per_cta = self.num_threads // cute.arch.WARP_SIZE
+            num_clc_consumer_warps = num_clc_consumer_warps_per_cta * self.cta_group_size
+            clc_pipeline_consumer_group = pipeline.CooperativeGroup(
+                pipeline.Agent.Thread, cute.arch.WARP_SIZE * num_clc_consumer_warps
+            )
+            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
+                barrier_storage=storage.clc_mbar_ptr.data_ptr(),
+                num_stages=self.sched_stages,
+                producer_group=clc_pipeline_producer_group,
+                consumer_group=clc_pipeline_consumer_group,
+                tx_count=16,
+                cta_layout_vmnk=cta_layout_vmnk,
+                defer_sync=True,
+            )
+
         # ==== Zero-fill the gathered-V smem stages ====
         # Masked top-k slots skip their cp.async in the gather, so the FIRST
         # fill round of each sV stage otherwise feeds whatever smem held at
@@ -1299,14 +1317,6 @@ class FlashAttentionSparseMLABackwardSm100:
 
         if const_expr(self.use_clc_scheduler):
             clc_response_ptr = storage.clc_response.data_ptr()
-            clc_mbar_ptr = storage.clc_mbar_ptr.data_ptr()
-
-            clc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
-            num_clc_consumer_warps_per_cta = self.num_threads // cute.arch.WARP_SIZE
-            num_clc_consumer_warps = num_clc_consumer_warps_per_cta * self.cta_group_size
-            clc_pipeline_consumer_group = pipeline.CooperativeGroup(
-                pipeline.Agent.Thread, cute.arch.WARP_SIZE * num_clc_consumer_warps
-            )
             sched_ctx = SchedulerState.create_clc(
                 hw_scheduler=ClcDynamicPersistentTileScheduler.create(
                     self.tile_scheduler_cls.clc_problem_shape(tile_sched_params),
@@ -1314,14 +1324,7 @@ class FlashAttentionSparseMLABackwardSm100:
                     cute.arch.grid_dim(),
                     clc_response_ptr,
                 ),
-                pipeline=pipeline.PipelineClcFetchAsync.create(
-                    barrier_storage=clc_mbar_ptr,
-                    num_stages=self.sched_stages,
-                    producer_group=clc_pipeline_producer_group,
-                    consumer_group=clc_pipeline_consumer_group,
-                    tx_count=16,
-                    cta_layout_vmnk=cta_layout_vmnk,
-                ),
+                pipeline=clc_pipeline,
                 consumer_state=pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.sched_stages
                 ),
