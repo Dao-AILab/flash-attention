@@ -3089,3 +3089,19 @@ def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
     assert torch.equal(out_kv, torch.zeros_like(q_kv))
     assert torch.isinf(lse_kv).all()
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_flash_attn_kvcache_append_empty_q_rejected(dtype):
+    # The append is done by the forward kernel, which cannot run with seqlen_q == 0.
+    device = "cuda"
+    batch, nheads, d = 2, 4, 64
+    q = torch.empty(batch, 0, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.zeros(batch, 16, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.zeros(batch, 16, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch, 3, nheads, d, device=device, dtype=dtype)
+    v = torch.randn(batch, 3, nheads, d, device=device, dtype=dtype)
+    cache_seqlens = torch.zeros(batch, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="Appending to the KV cache requires seqlen_q > 0"):
+        flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens)
+    assert torch.equal(k_cache, torch.zeros_like(k_cache))
