@@ -463,7 +463,8 @@ public:
         if (m_block >= cute::ceil_div(max_idx, Int<kBlockM>{})) { return; }
 
         int const num_splits = params.num_splits_dynamic_ptr ? params.num_splits_dynamic_ptr[maybe_virtual_batch] : get<1>(params.shape_LSE_partial);
-        if (num_splits <= 1) { return; }
+        // The forward epilogue writes the final result for dynamically unsplit batches.
+        if (params.num_splits_dynamic_ptr && num_splits <= 1) { return; }
 
         cutlass::FastDivmod seqlen_divmod_dynamic(seqlen);
 

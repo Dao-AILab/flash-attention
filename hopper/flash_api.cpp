@@ -1597,7 +1597,7 @@ mha_combine(at::Tensor out_partial,         // num_splits x batch_size x seqlen 
     const int seqlen = sizes[2];
     const int num_heads = sizes[3];
     const int head_size_og = sizes[4];
-    TORCH_CHECK(num_splits <= 256, "FlashAttention combine only supports num_splits at most 256");
+    TORCH_CHECK(num_splits >= 1 && num_splits <= 256, "FlashAttention combine requires between 1 and 256 splits");
 
     CHECK_SHAPE(out_partial, num_splits, batch_size, seqlen, num_heads, head_size_og);
     CHECK_SHAPE(lse_partial, num_splits, batch_size, seqlen, num_heads);
@@ -1664,10 +1664,9 @@ mha_combine(at::Tensor out_partial,         // num_splits x batch_size x seqlen 
         run_mha_fwd_combine(params, stream, false /*enable_pdl*/);
     }
 
-    at::Tensor out_padded = out;
     if (head_size_og % alignment != 0) {
         out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
-        // if (out_.has_value()) { out_.value().copy_(out); }
+        if (out_.has_value()) { out = out_->copy_(out); }
     }
 
     return {out, softmax_lse};
