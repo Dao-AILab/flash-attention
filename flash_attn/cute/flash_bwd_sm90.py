@@ -1908,6 +1908,7 @@ class FlashAttentionBackwardSm90:
         # warp-local thread index (dQaccum_store runs on warp 1, global tidx 32-63)
         warp_local_tidx = tidx % cute.arch.WARP_SIZE
         read_flag = const_expr(not self.deterministic)
+        dQ_semaphore_val = Int32(0)
 
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
@@ -1986,6 +1987,7 @@ class FlashAttentionBackwardSm90:
                                 warp_local_tidx,
                                 0,  # flag_offset
                                 lock_value,
+                                dQ_semaphore_val,
                             )
 
                         for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
@@ -2004,6 +2006,16 @@ class FlashAttentionBackwardSm90:
 
                         # Semaphore release: signal that this n_block is done with this m_block
                         if const_expr(self.deterministic):
+                            # Load the next m_block's semaphore here so the load overlaps the wait
+                            # for this m_block's adds. After the release its latency is serial on
+                            # this warp, whose loop is as long as the MMA warps'.
+                            dQ_semaphore_val = Int32(0)
+                            if iter_idx + 1 < loop_count:
+                                dQ_semaphore_val = barrier.load(
+                                    mdQ_semaphore_cur[(m_block_safe + 1, None)].iterator,
+                                    warp_local_tidx,
+                                    0,  # flag_offset
+                                )
                             cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
                             barrier.arrive_inc(
                                 mdQ_semaphore_cur[(m_block_safe, None)].iterator,

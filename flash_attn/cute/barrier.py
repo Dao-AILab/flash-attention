@@ -53,10 +53,26 @@ def red_release(
 
 
 @cute.jit
-def wait_eq(lock_ptr: cute.Pointer, thread_idx: int | Int32, flag_offset: int, val: Int32) -> None:
+def load(lock_ptr: cute.Pointer, thread_idx: int | Int32, flag_offset: int) -> Int32:
+    """One acquire load of the flag, to hand to wait_eq as read_val."""
+    flag_ptr = lock_ptr + flag_offset
+    read_val = Int32(0)
+    if thread_idx == 0:
+        read_val = ld_acquire(flag_ptr)
+    return read_val
+
+
+@cute.jit
+def wait_eq(
+    lock_ptr: cute.Pointer,
+    thread_idx: int | Int32,
+    flag_offset: int,
+    val: Int32,
+    read_val: int | Int32 = 0,
+) -> None:
     flag_ptr = lock_ptr + flag_offset
     if thread_idx == 0:
-        read_val = Int32(0)
+        read_val = Int32(read_val)
         while read_val != val:
             read_val = ld_acquire(flag_ptr)
 
