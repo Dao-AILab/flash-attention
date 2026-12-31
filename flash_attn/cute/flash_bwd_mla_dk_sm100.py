@@ -52,6 +52,16 @@ from flash_attn.cute.compat import (
     get_smem_capacity_in_bytes,
 )
 from flash_attn.cute.copy_utils import atomic_add_fp32x4, tiled_copy_2d
+from flash_attn.cute.flash_bwd_mla_det_reduce import (
+    DUP_NEXT_SHIFT,
+    DUP_OWNER_MASK,
+    build_smem_dup_chain,
+)
+from flash_attn.cute.tile_scheduler import (
+    DeterministicFoldedPartitionScheduler,
+    SchedulingMode,
+    TileSchedulerArguments,
+)
 from flash_attn.cute.utils import get_batch_from_cu_tensor
 
 
@@ -80,11 +90,13 @@ class dKGemmKernel:
         heads: int,
         dim: int,
         varlen: bool,
+        deterministic: bool = False,
     ):
         self.varlen = varlen
         self.topk = topk
         self.heads = heads
         self.dim = dim
+        self.deterministic = deterministic
         # A operand dS'^T: (total_q, heads, topk), topk-major
         self.ab_dtype = cutlass.BFloat16
         self.a_major_mode = cute.nvgpu.OperandMajorMode.MN
@@ -157,15 +169,31 @@ class dKGemmKernel:
             assert cuSeqlensQ is not None
             assert cuSeqlensK is not None
 
+        num_det_workers = Int32(1)
+        dk_worker_stride = cutlass.Int64(0)
+        if const_expr(self.deterministic):
+            assert not self.use_2cta_instrs, "deterministic dK kernel requires 1-CTA mode"
+            num_det_workers = dKaccum.shape[0]
+            dk_worker_stride = cutlass.Int64(dKaccum.stride[0])
+            # Strip the leading worker mode here so downstream layout setup stays unchanged;
+            # each CTA offsets by Int64(worker_idx) * dk_worker_stride (supports >2**31 elems).
+            dKaccum = cute.make_tensor(
+                dKaccum.iterator, cute.make_layout(dKaccum.shape[1:], stride=dKaccum.stride[1:])
+            )
+
         # For non-varlen, group batch and seqlen modes into token mode
         if const_expr(not self.varlen):
-            batch_divmod = cute.FastDivmodDivisorV2(dS.shape[0])
+            batch_size_q = dS.shape[0]
+            seqlen_q_per_batch = dS.shape[1]
+            batch_divmod = cute.FastDivmodDivisorV2(batch_size_q)
             seqlen_k_static = dKaccum.shape[1]
             dS = cute.group_modes(dS, 0, 2)
             I = cute.group_modes(I, 0, 2)
             Q = cute.group_modes(Q, 0, 2)
             dKaccum = cute.group_modes(dKaccum, 0, 2)
         else:
+            batch_size_q = Int32(1)
+            seqlen_q_per_batch = dS.shape[0]
             batch_divmod = cute.FastDivmodDivisorV2(0)
             seqlen_k_static = Int32(0)
 
@@ -348,14 +376,37 @@ class dKGemmKernel:
         # Compute grid size and set up tile scheduler
         total_q = cute.size(dS_mkl.shape[2])
         cluster_shape_mnl = (*self.cluster_shape_mn, 1)
-        num_ctas_mnl = (self.cluster_shape_mn[0] * total_q, self.cluster_shape_mn[1], 1)
-        self.tile_sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
-            num_ctas_mnl, cluster_shape_mnl
-        )
-        grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(self.tile_sched_params)
+        if const_expr(self.deterministic):
+            det_sched_args = TileSchedulerArguments(
+                num_block=seqlen_q_per_batch,
+                num_head=Int32(1),
+                num_batch=batch_size_q,
+                num_splits=num_det_workers,
+                seqlen_k=Int32(0),
+                headdim=self.dim,
+                headdim_v=self.dim,
+                total_q=total_q,
+                tile_shape_mn=(1, 1),
+                cluster_shape_mn=self.cluster_shape_mn,
+                use_cluster_idx=False,
+            )
+            self.tile_sched_params = DeterministicFoldedPartitionScheduler.to_underlying_arguments(
+                det_sched_args, scheduling_mode=SchedulingMode.STATIC
+            )
+            grid = DeterministicFoldedPartitionScheduler.get_grid_shape(self.tile_sched_params)
+        else:
+            num_ctas_mnl = (self.cluster_shape_mn[0] * total_q, self.cluster_shape_mn[1], 1)
+            self.tile_sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
+                num_ctas_mnl, cluster_shape_mnl
+            )
+            grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(self.tile_sched_params)
 
         # Define shared storage for kernel
         buffer_align_bytes = 1024
+        clc_mbar_size = 0 if self.deterministic else 2
+        clc_resp_size = 0 if self.deterministic else 4
+        det_dup_size = self.mma_tiler_dK[0] if self.deterministic else 0
+        det_flag_size = len(self.epilogue_warp_id) if self.deterministic else 0
 
         @cute.struct
         class SharedStorage:
@@ -364,8 +415,10 @@ class dKGemmKernel:
             acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
             tmem_dealloc_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
-            clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
-            clc_response: cute.struct.MemRange[cutlass.Int32, 4]
+            clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, clc_mbar_size]
+            clc_response: cute.struct.MemRange[cutlass.Int32, clc_resp_size]
+            sEpiDupInfo: cute.struct.MemRange[Int32, det_dup_size]
+            sEpiHasDup: cute.struct.MemRange[Int32, det_flag_size]
             sI: cute.struct.Align[
                 cute.struct.MemRange[self.idx_dtype, cute.cosize(self.I_smem_layout_staged)],
                 buffer_align_bytes,
@@ -382,6 +435,11 @@ class dKGemmKernel:
                 cute.struct.MemRange[self.c_dtype, cute.cosize(self.dK_smem_layout_staged)],
                 buffer_align_bytes,
             ]
+
+        smem_cap = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
+        assert SharedStorage.size_in_bytes() <= smem_cap, (
+            f"SharedStorage {SharedStorage.size_in_bytes()} B exceeds sm_100 capacity {smem_cap} B"
+        )
 
         # Launch the kernel synchronously
         self.kernel(
@@ -405,6 +463,8 @@ class dKGemmKernel:
             self.I_smem_layout_staged,
             self.epi_tile_dK,
             self.tile_sched_params,
+            batch_size_q,
+            dk_worker_stride,
             SharedStorage,
         ).launch(
             grid=grid,
@@ -436,7 +496,12 @@ class dKGemmKernel:
         dK_smem_layout_staged: Union[cute.ComposedLayout, cute.Layout],
         I_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
         epi_tile_dK: cute.Tile,
-        tile_sched_params: utils.ClcDynamicPersistentTileSchedulerParams,
+        tile_sched_params: Union[
+            utils.ClcDynamicPersistentTileSchedulerParams,
+            DeterministicFoldedPartitionScheduler.Params,
+        ],
+        batch_size_q: Int32,
+        dk_worker_stride: cutlass.Int64,
         SharedStorage: cutlass.Constexpr[Callable],
     ):
         warp_idx = cute.arch.warp_idx()
@@ -515,21 +580,27 @@ class dKGemmKernel:
         )
 
         # Initialize clc_pipeline (barrier) and states
-        clc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
-        cluster_size = cute.size(self.cluster_shape_mn)
-        num_clc_consumer_threads = 32 * (1 + cluster_size * (1 + len(self.epilogue_warp_id) + 1))
-        clc_pipeline_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, num_clc_consumer_threads
-        )
-        clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-            barrier_storage=storage.clc_mbar_ptr.data_ptr(),
-            num_stages=self.num_clc_stage,
-            producer_group=clc_pipeline_producer_group,
-            consumer_group=clc_pipeline_consumer_group,
-            tx_count=self.num_clc_response_bytes,
-            cta_layout_vmnk=cluster_layout_vmnk,
-            defer_sync=True,
-        )
+        clc_pipeline = None
+        clc_response_ptr = None
+        clc_consumer_state = None
+        if const_expr(not self.deterministic):
+            clc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
+            cluster_size = cute.size(self.cluster_shape_mn)
+            num_clc_consumer_threads = 32 * (
+                1 + cluster_size * (1 + len(self.epilogue_warp_id) + 1)
+            )
+            clc_pipeline_consumer_group = pipeline.CooperativeGroup(
+                pipeline.Agent.Thread, num_clc_consumer_threads
+            )
+            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
+                barrier_storage=storage.clc_mbar_ptr.data_ptr(),
+                num_stages=self.num_clc_stage,
+                producer_group=clc_pipeline_producer_group,
+                consumer_group=clc_pipeline_consumer_group,
+                tx_count=self.num_clc_response_bytes,
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            )
 
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
@@ -547,12 +618,11 @@ class dKGemmKernel:
         # Cluster arrive after barrier init
         pipeline_init_arrive(cluster_shape_mn=cluster_layout_vmnk, is_relaxed=True)
 
-        # Initial clc response pointer
-        clc_response_ptr = storage.clc_response.data_ptr()
-
-        clc_consumer_state = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Consumer, self.num_clc_stage
-        )
+        if const_expr(not self.deterministic):
+            clc_response_ptr = storage.clc_response.data_ptr()
+            clc_consumer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self.num_clc_stage
+            )
 
         #
         # Setup smem tensor A/B/C
@@ -676,12 +746,15 @@ class dKGemmKernel:
         #
         # Construct the scheduler
         #
-        tile_sched = utils.ClcDynamicPersistentTileScheduler.create(
-            tile_sched_params,
-            cute.arch.block_idx(),
-            cute.arch.grid_dim(),
-            clc_response_ptr,
-        )
+        if const_expr(self.deterministic):
+            tile_sched = DeterministicFoldedPartitionScheduler.create(tile_sched_params)
+        else:
+            tile_sched = utils.ClcDynamicPersistentTileScheduler.create(
+                tile_sched_params,
+                cute.arch.block_idx(),
+                cute.arch.grid_dim(),
+                clc_response_ptr,
+            )
         work_tile = tile_sched.initial_work_tile_info()
 
         #
@@ -702,7 +775,13 @@ class dKGemmKernel:
             while work_tile.is_valid_tile:
                 # Get tile coord from tile scheduler
                 cur_tile_coord = work_tile.tile_idx
-                total_q_coord = cur_tile_coord[0] // self.cluster_shape_mn[0]
+                if const_expr(self.deterministic):
+                    if const_expr(self.varlen):
+                        total_q_coord = cur_tile_coord[0]
+                    else:
+                        total_q_coord = cur_tile_coord[0] * batch_size_q + cur_tile_coord[2]
+                else:
+                    total_q_coord = cur_tile_coord[0] // self.cluster_shape_mn[0]
 
                 #
                 # Slice to per mma tile index
@@ -748,10 +827,13 @@ class dKGemmKernel:
                 #
                 # Advance to next tile
                 #
-                clc_pipeline.consumer_wait(clc_consumer_state)
-                work_tile = tile_sched.get_current_work()
-                clc_pipeline.consumer_release(clc_consumer_state)
-                clc_consumer_state.advance()
+                if const_expr(self.deterministic):
+                    work_tile = tile_sched.advance_to_next_work()
+                else:
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    work_tile = tile_sched.get_current_work()
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
             #
             # Wait A/B buffer empty
             #
@@ -762,27 +844,21 @@ class dKGemmKernel:
         # Sched warp
         #
         elif warp_idx == self.sched_warp_id and is_first_cta_in_cluster:
-            #
-            # Persistent tile scheduling loop
-            #
-            clc_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.ProducerConsumer, self.num_clc_stage
-            )
+            if const_expr(not self.deterministic):
+                clc_producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.ProducerConsumer, self.num_clc_stage
+                )
+                while work_tile.is_valid_tile:
+                    clc_pipeline.producer_acquire(clc_producer_state)
+                    mbarrier_addr = clc_pipeline.producer_get_barrier(clc_producer_state)
+                    tile_sched.advance_to_next_work(mbarrier_addr)
+                    clc_producer_state.advance()
 
-            while work_tile.is_valid_tile:
-                #
-                # Advance to next tile
-                #
-                clc_pipeline.producer_acquire(clc_producer_state)
-                mbarrier_addr = clc_pipeline.producer_get_barrier(clc_producer_state)
-                tile_sched.advance_to_next_work(mbarrier_addr)
-                clc_producer_state.advance()
-
-                clc_pipeline.consumer_wait(clc_consumer_state)
-                work_tile = tile_sched.get_current_work()
-                clc_pipeline.consumer_release(clc_consumer_state)
-                clc_consumer_state.advance()
-            clc_pipeline.producer_tail(clc_producer_state)
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    work_tile = tile_sched.get_current_work()
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
+                clc_pipeline.producer_tail(clc_producer_state)
 
         #
         # Specialized MMA warp
@@ -815,7 +891,13 @@ class dKGemmKernel:
             while work_tile.is_valid_tile:
                 # Get tile coord from tile scheduler
                 cur_tile_coord = work_tile.tile_idx
-                total_q_coord = cur_tile_coord[0] // self.cluster_shape_mn[0]
+                if const_expr(self.deterministic):
+                    if const_expr(self.varlen):
+                        total_q_coord = cur_tile_coord[0]
+                    else:
+                        total_q_coord = cur_tile_coord[0] * batch_size_q + cur_tile_coord[2]
+                else:
+                    total_q_coord = cur_tile_coord[0] // self.cluster_shape_mn[0]
 
                 #
                 # Mma mainloop
@@ -863,10 +945,13 @@ class dKGemmKernel:
                 #
                 # Advance to next tile
                 #
-                clc_pipeline.consumer_wait(clc_consumer_state)
-                work_tile = tile_sched.get_current_work()
-                clc_pipeline.consumer_release(clc_consumer_state)
-                clc_consumer_state.advance()
+                if const_expr(self.deterministic):
+                    work_tile = tile_sched.advance_to_next_work()
+                else:
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    work_tile = tile_sched.get_current_work()
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
             #
             # Wait for accumulator buffer empty
             #
@@ -916,22 +1001,51 @@ class dKGemmKernel:
             # (COPY_ATOM, EPI_TOPK, STAGE)
             tIsI = thr_copy_I.partition_D(sI)
 
+            if const_expr(self.deterministic):
+                worker_idx = cute.arch.make_warp_uniform(cute.arch.block_idx()[0])
+                gdKaccum_worker = cute.make_tensor(
+                    gdKaccum_nl.iterator + cutlass.Int64(worker_idx) * dk_worker_stride,
+                    gdKaccum_nl.layout,
+                )
+                sEpiDupInfo = storage.sEpiDupInfo.get_tensor(
+                    cute.make_layout(self.mma_tiler_dK[0])
+                )
+                sEpiHasDup = storage.sEpiHasDup.get_tensor(
+                    cute.make_layout(len(self.epilogue_warp_id))
+                )
+            else:
+                gdKaccum_worker = gdKaccum_nl
+                sEpiDupInfo = None
+                sEpiHasDup = None
+
             num_subtiles_executed = 0
             while work_tile.is_valid_tile:
                 # Get tile coord from tile scheduler
                 cur_tile_coord = work_tile.tile_idx
-                token = cutlass.Int64(cur_tile_coord[0]) // self.cluster_shape_mn[0]
-
-                # Get batch index from token_coord and cuSeqlensQ
-                # Get seqlen_k offset and length from cuSeqlensK
-                if const_expr(self.varlen):
-                    batch = get_batch_from_cu_tensor(token, cuSeqlensQ)
-                    seqlen_k_offset = cuSeqlensK[batch]
-                    seqlen_k_limit = cuSeqlensK[batch + 1] - seqlen_k_offset
+                if const_expr(self.deterministic):
+                    if const_expr(self.varlen):
+                        token = cutlass.Int64(cur_tile_coord[0])
+                        batch = get_batch_from_cu_tensor(token, cuSeqlensQ)
+                        seqlen_k_offset = cuSeqlensK[batch]
+                        seqlen_k_limit = cuSeqlensK[batch + 1] - seqlen_k_offset
+                    else:
+                        batch = cur_tile_coord[2]
+                        token = (
+                            cutlass.Int64(cur_tile_coord[0]) * cutlass.Int64(batch_size_q)
+                            + cutlass.Int64(batch)
+                        )
+                        seqlen_k_offset = Int32(0)  # unused
+                        seqlen_k_limit = seqlen_k_static
                 else:
-                    _, batch = divmod(token, batch_divmod)
-                    seqlen_k_offset = Int32(0)  # unused
-                    seqlen_k_limit = seqlen_k_static
+                    token = cutlass.Int64(cur_tile_coord[0]) // self.cluster_shape_mn[0]
+                    if const_expr(self.varlen):
+                        batch = get_batch_from_cu_tensor(token, cuSeqlensQ)
+                        seqlen_k_offset = cuSeqlensK[batch]
+                        seqlen_k_limit = cuSeqlensK[batch + 1] - seqlen_k_offset
+                    else:
+                        _, batch = divmod(token, batch_divmod)
+                        seqlen_k_offset = Int32(0)  # unused
+                        seqlen_k_limit = seqlen_k_static
 
                 sI_read_stage = 0
                 sI_write_stage = 0
@@ -977,7 +1091,7 @@ class dKGemmKernel:
                             tCtdK_base,
                             sdK,
                             sI_tile,
-                            gdKaccum_nl,
+                            gdKaccum_worker,
                             tCgdKaccum_fake,
                             batch,
                             seqlen_k_offset,
@@ -987,6 +1101,8 @@ class dKGemmKernel:
                             mma_tile_coord_mnl,
                             acc_consumer_state,
                             acc_pipeline,
+                            sEpiDupInfo,
+                            sEpiHasDup,
                         )
                         num_subtiles_executed += self.mma_tiler_dK[1] // cute.size(epi_tile_dK[1])
                     # Advance I consumer pipeline
@@ -996,10 +1112,13 @@ class dKGemmKernel:
                 #
                 # Advance to next tile
                 #
-                clc_pipeline.consumer_wait(clc_consumer_state)
-                work_tile = tile_sched.get_current_work()
-                clc_pipeline.consumer_release(clc_consumer_state)
-                clc_consumer_state.advance()
+                if const_expr(self.deterministic):
+                    work_tile = tile_sched.advance_to_next_work()
+                else:
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    work_tile = tile_sched.get_current_work()
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
 
             # # Wait for C store complete
             # dK_pipeline.producer_tail()
@@ -1029,6 +1148,8 @@ class dKGemmKernel:
         mma_tile_coord_mnl: Tuple[Int32, Int32, cutlass.Int64],
         acc_consumer_state: pipeline.PipelineState,
         acc_pipeline: pipeline.PipelineAsync,
+        sEpiDupInfo: Optional[cute.Tensor] = None,
+        sEpiHasDup: Optional[cute.Tensor] = None,
     ) -> pipeline.PipelineState:
         # Layout transformation for tCgC_base
         # ((MMA_ATOM_M, MMA_ATOM_N), MMA_M, MMA_N, REST_M, REST_N, REST_L)
@@ -1069,10 +1190,34 @@ class dKGemmKernel:
         rows_per_thread = cute.size(tSR_sC.shape[1])
         col_in_subtile = tSR_cC[0, 0, 0][1]
 
+        epilog_sync_barrier = pipeline.NamedBarrier(
+            barrier_id=self.epilog_sync_bar_id,
+            num_threads=32 * len(self.epilogue_warp_id),
+        )
+
         # Cache this thread's 8 row indices once across both subtiles.
         rIdx = cute.make_rmem_tensor((rows_per_thread,), self.idx_dtype)
         for r in cutlass.range_constexpr(rows_per_thread):
             rIdx[r] = sI_tile[tSR_cC[0, r, 0][0]]
+
+        # In deterministic mode, build a per-key duplicate linked list across the 128 keys in
+        # sI_tile while waiting on the MMA accumulator. Duplicate chains merge in SMEM in fixed
+        # slot order before a single vectorized red.global.add.v4.f32 per distinct key.
+        rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
+        cta_has_dup = Int32(0)
+        tile_m_keys = self.mma_tiler_dK[0]
+        if const_expr(self.deterministic):
+            cta_has_dup = build_smem_dup_chain(
+                epi_tidx,
+                sI_tile,
+                sEpiDupInfo,
+                sEpiHasDup,
+                seqlen_k_limit,
+                epilog_sync_barrier,
+                tile_m_keys,
+            )
+            for r in cutlass.range_constexpr(rows_per_thread):
+                rDupInfo[r] = sEpiDupInfo[tSR_cC[0, r, 0][0]]
 
         # Set tensor memory buffer for current tile
         # (T2R, T2R_M, T2R_N, EPI_M, EPI_N)
@@ -1082,11 +1227,6 @@ class dKGemmKernel:
         acc_pipeline.consumer_wait(acc_consumer_state)
 
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-
-        epilog_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=self.epilog_sync_bar_id,
-            num_threads=32 * len(self.epilogue_warp_id),
-        )
 
         # Drain accumulator through swizzled SMEM and scatter with 16-B red.global.add.v4.f32.
         # Because num_c_stage >= 2, rotating c_buffer guarantees the previous subtile's SMEM
@@ -1113,21 +1253,73 @@ class dKGemmKernel:
 
             cute.copy(tiled_copy_c, tSR_sC[(None, None, None, c_buffer)], tSR_rC)
 
-            for r in cutlass.range_constexpr(rows_per_thread):
-                seqlen_k_idx_in_batch = rIdx[r]
-                if (seqlen_k_idx_in_batch >= 0) & (seqlen_k_idx_in_batch < seqlen_k_limit):
-                    if const_expr(self.varlen):
-                        seqlen_k_idx = seqlen_k_idx_in_batch + seqlen_k_offset
-                    else:
-                        seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
-                    ptr = elem_pointer(gC_epi, (col_in_subtile, subtile_idx, seqlen_k_idx))
-                    atomic_add_fp32x4(
-                        tSR_rC[0, r, 0],
-                        tSR_rC[1, r, 0],
-                        tSR_rC[2, r, 0],
-                        tSR_rC[3, r, 0],
-                        ptr,
-                    )
+            if const_expr(self.deterministic):
+                if cta_has_dup != Int32(0):
+                    for r in cutlass.range_constexpr(rows_per_thread):
+                        seqlen_k_idx_in_batch = rIdx[r]
+                        r_self = tSR_cC[0, r, 0][0]
+                        info = rDupInfo[r]
+                        owner_r = info & Int32(DUP_OWNER_MASK)
+                        if (
+                            (seqlen_k_idx_in_batch >= 0)
+                            & (seqlen_k_idx_in_batch < seqlen_k_limit)
+                            & (owner_r == r_self)
+                        ):
+                            a = tSR_rC[0, r, 0]
+                            b = tSR_rC[1, r, 0]
+                            c_val = tSR_rC[2, r, 0]
+                            d_val = tSR_rC[3, r, 0]
+                            q = info >> Int32(DUP_NEXT_SHIFT)
+                            while q < Int32(tile_m_keys):
+                                a = a + sC[q, col_in_subtile, c_buffer]
+                                b = b + sC[q, col_in_subtile + Int32(1), c_buffer]
+                                c_val = c_val + sC[q, col_in_subtile + Int32(2), c_buffer]
+                                d_val = d_val + sC[q, col_in_subtile + Int32(3), c_buffer]
+                                q = sEpiDupInfo[q] >> Int32(DUP_NEXT_SHIFT)
+                            if const_expr(self.varlen):
+                                seqlen_k_idx = seqlen_k_idx_in_batch + seqlen_k_offset
+                            else:
+                                seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
+                            ptr = elem_pointer(gC_epi, (col_in_subtile, subtile_idx, seqlen_k_idx))
+                            atomic_add_fp32x4(a, b, c_val, d_val, ptr)
+                else:
+                    for r in cutlass.range_constexpr(rows_per_thread):
+                        seqlen_k_idx_in_batch = rIdx[r]
+                        if (seqlen_k_idx_in_batch >= 0) & (seqlen_k_idx_in_batch < seqlen_k_limit):
+                            if const_expr(self.varlen):
+                                seqlen_k_idx = seqlen_k_idx_in_batch + seqlen_k_offset
+                            else:
+                                seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
+                            ptr = elem_pointer(gC_epi, (col_in_subtile, subtile_idx, seqlen_k_idx))
+                            atomic_add_fp32x4(
+                                tSR_rC[0, r, 0],
+                                tSR_rC[1, r, 0],
+                                tSR_rC[2, r, 0],
+                                tSR_rC[3, r, 0],
+                                ptr,
+                            )
+            else:
+                for r in cutlass.range_constexpr(rows_per_thread):
+                    seqlen_k_idx_in_batch = rIdx[r]
+                    if (seqlen_k_idx_in_batch >= 0) & (seqlen_k_idx_in_batch < seqlen_k_limit):
+                        if const_expr(self.varlen):
+                            seqlen_k_idx = seqlen_k_idx_in_batch + seqlen_k_offset
+                        else:
+                            seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
+                        ptr = elem_pointer(gC_epi, (col_in_subtile, subtile_idx, seqlen_k_idx))
+                        atomic_add_fp32x4(
+                            tSR_rC[0, r, 0],
+                            tSR_rC[1, r, 0],
+                            tSR_rC[2, r, 0],
+                            tSR_rC[3, r, 0],
+                            ptr,
+                        )
+
+        if const_expr(self.deterministic):
+            # Order all reductions from this m_tile before any warp in the next m_tile can touch
+            # the same key in this CTA's private accumulator slice, and before sEpiDupInfo reuse.
+            cute.arch.fence_acq_rel_cta()
+            epilog_sync_barrier.arrive_and_wait()
 
         acc_consumer_state.advance()
         return acc_consumer_state

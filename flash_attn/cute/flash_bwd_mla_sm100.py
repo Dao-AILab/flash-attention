@@ -35,11 +35,17 @@ from flash_attn.cute.tile_scheduler import (
     SingleTileScheduler,
     SingleTileLPTScheduler,
     SingleTileVarlenScheduler,
+    DeterministicFoldedPartitionScheduler,
     ParamsBase,
 )
 from flash_attn.cute.fa_logging import fa_log, fa_printf
 from flash_attn.cute.utils import smid, elem_pointer, get_batch_from_cu_tensor
 from flash_attn.cute.copy_utils import tiled_copy_2d, atomic_add_fp32x4
+from flash_attn.cute.flash_bwd_mla_det_reduce import (
+    DUP_NEXT_SHIFT,
+    DUP_OWNER_MASK,
+    build_smem_dup_chain,
+)
 
 from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManager
 
@@ -64,6 +70,7 @@ class FlashAttentionSparseMLABackwardSm100:
         disable_bitmask: bool = False,
         use_clc_scheduler: bool = True,
         recompute_P: bool = False,
+        deterministic: bool = False,
     ):
         use_cpasync_load_KV = True
         # recompute_P: instead of loading the fwd-saved p (rescaled by scale_p),
@@ -71,6 +78,7 @@ class FlashAttentionSparseMLABackwardSm100:
         # UMMA and take P^T = exp2(softmax_scale_log2 * S^T - lse * log2(e)).
         # The fwd then saves nothing but out/lse.
         self.recompute_P = recompute_P
+        self.deterministic = deterministic
         self.is_causal = is_causal
         self.is_local = False
         self.pack_gqa = True
@@ -100,13 +108,15 @@ class FlashAttentionSparseMLABackwardSm100:
 
         # ==== tile scheduler ====
         self.static_persistent = False
-        self.use_clc_scheduler = use_clc_scheduler
+        self.use_clc_scheduler = False if self.deterministic else use_clc_scheduler
         self.sched_stages = 1
         self.scheduling_mode = (
             SchedulingMode.CLC if self.use_clc_scheduler else SchedulingMode.STATIC
         )
 
-        if const_expr(has_seqused_q):
+        if const_expr(self.deterministic):
+            self.TileScheduler = DeterministicFoldedPartitionScheduler
+        elif const_expr(has_seqused_q):
             self.TileScheduler = SingleTileVarlenScheduler
         elif self.use_clc_scheduler:
             self.TileScheduler = SingleTileLPTScheduler
@@ -435,6 +445,10 @@ class FlashAttentionSparseMLABackwardSm100:
         self.sched_stages = 1
         clc_response_size = self.sched_stages * 4 if self.use_clc_scheduler else 0
         clc_mbar_size = self.sched_stages * 2 if self.use_clc_scheduler else 0
+        assert self.tile_n % 32 == 0 and self.tile_n < 255
+        det_epi_idx_size = self.tile_n if self.deterministic else 0
+        det_epi_dup_size = self.tile_n if self.deterministic else 0
+        det_epi_flag_size = (self.tile_n // 32) if self.deterministic else 0
 
         # ==== Unified SharedStorage (all three compile modes) ====
         # recompute_P deltas vs the default layout (kernel sits at the exact
@@ -488,6 +502,9 @@ class FlashAttentionSparseMLABackwardSm100:
             tmem_holding_buf: tmem_holding_buf_struct
             clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, clc_mbar_size]
             clc_response: cute.struct.MemRange[Int32, clc_response_size]
+            sEpiIdx: cute.struct.MemRange[Int32, det_epi_idx_size]
+            sEpiDupInfo: cute.struct.MemRange[Int32, det_epi_dup_size]
+            sEpiHasDup: cute.struct.MemRange[Int32, det_epi_flag_size]
 
             sScaleP: sScaleP_struct
             sLse: sLse_struct
@@ -501,7 +518,10 @@ class FlashAttentionSparseMLABackwardSm100:
             sKr: sKr_struct
             sQr2: sQr2_struct
 
-        # print("smem bytes = ", SharedStorage.size_in_bytes())
+        smem_cap = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
+        assert SharedStorage.size_in_bytes() <= smem_cap, (
+            f"SharedStorage {SharedStorage.size_in_bytes()} B exceeds sm_100 capacity {smem_cap} B"
+        )
 
         return SharedStorage
 
@@ -577,6 +597,24 @@ class FlashAttentionSparseMLABackwardSm100:
             )
 
         # ==== Prepare Tensors ====
+        num_det_workers = Int32(1)
+        dv_worker_stride = cutlass.Int64(0)
+        dk_worker_stride = cutlass.Int64(0)
+        if const_expr(self.deterministic):
+            # mdV has 2 * num_clusters slices (one private slice per CTA in each 2-CTA cluster).
+            # Strip mode 0 once here so downstream layout setup stays unchanged; each CTA offsets
+            # its iterator by Int64(cta_global_id) * worker_stride (supports >2**31 elements).
+            num_det_workers = mdV.shape[0] // Int32(2)
+            dv_worker_stride = cutlass.Int64(mdV.stride[0])
+            mdV = cute.make_tensor(
+                mdV.iterator, cute.make_layout(mdV.shape[1:], stride=mdV.stride[1:])
+            )
+            if const_expr(self.fuse_dk_rope):
+                dk_worker_stride = cutlass.Int64(mdK.stride[0])
+                mdK = cute.make_tensor(
+                    mdK.iterator, cute.make_layout(mdK.shape[1:], stride=mdK.stride[1:])
+                )
+
         new_stride = lambda mX: (
             *(cute.assume(s, divby=128 // mX.element_type.width) for s in mX.stride[:-1]),
             mX.stride[-1],
@@ -892,7 +930,7 @@ class FlashAttentionSparseMLABackwardSm100:
             num_block=cute.ceil_div(cute.size(mdO.shape[0]), self.tile_m),
             num_head=cute.size(mdO.shape[2]),
             num_batch=batch_size_for_sched,
-            num_splits=1,
+            num_splits=num_det_workers if const_expr(self.deterministic) else 1,
             seqlen_k=cute.size(mV.shape[0]),
             headdim=self.hdim,
             headdim_v=self.hdimv,
@@ -993,6 +1031,9 @@ class FlashAttentionSparseMLABackwardSm100:
             tma_atom_Qr2,
             getattr(self, "sQr2_layout_staged", None),
             tiled_mma_dKr,
+            # ==== deterministic accumulator strides ====
+            dv_worker_stride,
+            dk_worker_stride,
         ).launch(
             grid=grid_dim,
             block=block_dim,
@@ -1061,6 +1102,9 @@ class FlashAttentionSparseMLABackwardSm100:
         tma_atom_Qr2: Optional[cute.CopyAtom] = None,
         sQr2_layout_staged: Optional[cute.ComposedLayout] = None,
         tiled_mma_dKr: Optional[cute.TiledMma] = None,
+        # ==== deterministic accumulator strides ====
+        dv_worker_stride: cutlass.Int64 = cutlass.Int64(0),
+        dk_worker_stride: cutlass.Int64 = cutlass.Int64(0),
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_layout_vmnk = cute.tiled_divide(
@@ -1560,6 +1604,21 @@ class FlashAttentionSparseMLABackwardSm100:
             tdKrtdKr = None
             if const_expr(self.fuse_dk_rope):
                 tdKrtdKr = cute.make_tensor(tmem_ptr + self.tmem_offset_dKr, tdKrtdKr_fake.layout)
+            sEpiIdx = (
+                storage.sEpiIdx.get_tensor(cute.make_layout(self.tile_n))
+                if const_expr(self.deterministic)
+                else None
+            )
+            sEpiDupInfo = (
+                storage.sEpiDupInfo.get_tensor(cute.make_layout(self.tile_n))
+                if const_expr(self.deterministic)
+                else None
+            )
+            sEpiHasDup = (
+                storage.sEpiHasDup.get_tensor(cute.make_layout(self.tile_n // 32))
+                if const_expr(self.deterministic)
+                else None
+            )
             self.dVacc_store(
                 mIndexTopk,
                 mdV,
@@ -1577,6 +1636,11 @@ class FlashAttentionSparseMLABackwardSm100:
                 tdKrtdKr=tdKrtdKr,
                 thr_mma_dKr=thr_mma_dKr,
                 pipeline_dKr=pipeline_dKr,
+                sEpiIdx=sEpiIdx,
+                sEpiDupInfo=sEpiDupInfo,
+                sEpiHasDup=sEpiHasDup,
+                dv_worker_stride=dv_worker_stride,
+                dk_worker_stride=dk_worker_stride,
             )
             tmem_alloc_barrier.arrive()
 
@@ -3153,6 +3217,11 @@ class FlashAttentionSparseMLABackwardSm100:
         tdKrtdKr: Optional[cute.Tensor] = None,  # (MMA, MMA_M, MMA_N, STAGE) dK_rope accumulators
         thr_mma_dKr: Optional[cute.ThrMma] = None,
         pipeline_dKr: Optional[pipeline.PipelineAsync] = None,  # UmmaAsync
+        sEpiIdx: Optional[cute.Tensor] = None,
+        sEpiDupInfo: Optional[cute.Tensor] = None,
+        sEpiHasDup: Optional[cute.Tensor] = None,
+        dv_worker_stride: cutlass.Int64 = cutlass.Int64(0),
+        dk_worker_stride: cutlass.Int64 = cutlass.Int64(0),
     ):
         # ==== dVaccum store warpgroup ====
         # produces: -
@@ -3206,6 +3275,18 @@ class FlashAttentionSparseMLABackwardSm100:
         gmem_rows_per_thread = cute.size(tSR_sdV.shape[1])
 
         fuse_dk = const_expr(mdK is not None)
+        if const_expr(self.deterministic):
+            cta_global_id = (
+                Int32(2) * cute.arch.make_warp_uniform(cute.arch.cluster_idx()[0])
+                + cta_rank_in_cluster
+            )
+            mdV = cute.make_tensor(
+                mdV.iterator + cutlass.Int64(cta_global_id) * dv_worker_stride, mdV.layout
+            )
+            if const_expr(fuse_dk):
+                mdK = cute.make_tensor(
+                    mdK.iterator + cutlass.Int64(cta_global_id) * dk_worker_stride, mdK.layout
+                )
         if const_expr(fuse_dk):
             # dK_rope accumulator: 64 keys x (32, 2) dims per CTA — exactly one
             # (64 x 64) dV sub-tile, so it drains through the same t2r shape,
@@ -3257,9 +3338,33 @@ class FlashAttentionSparseMLABackwardSm100:
                 n_block = 2 * n_block_group + cta_rank_in_cluster
 
                 rIdxTopK = cute.make_rmem_tensor((gmem_rows_per_thread,), dtype=self.dtype_index)
-                for j in cutlass.range_constexpr(gmem_rows_per_thread):
-                    n_idx = n_block * self.tile_n + tdVcdV[0, j, 0][0]
-                    rIdxTopK[j] = mIndexTopk_cur[n_idx]
+                rDupInfo = cute.make_rmem_tensor((gmem_rows_per_thread,), dtype=Int32)
+                cta_has_dup = Int32(0)
+                if const_expr(self.deterministic):
+                    # Stage this CTA's tile_n keys in SMEM and build a per-key duplicate linked
+                    # list (owner | (next_dup << 8)). Duplicate chains are merged in SMEM in fixed
+                    # slot order before a single red.global.add.v4.f32 per distinct key; one
+                    # fence.acq_rel.cta at end-of-group orders consecutive groups.
+                    if tidx < self.tile_n:
+                        sEpiIdx[tidx] = mIndexTopk_cur[n_block * self.tile_n + tidx]
+                    self.epi_barrier.arrive_and_wait()
+                    cta_has_dup = build_smem_dup_chain(
+                        tidx,
+                        sEpiIdx,
+                        sEpiDupInfo,
+                        sEpiHasDup,
+                        seqlen.seqlen_k,
+                        self.epi_barrier,
+                        self.tile_n,
+                    )
+                    for j in cutlass.range_constexpr(gmem_rows_per_thread):
+                        r_self = tdVcdV[0, j, 0][0]
+                        rIdxTopK[j] = sEpiIdx[r_self]
+                        rDupInfo[j] = sEpiDupInfo[r_self]
+                else:
+                    for j in cutlass.range_constexpr(gmem_rows_per_thread):
+                        n_idx = n_block * self.tile_n + tdVcdV[0, j, 0][0]
+                        rIdxTopK[j] = mIndexTopk_cur[n_idx]
 
                 for split in cutlass.range_constexpr(self.num_hdimv_splits):
                     # ring stage of (group, split), selected dynamically
@@ -3301,31 +3406,20 @@ class FlashAttentionSparseMLABackwardSm100:
                                 tSR_rdV[None, None, None, w],
                             )
 
-                        for j in cutlass.range_constexpr(gmem_rows_per_thread):
-                            gmem_n_idx = rIdxTopK[j]
-                            # Skip -1 sentinel slots (invalid top-k entries)
-                            # and slots at/beyond the K extent: the chunked
-                            # backward shrinks the dv view to k_end, so
-                            # without the upper bound these would be writes
-                            # past the view's logical extent (their dV
-                            # contribution is exactly zero, so skipping also
-                            # saves the atomics).
-                            if (gmem_n_idx >= 0) & (gmem_n_idx < seqlen.seqlen_k):
-                                for w in cutlass.range_constexpr(2):
-                                    dv_offset = (
-                                        self.hdimv // self.num_hdimv_splits * split  # 256 * split
-                                        + (self.hdimv // self.num_hdimv_splits // 2) * w  # 128 * w
-                                        + 32 * i
-                                    )
-                                    dv_offset += tdVcdV[0, j, 0][1]
-                                    gmem_coord = (gmem_n_idx, dv_offset)
-                                    dV_gmem_ptr = elem_pointer(mdV_cur, gmem_coord)
-
-                                    a = tSR_rdV[0, j, 0, w]
-                                    b = tSR_rdV[1, j, 0, w]
-                                    c = tSR_rdV[2, j, 0, w]
-                                    d = tSR_rdV[3, j, 0, w]
-                                    atomic_add_fp32x4(a, b, c, d, dV_gmem_ptr)
+                        self._scatter_fp32x4_tile(
+                            mdV_cur,
+                            sdVs[split],
+                            tSR_rdV,
+                            tdVcdV,
+                            rIdxTopK,
+                            rDupInfo,
+                            sEpiDupInfo,
+                            cta_has_dup,
+                            seqlen.seqlen_k,
+                            self.hdimv // self.num_hdimv_splits * split + 32 * i,
+                            self.hdimv // self.num_hdimv_splits // 2,
+                            i % 2,
+                        )
 
                     cute.arch.fence_view_async_tmem_load()
                     self.epi_barrier.arrive_and_wait()
@@ -3362,24 +3456,105 @@ class FlashAttentionSparseMLABackwardSm100:
                             tSR_rdK[None, None, None, w],
                         )
 
-                    for j in cutlass.range_constexpr(gmem_rows_per_thread):
-                        gmem_n_idx = rIdxTopK[j]
-                        if (gmem_n_idx >= 0) & (gmem_n_idx < seqlen.seqlen_k):
-                            for w in cutlass.range_constexpr(2):
-                                dk_offset = self.tile_dV[1] * w + tdVcdV[0, j, 0][1]
-                                dK_gmem_ptr = elem_pointer(mdK_cur, (gmem_n_idx, dk_offset))
-                                atomic_add_fp32x4(
-                                    tSR_rdK[0, j, 0, w],
-                                    tSR_rdK[1, j, 0, w],
-                                    tSR_rdK[2, j, 0, w],
-                                    tSR_rdK[3, j, 0, w],
-                                    dK_gmem_ptr,
-                                )
+                    self._scatter_fp32x4_tile(
+                        mdK_cur,
+                        sdVs[0],
+                        tSR_rdK,
+                        tdVcdV,
+                        rIdxTopK,
+                        rDupInfo,
+                        sEpiDupInfo,
+                        cta_has_dup,
+                        seqlen.seqlen_k,
+                        0,
+                        self.tile_dV[1],
+                        0,
+                    )
 
                     cute.arch.fence_view_async_tmem_load()
                     self.epi_barrier.arrive_and_wait()
                     pipeline_dKr.consumer_release(consumer_state_dKr)
                     consumer_state_dKr.advance()
 
+                if const_expr(self.deterministic):
+                    # Order all reductions from this group before any warp in the next group
+                    # can touch the same key in this CTA's private accumulator slice.
+                    cute.arch.fence_acq_rel_cta()
+                    self.epi_barrier.arrive_and_wait()
+
             # Advance to next tile
             work_tile = tile_scheduler.advance_to_next_work()
+
+    @cute.jit
+    def _scatter_fp32x4_tile(
+        self,
+        md_cur: cute.Tensor,
+        sBuf: cute.Tensor,
+        tSR_r: cute.Tensor,
+        tdVcdV: cute.Tensor,
+        rIdxTopK: cute.Tensor,
+        rDupInfo: cute.Tensor,
+        sEpiDupInfo: Optional[cute.Tensor],
+        cta_has_dup: Int32,
+        seqlen_k: Int32,
+        col_base: cutlass.Constexpr[int],
+        col_w_stride: cutlass.Constexpr[int],
+        stage_parity: cutlass.Constexpr[int],
+    ):
+        """Scatter a 2-half fp32x4 tile to md_cur, merging in-CTA duplicate keys when deterministic."""
+        gmem_rows_per_thread = cute.size(rIdxTopK.shape[0])
+        if const_expr(self.deterministic):
+            if cta_has_dup != Int32(0):
+                for j in cutlass.range_constexpr(gmem_rows_per_thread):
+                    gmem_n_idx = rIdxTopK[j]
+                    r_self = tdVcdV[0, j, 0][0]
+                    info = rDupInfo[j]
+                    owner = info & Int32(DUP_OWNER_MASK)
+                    if (gmem_n_idx >= 0) & (gmem_n_idx < seqlen_k) & (owner == r_self):
+                        col_s = tdVcdV[0, j, 0][1]
+                        for w in cutlass.range_constexpr(2):
+                            a = tSR_r[0, j, 0, w]
+                            b = tSR_r[1, j, 0, w]
+                            c = tSR_r[2, j, 0, w]
+                            d = tSR_r[3, j, 0, w]
+                            q = info >> Int32(DUP_NEXT_SHIFT)
+                            stage_out = 2 * w + stage_parity
+                            while q < Int32(self.tile_n):
+                                a = a + sBuf[q, col_s, stage_out]
+                                b = b + sBuf[q, col_s + Int32(1), stage_out]
+                                c = c + sBuf[q, col_s + Int32(2), stage_out]
+                                d = d + sBuf[q, col_s + Int32(3), stage_out]
+                                q = sEpiDupInfo[q] >> Int32(DUP_NEXT_SHIFT)
+                            offset = col_base + col_w_stride * w + col_s
+                            atomic_add_fp32x4(
+                                a, b, c, d, elem_pointer(md_cur, (gmem_n_idx, offset))
+                            )
+            else:
+                for j in cutlass.range_constexpr(gmem_rows_per_thread):
+                    gmem_n_idx = rIdxTopK[j]
+                    if (gmem_n_idx >= 0) & (gmem_n_idx < seqlen_k):
+                        col_s = tdVcdV[0, j, 0][1]
+                        for w in cutlass.range_constexpr(2):
+                            offset = col_base + col_w_stride * w + col_s
+                            atomic_add_fp32x4(
+                                tSR_r[0, j, 0, w],
+                                tSR_r[1, j, 0, w],
+                                tSR_r[2, j, 0, w],
+                                tSR_r[3, j, 0, w],
+                                elem_pointer(md_cur, (gmem_n_idx, offset)),
+                            )
+        else:
+            for j in cutlass.range_constexpr(gmem_rows_per_thread):
+                gmem_n_idx = rIdxTopK[j]
+                # Skip -1 sentinel slots and slots at/beyond seqlen_k (chunked causal shrinks dv).
+                if (gmem_n_idx >= 0) & (gmem_n_idx < seqlen_k):
+                    col_s = tdVcdV[0, j, 0][1]
+                    for w in cutlass.range_constexpr(2):
+                        offset = col_base + col_w_stride * w + col_s
+                        atomic_add_fp32x4(
+                            tSR_r[0, j, 0, w],
+                            tSR_r[1, j, 0, w],
+                            tSR_r[2, j, 0, w],
+                            tSR_r[3, j, 0, w],
+                            elem_pointer(md_cur, (gmem_n_idx, offset)),
+                        )
