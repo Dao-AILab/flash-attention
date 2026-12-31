@@ -37,6 +37,7 @@ env:
     or test_backward_seqused_q_ignores_nan_padding
     or test_fwd_config
     or test_compile_bucket
+    or test_bwd_pack_gqa_qdout_nan_neighbor
 
 jobs:
   lint:
