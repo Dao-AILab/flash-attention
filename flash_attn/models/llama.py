@@ -390,6 +390,22 @@ def state_dicts_from_checkpoint(
     ]
 
 
+def llama_rotary_emb_base(llama_config: LlamaConfig) -> float:
+    """Return the rotary base (theta) of a LlamaConfig.
+
+    Configs built by `config_from_meta_checkpoint` carry it as `rotary_emb_base`. Hugging Face
+    configs carry it as `rope_theta` (transformers < 5) or as `rope_parameters["rope_theta"]`
+    (transformers >= 5), e.g. 500000 for Llama 3 and 1000000 for CodeLlama.
+    """
+    rotary_emb_base = getattr(llama_config, "rotary_emb_base", None)
+    if rotary_emb_base is None:
+        rotary_emb_base = getattr(llama_config, "rope_theta", None)
+    if rotary_emb_base is None:
+        rope_parameters = getattr(llama_config, "rope_parameters", None) or {}
+        rotary_emb_base = rope_parameters.get("rope_theta")
+    return float(rotary_emb_base) if rotary_emb_base is not None else 10000.0
+
+
 def llama_config_to_gpt2_config(llama_config: LlamaConfig) -> GPT2Config:
     return GPT2Config(
         vocab_size=llama_config.vocab_size,
@@ -417,6 +433,6 @@ def llama_config_to_gpt2_config(llama_config: LlamaConfig) -> GPT2Config:
         out_proj_bias=False,
         mlp_fc1_bias=False,
         mlp_fc2_bias=False,
-        rotary_emb_base=getattr(llama_config, "rotary_emb_base", 10000.0),
+        rotary_emb_base=llama_rotary_emb_base(llama_config),
         n_head_kv=llama_config.num_key_value_heads,
     )
