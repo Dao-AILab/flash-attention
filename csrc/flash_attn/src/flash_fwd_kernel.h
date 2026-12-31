@@ -594,6 +594,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     // We move K and V to the last block.
     const int bidb_cache = params.cache_batch_idx == nullptr ? bidb : params.cache_batch_idx[bidb];
     const int *block_table = params.block_table == nullptr ? nullptr : params.block_table + bidb * params.block_table_batch_stride;
+    static_assert(256 % kBlockN == 0, "kBlockN must divide page_block_size (multiple of 256)");
     const int block_table_idx = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN / params.page_block_size;
     const int block_table_offset = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN - block_table_idx * params.page_block_size;
     const index_t row_offset_k = block_table == nullptr
@@ -742,6 +743,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         const int n_block_copy_min = std::max(n_block_min, binfo.seqlen_k_cache / kBlockN);
         auto tKgK_data = tKgK.data();
         auto tVgV_data = tVgV.data();
+        int copy_bt_idx = block_table_idx;
+        int copy_bt_off = block_table_offset;
         for (int n_block = n_block_max - 1; n_block >= n_block_copy_min; n_block--) {
             FLASH_NAMESPACE::copy_w_min_idx<Is_even_K>(
                 tVgVnew, tVgV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN, binfo.seqlen_k_cache - n_block * kBlockN
@@ -777,14 +780,18 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
                 tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
             } else {
                 if (n_block > n_block_copy_min) {
-                    const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
-                    const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
-                    const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
-                    const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-                    const int table_diff = block_table[block_table_idx_next] - block_table[block_table_idx_cur];
-                    const int offset_diff = block_table_offset_next - block_table_offset_cur;
-                    tVgV.data() = tVgV.data() + table_diff * params.v_batch_stride + offset_diff * params.v_row_stride;
-                    tKgK.data() = tKgK.data() + table_diff * params.k_batch_stride + offset_diff * params.k_row_stride;
+                    if (copy_bt_off == 0) {
+                        copy_bt_off = params.page_block_size - kBlockN;
+                        --copy_bt_idx;
+                        const int table_diff = block_table[copy_bt_idx] - block_table[copy_bt_idx + 1];
+                        const int offset_diff = params.page_block_size - kBlockN;
+                        tVgV.data() = tVgV.data() + table_diff * params.v_batch_stride + offset_diff * params.v_row_stride;
+                        tKgK.data() = tKgK.data() + table_diff * params.k_batch_stride + offset_diff * params.k_row_stride;
+                    } else {
+                        copy_bt_off -= kBlockN;
+                        tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
+                        tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
+                    }
                 }
             }
         }
@@ -793,6 +800,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         tKgK.data() = tKgK_data;
         tVgV.data() = tVgV_data;
     }
+    int bt_idx = block_table_idx;
+    int bt_off = block_table_offset;
 
     // Read Q from gmem to smem, optionally apply rotary embedding.
     if (!Append_KV || params.rotary_dim == 0) {
@@ -873,11 +882,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
             if (block_table == nullptr) {
                 tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
             } else {
-                const int block_table_idx_cur = (n_block + 1) * kBlockN / params.page_block_size;
-                const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
-                const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
-                const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
-                tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+                if (bt_off == params.page_block_size - kBlockN) {
+                    tVgV.data() = tVgV.data() + (block_table[bt_idx] - block_table[bt_idx + 1]) * params.v_batch_stride + (params.page_block_size - kBlockN) * params.v_row_stride;
+                } else {
+                    tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
+                }
             }
             FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
         } else {
@@ -912,11 +921,14 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
             if (block_table == nullptr) {
                 tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
             } else {
-                const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
-                const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
-                const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
-                const int block_table_offset_next =(n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-                tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+                if (bt_off == 0) {
+                    bt_off = params.page_block_size - kBlockN;
+                    --bt_idx;
+                    tKgK.data() = tKgK.data() + (block_table[bt_idx] - block_table[bt_idx + 1]) * params.k_batch_stride + (params.page_block_size - kBlockN) * params.k_row_stride;
+                } else {
+                    bt_off -= kBlockN;
+                    tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
+                }
             }
             FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
             // This cp_async_fence needs to be in the if block, otherwise the synchronization
@@ -955,11 +967,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         if (block_table == nullptr) {
             tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
         } else {
-            const int block_table_idx_cur = (n_block + 1) * kBlockN / params.page_block_size;
-            const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
-            const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
-            const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
-            tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+            if (bt_off == params.page_block_size - kBlockN) {
+                tVgV.data() = tVgV.data() + (block_table[bt_idx] - block_table[bt_idx + 1]) * params.v_batch_stride + (params.page_block_size - kBlockN) * params.v_row_stride;
+            } else {
+                tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
+            }
         }
         FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
         cute::cp_async_fence();
@@ -979,11 +991,14 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
             if (block_table == nullptr) {
                 tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
             } else {
-                const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
-                const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
-                const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
-                const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-                tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+                if (bt_off == 0) {
+                    bt_off = params.page_block_size - kBlockN;
+                    --bt_idx;
+                    tKgK.data() = tKgK.data() + (block_table[bt_idx] - block_table[bt_idx + 1]) * params.k_batch_stride + (params.page_block_size - kBlockN) * params.k_row_stride;
+                } else {
+                    bt_off -= kBlockN;
+                    tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
+                }
             }
             FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
             // This cp_async_fence needs to be in the if block, otherwise the synchronization
