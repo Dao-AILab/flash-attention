@@ -255,6 +255,7 @@ class FlashAttentionBackwardSm100:
         self.head_dim = head_dim
         self.head_dim_v = head_dim_v
 
+        self.mixed_group = 0
         self.tile_m = tile_m
         self.tile_n = tile_n
 
@@ -1187,6 +1188,7 @@ class FlashAttentionBackwardSm100:
             element_size=self.k_dtype.width // 8,
             is_persistent=self.is_persistent,  # persistent mode not tested
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
+            mixed_group=self.mixed_group,
             lpt=self.spt,
             head_swizzle=self.deterministic,
             # the tile's Q / dO / dQaccum footprint covers its packed heads and, with the head
