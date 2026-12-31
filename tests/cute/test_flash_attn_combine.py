@@ -418,3 +418,77 @@ def test_flash_attn_combine_half_partial(varlen, num_splits, seqlen, d, partial_
             continue
         out_ref, lse_ref = attention_combine_ref(out_partial.float(), lse_partial)
         check_combine_results(out, lse, out_ref, lse_ref, out_dtype)
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("partial_dtype", [torch.float32, torch.bfloat16])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_combine_contiguous_lse(varlen, partial_dtype):
+    """Contiguous lse_partial and caller-provided contiguous lse match the reference."""
+    device = "cuda"
+    torch.random.manual_seed(0)
+    num_splits, batch_size, seqlen, nheads, d = 3, 2, 17, 4, 64
+    if varlen:
+        seqlens_list = [9, 8]
+        seqlens = torch.tensor(seqlens_list, device=device, dtype=torch.int32)
+        total_q = sum(seqlens_list)
+        cu_seqlens = torch.zeros(batch_size + 1, device=device, dtype=torch.int32)
+        cu_seqlens[1:] = torch.cumsum(seqlens, dim=0)
+        out_partial = torch.randn(
+            num_splits, total_q, nheads, d, device=device, dtype=partial_dtype
+        )
+        lse_partial = torch.randn(
+            num_splits, total_q, nheads, device=device, dtype=torch.float32
+        )
+        lse_partial[1:, :3] = -float("inf")
+        out, lse = flash_attn_combine(
+            out_partial, lse_partial, cu_seqlens=cu_seqlens, return_lse=True
+        )
+        out_contig_lse = torch.empty(total_q, nheads, d, device=device, dtype=partial_dtype)
+        lse_contig = torch.empty(total_q, nheads, device=device, dtype=torch.float32)
+        _flash_attn_fwd_combine(
+            out_partial, lse_partial, out_contig_lse, lse_contig, cu_seqlens=cu_seqlens
+        )
+        if is_fake_mode():
+            return
+        out_ref, lse_ref = attention_combine_ref(
+            out_partial.float().unsqueeze(1), lse_partial.unsqueeze(1)
+        )
+        out_ref, lse_ref = out_ref.squeeze(0), lse_ref.squeeze(0)
+    else:
+        out_partial = torch.randn(
+            num_splits, batch_size, seqlen, nheads, d, device=device, dtype=partial_dtype
+        )
+        lse_partial = torch.randn(
+            num_splits, batch_size, seqlen, nheads, device=device, dtype=torch.float32
+        )
+        lse_partial[1:, :1] = -float("inf")
+        out, lse = flash_attn_combine(out_partial, lse_partial, return_lse=True)
+        out_contig_lse = torch.empty(
+            batch_size, seqlen, nheads, d, device=device, dtype=partial_dtype
+        )
+        lse_contig = torch.empty(
+            batch_size, seqlen, nheads, device=device, dtype=torch.float32
+        )
+        _flash_attn_fwd_combine(out_partial, lse_partial, out_contig_lse, lse_contig)
+        if is_fake_mode():
+            return
+        out_ref, lse_ref = attention_combine_ref(out_partial.float(), lse_partial)
+
+    check_combine_results(out, lse, out_ref, lse_ref, partial_dtype)
+    check_combine_results(out_contig_lse, lse_contig, out_ref, lse_ref, partial_dtype)
+
+
+@pytest.mark.skipif(USE_FAKE_TENSOR, reason="Runtime empty-input and validation test")
+def test_flash_attn_combine_empty_and_validation():
+    device = "cuda"
+    out_partial_empty = torch.empty(2, 1, 0, 4, 64, device=device, dtype=torch.bfloat16)
+    lse_partial_empty = torch.empty(2, 1, 0, 4, device=device, dtype=torch.float32)
+    out, lse = flash_attn_combine(out_partial_empty, lse_partial_empty, return_lse=True)
+    assert out.shape == (1, 0, 4, 64)
+    assert lse.shape == (1, 0, 4)
+
+    out_partial = torch.randn(2, 1, 16, 4, 64, device=device, dtype=torch.bfloat16)
+    lse_bad = torch.randn(2, 1, 16, 2, device=device, dtype=torch.float32)
+    with pytest.raises(AssertionError, match="lse_partial shape"):
+        flash_attn_combine(out_partial, lse_bad)
