@@ -140,12 +140,13 @@ struct PagedKVManager {
         #pragma unroll
         for (int i = 0; i < kPageEntryPerThread; ++i) {
             int const row = i * NumThreads + (thread_idx % kGmemThreadsPerRow) * (NumThreads / kGmemThreadsPerRow) + (thread_idx / kGmemThreadsPerRow);
-            int const row_idx = n_block * kBlockN + row;
+            int64_t const row_idx = static_cast<int64_t>(n_block) * kBlockN + row;
             int page_idx, page_offset;
-            page_idx = page_size_divmod.divmod(page_offset, row_idx + leftpad_k);
             // Add the condition (i + 1) * NumThreads <= kBlockN since that is an upper bound of row
             // and is known at compile time. It avoids branching when e.g., kBlockN = 176 and i = 0.
-            int const page = ((i + 1) * NumThreads <= kBlockN || row < kBlockN) && (!Seqlenk_mask || row_idx < seqlen_k) ? mPageTable[page_idx] : 0;
+            bool const in_bounds = ((i + 1) * NumThreads <= kBlockN || row < kBlockN) && (!Seqlenk_mask || row_idx < seqlen_k);
+            page_idx = page_size_divmod.divmod(page_offset, in_bounds ? static_cast<int>(row_idx + leftpad_k) : 0);
+            int const page = in_bounds ? mPageTable[page_idx] : 0;
             tPrPageOffset[i] = {page, page_offset};
             // if (cute::thread0()) { printf("row = %d, page_idx = %d, page_offset = %d, page = %d, leftpad_k = %d, seqlen_k = %d\n", row, page_idx, page_offset, page, leftpad_k, seqlen_k); }
         }
@@ -222,9 +223,10 @@ struct PagedKVManager {
 
         // We want to use the row indices of thread0 to compare, since that is known at compile time.
         // So we subtract the limit by the first row index of this thread (get<0>(tKcK(_0{}, _0{}, _0{})))
-        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
-            ? seqlen_k - n_block * kBlockN
-            : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+        int64_t const rem_k = static_cast<int64_t>(seqlen_k) - static_cast<int64_t>(n_block) * kBlockN;
+        int const seqlenk_row_limit = -static_cast<int>(get<0>(tKcK(_0{}, _0{}, _0{}))) + static_cast<int>(EvenN
+            ? std::min<int64_t>(rem_k, kBlockN)
+            : (!Seqlenk_mask ? kBlockN : std::min<int64_t>(rem_k, kBlockN)));
         #pragma unroll
         for (int m = 0; m < size<1>(tKsK); ++m) {
             bool const should_load = EvenN
@@ -258,7 +260,7 @@ struct PagedKVManager {
         Tensor tVcV = gmem_thr_copy_kv.partition_S(cV);
         Tensor t0VcV = gmem_thr0_copy_kv.partition_S(cV);
 
-        int const seqlenk_row_limit = seqlen_k - n_block * kBlockN - get<0>(tVcV(_0{}, _0{}, _0{}));
+        int const seqlenk_row_limit = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(seqlen_k) - static_cast<int64_t>(n_block) * kBlockN, kBlockN)) - get<0>(tVcV(_0{}, _0{}, _0{}));
         #pragma unroll
         for (int m = 0; m < size<1>(tVsV); ++m) {
             // Faster to rely on the cp.async to clear smem that are out of bound,
@@ -296,7 +298,7 @@ struct PagedKVManager {
         // We want to use the row indices of thread0 to compare, since that is known at compile time.
         // So we subtract the limit by the first row index of this thread (get<0>(tKcK(_0{}, _0{}, _0{})))
         // int const seqlenk_row_limit = seqlen_k - n_block * kBlockN - get<0>(tKcK(_0{}, _0{}, _0{}));
-        int const seqlenk_row_limit = std::min(seqlen_k - n_block * kBlockN, kBlockN) - get<0>(tKcK(_0{}, _0{}, _0{}));
+        int const seqlenk_row_limit = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(seqlen_k) - static_cast<int64_t>(n_block) * kBlockN, kBlockN)) - get<0>(tKcK(_0{}, _0{}, _0{}));
         // if (threadIdx.x == 128) { printf("bidx = %d, bidy = %d, bidz = %d, seqlen_k = %d, seqlenk_row_limit = %d\n", blockIdx.x, blockIdx.y, blockIdx.z, seqlen_k, seqlenk_row_limit); }
         #pragma unroll
         for (int m = 0; m < size<1>(tKrK); ++m) {
@@ -328,7 +330,7 @@ struct PagedKVManager {
         Tensor t0VcV = gmem_thr0_copy_kv.partition_S(cV);
 
         GmemTiledCopyKVStore gmem_tiled_copy_kv_store;
-        int const seqlenk_row_limit = std::min(seqlen_k - n_block * kBlockN, kBlockN) - get<0>(tVcV(_0{}, _0{}, _0{}));
+        int const seqlenk_row_limit = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(seqlen_k) - static_cast<int64_t>(n_block) * kBlockN, kBlockN)) - get<0>(tVcV(_0{}, _0{}, _0{}));
         #pragma unroll
         for (int m = 0; m < size<1>(tVrV); ++m) {
             bool const should_load = get<0>(t0VcV(_0{}, m, _0{})) < seqlenk_row_limit;

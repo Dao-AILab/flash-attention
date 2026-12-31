@@ -25,6 +25,7 @@ extern "C" AOTITorchError aoti_torch_get_current_cuda_stream(int32_t device_inde
 #include <torch/headeronly/util/Exception.h>
 
 #include <cuda_runtime.h>
+#include <climits>
 #include <string>
 #include <deque>
 #include <mutex>
@@ -523,9 +524,9 @@ inline int get_num_splits(Flash_fwd_params const& params) {
     int const seqlen_k_loaded = !params.is_local
         ? params.seqlen_k
         : std::max(0, std::min(params.seqlen_k, params.window_size_right + params.window_size_left + 1 + kBlockM));
-    int const num_n_blocks = (seqlen_k_loaded + kBlockN - 1) / kBlockN;
+    int const num_n_blocks = static_cast<int>((static_cast<int64_t>(seqlen_k_loaded) + kBlockN - 1) / kBlockN);
     int const num_m_blocks = (seqlen_q_packgqa + kBlockM - 1) / kBlockM;
-    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_e4m3 ? 1 : 2);
+    int64_t const size_one_kv_head = static_cast<int64_t>(params.seqlen_k) * (params.d + params.dv) * (params.is_e4m3 ? 1 : 2);
     // Always enable PackGQA for Split
     // If varlen, we use dynamic split, so this heuristic just needs to get an upper bound on num_splits.
     // We assume the case where there's 1 long sequence and the rest are short, i.e. pretending
@@ -830,10 +831,14 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     int num_heads = q.size(-2);
     int const head_size = q.size(-1);
     int const head_size_v = v.size(-1);
-    int const max_num_pages_per_seq = !paged_KV ? 0 : page_table.size(1);
+    int64_t const max_num_pages_per_seq_i64 = !paged_KV ? 0 : page_table.size(1);
+    STD_TORCH_CHECK(max_num_pages_per_seq_i64 <= INT_MAX, "page_table.size(1) must not exceed INT_MAX");
+    int const max_num_pages_per_seq = static_cast<int>(max_num_pages_per_seq_i64);
     int const num_pages = !paged_KV ? 0 : k.size(0);
     int const page_size = !paged_KV ? 1 : k.size(1);
-    int const seqlen_k = !is_varlen_k ? (!paged_KV ? k.size(1) : max_num_pages_per_seq * page_size) : max_seqlen_k_.value();
+    int64_t const seqlen_k_i64 = !is_varlen_k ? (!paged_KV ? k.size(1) : max_num_pages_per_seq_i64 * page_size) : max_seqlen_k_.value();
+    STD_TORCH_CHECK(seqlen_k_i64 <= INT_MAX, "seqlen_k must not exceed INT_MAX, got ", seqlen_k_i64);
+    int const seqlen_k = static_cast<int>(seqlen_k_i64);
     int const total_k = !is_varlen_k ? batch_size * k.size(1) : k.size(0);
     int const num_heads_k = k.size(-2);
     int const batch_size_k = !paged_KV ? (!is_varlen_k ? k.size(0) : cu_seqlens_k.size(0) - 1) : page_table.size(0);
@@ -941,11 +946,11 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             : torch::stable::new_empty(q, {total_q, num_heads, head_size_v}, std::make_optional(out_type));
     }
 
-    auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
+    auto round_multiple = [](int64_t x, int64_t m) -> int64_t { return (x + m - 1) / m * m; };
     int const head_size_rounded = round_up_headdim(head_size);
     int const head_size_v_rounded = head_size_v == head_size ? head_size_rounded : round_up_headdimv(head_size_v);
-    int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
-    int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
+    int64_t const seqlen_q_rounded = round_multiple(seqlen_q, 128);
+    int64_t const seqlen_k_rounded = round_multiple(seqlen_k, 128);
 
     // Otherwise the kernel will be launched from cuda:0 device
     // Cast to char to avoid compiler warning about narrowing
