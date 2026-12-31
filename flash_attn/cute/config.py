@@ -435,6 +435,8 @@ SM100_TUNING = {
         "num_regs_softmax": 184,
         "num_regs_correction": 80,
     },
+    # hd64 registers come from SM100_SMALL_HDIM_REGISTERS, so this row sets only the exp2 emulation.
+    (False, True, 64, False): {"ex2_emu_freq": 8, "ex2_emu_start_frg": 1},
     (False, True, 192, False): {
         "ex2_emu_freq": 32,
         "ex2_emu_start_frg": 1,
@@ -490,6 +492,8 @@ SM100_FP8_TUNING = {
     # MHA & GQA, accuracy-neutral (3-run validated, locked clocks). freq=8 would regress non-causal
     # (0.94x), hence keyed on is_causal=True only.
     (False, True, 128, False): {"ex2_emu_freq": 8, "ex2_emu_start_frg": 1},
+    # The bf16 hd64 causal freq=8 is slower for FP8 (0.97x at 16k on B200), so FP8 keeps freq=16.
+    (False, True, 64, False): {"ex2_emu_freq": 16, "ex2_emu_start_frg": 1},
 }
 # BF16-only overrides of the SM100_TUNING register fields; non-TMA paged KV keeps its own budget.
 SM100_BF16_TUNING = {

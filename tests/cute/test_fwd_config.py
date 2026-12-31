@@ -753,7 +753,9 @@ def legacy_sm100_registers(dtype, hd_padded, causal, use_2cta, sm103, paged_non_
 # Frozen copy of the exp2 emulation policy the SM100 forward kernel applied before it moved
 # into the selector: __init__ default and SM100_TUNING, the FP8 override in __call__, and the
 # packed-GQA adjustment after _setup_attributes. Keys are (use_2cta, causal, hd_padded, sm103).
+# Deliberate change: causal hd64 emulates at freq 8 (FP8 stays at 16).
 _LEGACY_SM100_EX2_TUNING = {
+    (False, True, 64, False): (8, 1),
     (True, False, 128, False): (10, 1),
     (False, True, 128, False): (16, 1),
     (True, False, 192, False): (16, 0),
@@ -766,6 +768,7 @@ _LEGACY_SM100_EX2_TUNING = {
     (True, True, 256, False): (14, 0),
 }
 _LEGACY_SM100_FP8_EX2_TUNING = {
+    (False, True, 64, False): (16, 1),
     (True, False, 128, False): (10, 1),
     (False, True, 128, False): (8, 1),
 }
