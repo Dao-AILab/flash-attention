@@ -205,6 +205,30 @@ TILE_SIZES = [
 ]
 
 
+def test_compute_block_sparsity_without_full_blocks():
+    tile_size = 32
+    seqlen = 3 * tile_size
+    cute_mask, _ = get_mask_pair("causal", seqlen_q=seqlen, seqlen_k=seqlen)
+    result = compute_block_sparsity(
+        tile_m=tile_size,
+        tile_n=tile_size,
+        batch_size=1,
+        num_heads=1,
+        seqlen_q=seqlen,
+        seqlen_k=seqlen,
+        mask_mod=cute_mask,
+        aux_tensors=None,
+        device="cuda",
+        compute_full_blocks=False,
+    )
+
+    assert result.full_block_cnt is None
+    assert result.full_block_idx is None
+    # Only the diagonal tiles of a causal mask are partially masked.
+    assert result.mask_block_cnt[0, 0].tolist() == [1, 1, 1]
+    assert result.mask_block_idx[0, 0, :, 0].tolist() == [0, 1, 2]
+
+
 @pytest.mark.parametrize("seqlen_q,seqlen_k", SEQLEN_PAIRS)
 @pytest.mark.parametrize("tile_m,tile_n", TILE_SIZES)
 @pytest.mark.parametrize("batch_size", [1, 2])
