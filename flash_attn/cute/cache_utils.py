@@ -218,7 +218,7 @@ class JITPersistentCache(JITCache):
 
     def get(self, key: CompileKeyType) -> CallableFunction | None:
         fn = JITCache.get(self, key)
-        if fn is None and self._try_load_from_storage(key):
+        if fn is None and key in self:  # an unusable cache is a miss, not an error
             fn = self.cache[key]
         return fn
 

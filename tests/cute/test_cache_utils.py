@@ -146,9 +146,11 @@ def test_read_only_persistent_cache_keeps_misses_in_memory(tmp_path, monkeypatch
     cache = cache_utils.JITPersistentCache(tmp_path)
     assert ("hit",) in cache
     assert ("miss",) not in cache
+    assert cache.get(("miss",)) is None  # the backward looks kernels up with get
     fn = Good()
     cache[("miss",)] = fn
     assert cache[("miss",)] is fn
+    assert cache.get(("miss",)) is fn
     assert not (tmp_path / f"{cache._key_to_hash(('miss',))}.o").exists()
 
 
