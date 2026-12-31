@@ -198,6 +198,16 @@ class AttentionMask:
         ROW = 0 if const_expr(not self.swap_AB) else 1
         COL = 1 if const_expr(not self.swap_AB) else 0
         thr_col_offset = tScS_mn[0][COL]
+        # R2P (non-swap_AB only): sm90_col_to_r2p_idx assumes each thread holds column pairs
+        # 8 apart (0, 1, 8, 9, ...). With MMA warps along N (e.g. the SM80 backward with 8
+        # warps) they are further apart, so mask column by column there instead.
+        t0_cols = [t0ScS_mn[0, c][COL] for c in range(cute.size(tScS_mn.shape[1]))]
+        r2p_ok = const_expr(
+            not self.swap_AB
+            and all(
+                isinstance(col, int) and col == c // 2 * 8 + c % 2 for c, col in enumerate(t0_cols)
+            )
+        )
         # To handle edge cases of completely masked out rows where n_block_max = 0,
         # we treat negative n_blocks as 0th n_block
         # TODO: find more transparent solution
@@ -206,7 +216,7 @@ class AttentionMask:
         seqlenk_col_limit = self.seqlen_k - n_block * self.tile_n - thr_col_offset
         if const_expr(not mask_causal and not mask_local and mask_mod is None):
             if const_expr(mask_seqlen):
-                r2p = const_expr(not self.swap_AB)
+                r2p = r2p_ok
                 if const_expr(not r2p):
                     # traverse column index.
                     for c in cutlass.range(cute.size(tScS_mn.shape[1]), unroll_full=True):
@@ -282,7 +292,8 @@ class AttentionMask:
                     1 + self.seqlen_k - n_block * self.tile_n - self.seqlen_q - thr_col_offset
                 )
                 if const_expr(mask_causal):
-                    r2p = const_expr(not self.swap_AB)  # R2P trick, see apply_mask_sm100
+                    # R2P trick, see apply_mask_sm100
+                    r2p = r2p_ok
                     for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
                         # get the column index limit based on current row. Only consider the row index, so the column index sets to 0.
                         if const_expr(self.qhead_per_kvhead_packgqa == 1):
@@ -320,7 +331,7 @@ class AttentionMask:
                         if const_expr(self.window_size_left is not None)
                         else None
                     )
-                    r2p_local = const_expr(not self.swap_AB)
+                    r2p_local = r2p_ok
                     for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
                         if const_expr(self.qhead_per_kvhead_packgqa == 1):
                             row_idx = tScS_mn[r, 0][0] + m_block * self.tile_m
