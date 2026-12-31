@@ -7,6 +7,8 @@
 #include "fmha_fwd.hpp"
 #include "rotary.hpp"
 
+#include <c10/cuda/CUDAGraphsC10Utils.h>
+
 fmha_fwd_appendkv_traits get_ck_fmha_fwd_appendkv_traits(std::string dtype,
                                                         int head_size,
                                                         int rotary_dim,
@@ -279,7 +281,7 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
                 std::optional<const at::Tensor> &rotary_cos_,       // seqlen_ro x (rotary_dim / 2)
                 std::optional<const at::Tensor> &rotary_sin_,       // seqlen_ro x (rotary_dim / 2)
                 std::optional<const at::Tensor> &cache_batch_idx_, // indices to index into the KV cache
-                std::optional<const at::Tensor> & /*leftpad_k_*/,   // batch_size
+                std::optional<const at::Tensor> &leftpad_k_,        // batch_size
                 std::optional<at::Tensor> &block_table_,            // batch_size x max_num_blocks_per_seq
                 std::optional<at::Tensor> &alibi_slopes_,           // num_heads or batch_size x num_heads
                 std::optional<at::Tensor> &out_,                    // batch_size x seqlen_q x num_heads x head_size
@@ -287,10 +289,13 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
                 bool is_causal,
                 int window_size_left,
                 int window_size_right,
-                const float /*softcap*/,
+                const float softcap,
                 bool is_rotary_interleaved, // if true, rotary combines indices 0 & 1, else indices 0 & rotary_dim / 2
                 int num_splits)
 {
+    TORCH_CHECK(!leftpad_k_.has_value(), "The CK backend does not support cache_leftpad");
+    TORCH_CHECK(softcap <= 0.0, "The CK backend does not support softcap");
+
     auto q_dtype = q.dtype();
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
                 "FlashAttention only support fp16 and bf16 data type");
@@ -442,6 +447,16 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
         CHECK_DEVICE(seqlens_k);
         CHECK_CONTIGUOUS(seqlens_k);
         CHECK_SHAPE(seqlens_k, batch_size);
+        // .max().item() synchronizes with the host, so skip this check during graph capture.
+        // Callers must keep sequence lengths within capacity on every graph replay.
+        if (paged_KV && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+            const int max_seqlen_k = seqlens_k.max().item<int>() + seqlen_knew;
+            TORCH_CHECK(max_seqlen_k <= seqlen_k,
+                        "Paged KV cache: max(seqlens_k)", seqlen_knew > 0 ? " + seqlen_knew" : "", " (= ", max_seqlen_k,
+                        ") exceeds the capacity addressable by block_table (max_num_blocks_per_seq * page_block_size = ",
+                        seqlen_k, "). Allocate more columns in block_table, otherwise the kernel would index block_table "
+                        "out of bounds.");
+        }
     }
 
     int rotary_dim = 0;
@@ -472,6 +487,7 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
         CHECK_DEVICE(cache_batch_idx);
         CHECK_CONTIGUOUS(cache_batch_idx);
         TORCH_CHECK(cache_batch_idx.scalar_type() == torch::kInt32, "cache_batch_idx must have dtype int32");
+        CHECK_SHAPE(cache_batch_idx, batch_size);
     }
 
     num_splits = flash::override_num_splits_if_necessary(
@@ -488,6 +504,9 @@ mha_fwd_kvcache(at::Tensor &q,                                      // batch_siz
     ck_tile::stream_config stream_config{stream};
 
     if (seqlen_knew > 0 || rotary_dim > 0) {
+        // The appendkv kernel stores the rotated query back to q_ptr, so don't pass it the caller's q.
+        if (rotary_dim > 0 && head_size_og % 8 == 0) { q_padded = q.clone(); }
+
         auto appendkv_traits =
             get_ck_fmha_fwd_appendkv_traits(q_dtype_str, head_size_8x, rotary_dim, is_rotary_interleaved);
 

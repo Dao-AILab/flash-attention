@@ -1301,6 +1301,127 @@ def test_flash_attn_kvcache(
 
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rotary_interleaved", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("nheads_k", [6, 1])
+@pytest.mark.parametrize("d", [59, 64, 128])
+@pytest.mark.parametrize("seqlen_q", [1, 16])
+def test_flash_attn_kvcache_rotary_keeps_q(seqlen_q, d, nheads_k, causal, rotary_interleaved, dtype):
+    # The appendkv kernel rotates q in place, so it must not be given the caller's tensor.
+    device = "cuda"
+    torch.random.manual_seed(0)
+    batch_size, seqlen_k, nheads, rotary_dim = 2, 256, 6, 32
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_q, nheads_k, d, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    cache_seqlens = torch.tensor([5, 100], dtype=torch.int32, device=device)
+    angle = torch.rand(seqlen_k, rotary_dim // 2, device=device) * 2 * math.pi
+    cos, sin = torch.cos(angle).to(dtype=dtype), torch.sin(angle).to(dtype=dtype)
+
+    def run():
+        return flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            k,
+            v,
+            rotary_cos=cos,
+            rotary_sin=sin,
+            cache_seqlens=cache_seqlens,
+            causal=causal,
+            rotary_interleaved=rotary_interleaved,
+        )
+
+    q_orig = q.clone()
+    out = run()
+    assert torch.equal(q, q_orig)
+    # Appending the same k, v at the same positions again leaves the cache as it was.
+    assert torch.equal(run(), out)
+
+
+@pytest.mark.parametrize("arg", ["cache_leftpad", "softcap"])
+def test_flash_attn_kvcache_unsupported_args(arg):
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, seqlen_k, nheads, d = 2, 256, 2, 64
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    value = torch.tensor([3, 7], device=device, dtype=torch.int32) if arg == "cache_leftpad" else 30.0
+
+    with pytest.raises(RuntimeError, match=f"does not support {arg}"):
+        flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=seqlen_k, **{arg: value})
+
+
+def test_flash_attn_kvcache_cache_batch_idx_length():
+    # Same check as test_flash_attn.py::test_flash_attn_kvcache_cache_batch_idx_length.
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, seqlen_k, nheads, d = 4, 256, 2, 64
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.randn_like(k_cache)
+    # Slices of one buffer: the memory right after a short slice holds valid indices.
+    buf = torch.tensor([1, 0, 3, 2, 3], device=device, dtype=torch.int32)
+
+    for cache_batch_idx in (buf[:2], buf):  # 2 and 5 indices for 4 sequences
+        with pytest.raises(RuntimeError, match="cache_batch_idx must have shape"):
+            flash_attn_with_kvcache(
+                q, k_cache, v_cache, cache_seqlens=seqlen_k, cache_batch_idx=cache_batch_idx
+            )
+
+    # Positive control: one index per sequence must NOT raise.
+    out = flash_attn_with_kvcache(
+        q, k_cache, v_cache, cache_seqlens=seqlen_k, cache_batch_idx=buf[:batch_size]
+    )
+    assert out.shape == (batch_size, 1, nheads, d)
+    assert not out.isnan().any()
+
+
+@pytest.mark.parametrize("append_knew", [False, True])
+def test_flash_attn_kvcache_paged_block_table_bounds(append_knew):
+    # Same check as test_flash_attn.py::test_flash_attn_kvcache_paged_block_table_bounds.
+    device = "cuda"
+    dtype = torch.float16
+    batch_size, nheads, d, page_block_size, num_blocks = 1, 1, 64, 256, 4
+    k_cache_paged = torch.randn(num_blocks, page_block_size, nheads, d, device=device, dtype=dtype)
+    v_cache_paged = torch.randn_like(k_cache_paged)
+    # One column of a wider table: the memory right after it holds valid block indices.
+    block_table = torch.zeros(batch_size, num_blocks, dtype=torch.int32, device=device)[:, :1]
+    capacity = page_block_size
+
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype) if append_knew else None
+    v = torch.randn_like(k) if append_knew else None
+
+    with pytest.raises(RuntimeError, match="block_table"):
+        flash_attn_with_kvcache(
+            q,
+            k_cache_paged,
+            v_cache_paged,
+            k,
+            v,
+            cache_seqlens=capacity if append_knew else capacity + 1,
+            block_table=block_table,
+        )
+
+    # Positive control: ending exactly at capacity must NOT raise.
+    out = flash_attn_with_kvcache(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        k,
+        v,
+        cache_seqlens=capacity - 1 if append_knew else capacity,
+        block_table=block_table,
+    )
+    assert out.shape == (batch_size, 1, nheads, d)
+    assert not out.isnan().any()
+
+
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("d", [32, 40, 59, 64, 80, 96, 111, 128, 160, 192, 224, 256])
