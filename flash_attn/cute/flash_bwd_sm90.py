@@ -80,6 +80,7 @@ class FlashAttentionBackwardSm90:
         hdim_multiple_of: int,
         spt: bool,
         registers: Sm90BwdRegisters,
+        heads_per_tile: int = 1,
     ):
         self.dtype = dtype
         self.tile_hdim = int(math.ceil(head_dim / hdim_multiple_of) * hdim_multiple_of)
@@ -90,6 +91,12 @@ class FlashAttentionBackwardSm90:
         self.check_hdim_oob = head_dim != self.tile_hdim
         self.check_hdim_v_oob = head_dim_v != self.tile_hdimv
         self.qhead_per_kvhead = qhead_per_kvhead
+        # Head loop: one tile runs heads_per_tile query heads of a KV head in turn, keeping dK / dV
+        # in registers, like the SM100 head loop. With one tile per KV head, dK / dV are stored
+        # directly instead of through the fp32 accumulate + postprocess.
+        assert qhead_per_kvhead % heads_per_tile == 0
+        self.heads_per_tile = heads_per_tile
+        self.tiles_per_kv_head = qhead_per_kvhead // heads_per_tile
         self.is_causal = is_causal
         self.is_local = is_local
         self.deterministic = deterministic
@@ -200,7 +207,7 @@ class FlashAttentionBackwardSm90:
             raise TypeError("dPsum tensor must be Float32")
         if const_expr(mdQaccum_type not in [Float32]):
             raise TypeError("dQaccum tensor must be Float32")
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.tiles_per_kv_head == 1):
             if const_expr(not (mdK_type == mdV_type == mQ_type)):
                 raise TypeError("mdK and mdV tensors must have the same data type as mQ")
         else:
@@ -381,9 +388,9 @@ class FlashAttentionBackwardSm90:
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
-        # For GQA (qhead_per_kvhead > 1), multiple Q heads accumulate into the same dK/dV,
-        # so we need the float32 accum path + postprocess.
-        # For varlen_k with qhead_per_kvhead == 1, we use ragged TMA tensors.
+        # With more than one tile per KV head, the tiles accumulate into the same dK/dV, so we
+        # need the float32 accum path + postprocess.
+        # For varlen_k with one tile per KV head, we use ragged TMA tensors.
         self.varlen_k = mCuSeqlensK is not None or mSeqUsedK is not None
 
         self._check_type(
@@ -406,7 +413,7 @@ class FlashAttentionBackwardSm90:
             return layout_utils.select(t, [1, 3, 2, 0] if cute.rank(t.shape) == 4 else [0, 2, 1])
 
         mQ, mK, mV, mdO = [_qkv_transpose(t) for t in (mQ, mK, mV, mdO)]
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.tiles_per_kv_head == 1):
             mdK, mdV = [_qkv_transpose(t) for t in (mdK, mdV)]
         else:
             # Accum tensors are (b, n, s*h) for non-varlen and (n, s*h) for varlen.
@@ -423,7 +430,7 @@ class FlashAttentionBackwardSm90:
         if const_expr(self.deterministic):
             assert mdQ_semaphore is not None
             mdQ_semaphore = layout_utils.select(mdQ_semaphore, mode=[2, 3, 1, 0])
-        if const_expr(self.deterministic and self.qhead_per_kvhead > 1):
+        if const_expr(self.deterministic and self.tiles_per_kv_head > 1):
             assert mdK_semaphore is not None
             assert mdV_semaphore is not None
             mdK_semaphore, mdV_semaphore = [
@@ -502,7 +509,7 @@ class FlashAttentionBackwardSm90:
             cute.select(self.sdO_layout, mode=[0, 1]),
             (self.tile_m, self.tile_hdimv),
         )
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.tiles_per_kv_head == 1):
             mdK_tma = (
                 fa_copy_utils.create_ragged_tensor_for_tma_store(mdK, ragged_dim=0)
                 if self.varlen_k
@@ -536,7 +543,7 @@ class FlashAttentionBackwardSm90:
             TileScheduler = SingleTileScheduler
         tile_sched_args = TileSchedulerArguments(
             cute.ceil_div(cute.size(mK.shape[0]), self.tile_n),
-            cute.size(mQ.shape[2]),
+            cute.size(mQ.shape[2]) // self.heads_per_tile,
             cute.size(mK.shape[3])
             if const_expr(mCuSeqlensK is None)
             else cute.size(mCuSeqlensK.shape[0] - 1),  # num_batch
@@ -578,11 +585,13 @@ class FlashAttentionBackwardSm90:
             seqlen_k_divmod = FastDivmodDivisorV2(seqlen_k)
             fastdiv_mods = (seqlen_q_divmod, seqlen_k_divmod)
 
-        qhead_per_kvhead_divmod = None
-        if const_expr(self.qhead_per_kvhead > 1):
-            qhead_per_kvhead_divmod = FastDivmodDivisorV2(self.qhead_per_kvhead)
+        tiles_per_kv_head_divmod = None
+        if const_expr(self.tiles_per_kv_head > 1):
+            tiles_per_kv_head_divmod = FastDivmodDivisorV2(self.tiles_per_kv_head)
 
         self.use_block_sparsity = cutlass.const_expr(blocksparse_tensors is not None)
+        # The block-sparse loads and MMAs run one query head per tile.
+        assert not self.use_block_sparsity or self.heads_per_tile == 1
 
         if const_expr(window_size_left is not None):
             window_size_left = Int32(window_size_left)
@@ -597,8 +606,8 @@ class FlashAttentionBackwardSm90:
             mV_gmem,
             tensormap_workspace if const_expr(self.ragged_kv_tma) else None,
             tma_tensor_dO,
-            tma_tensor_dK if const_expr(self.qhead_per_kvhead == 1) else mdK,
-            tma_tensor_dV if const_expr(self.qhead_per_kvhead == 1) else mdV,
+            tma_tensor_dK if const_expr(self.tiles_per_kv_head == 1) else mdK,
+            tma_tensor_dV if const_expr(self.tiles_per_kv_head == 1) else mdV,
             tma_atom_Q,
             tma_atom_K,
             tma_atom_V,
@@ -631,7 +640,7 @@ class FlashAttentionBackwardSm90:
             aux_data,
             fastdiv_mods,
             blocksparse_tensors,
-            qhead_per_kvhead_divmod,
+            tiles_per_kv_head_divmod,
             mdQ_semaphore,
             mdK_semaphore,
             mdV_semaphore,
@@ -689,7 +698,7 @@ class FlashAttentionBackwardSm90:
         aux_data: AuxData = AuxData(),
         fastdiv_mods=(None, None),
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
+        tiles_per_kv_head_divmod: Optional[FastDivmodDivisorV2] = None,
         mdQ_semaphore: Optional[cute.Tensor] = None,
         mdK_semaphore: Optional[cute.Tensor] = None,
         mdV_semaphore: Optional[cute.Tensor] = None,
@@ -812,7 +821,7 @@ class FlashAttentionBackwardSm90:
                     SeqlenInfoCls,
                     TileSchedulerCls,
                     blocksparse_tensors,
-                    qhead_per_kvhead_divmod,
+                    tiles_per_kv_head_divmod,
                 )
             if warp_idx == 1:
                 self.dQaccum_store(
@@ -861,7 +870,7 @@ class FlashAttentionBackwardSm90:
                 aux_data,
                 fastdiv_mods,
                 blocksparse_tensors,
-                qhead_per_kvhead_divmod,
+                tiles_per_kv_head_divmod,
             )
             if const_expr(self.num_wg_dQ == self.num_wg_mma):
                 # Both WGs compute dQ
@@ -905,7 +914,7 @@ class FlashAttentionBackwardSm90:
         SeqlenInfoCls: Callable,
         TileSchedulerCls: Callable,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
+        tiles_per_kv_head_divmod: Optional[FastDivmodDivisorV2] = None,
     ):
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
 
@@ -976,8 +985,8 @@ class FlashAttentionBackwardSm90:
                         )
                 head_idx_kv = (
                     head_idx
-                    if const_expr(self.qhead_per_kvhead == 1)
-                    else head_idx // qhead_per_kvhead_divmod
+                    if const_expr(self.tiles_per_kv_head == 1)
+                    else head_idx // tiles_per_kv_head_divmod
                 )
                 mK_cur, mV_cur = [
                     seqlen.offset_batch_K(t, batch_idx, dim=3)[None, None, head_idx_kv]
@@ -986,19 +995,6 @@ class FlashAttentionBackwardSm90:
                 kv_block = n_block
                 gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (kv_block, 0))
                 gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdimv), (kv_block, 0))
-
-                mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
-                mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2, padded=True)[
-                    None, head_idx
-                ]
-                mdO_cur = seqlen.offset_batch_Q(mdO, batch_idx, dim=3)[None, None, head_idx]
-                mdPsum_cur = seqlen.offset_batch_Q(mdPsum, batch_idx, dim=2, padded=True)[
-                    None, head_idx
-                ]
-                gQ = cute.local_tile(mQ_cur, (self.tile_m, self.tile_hdim), (None, 0))
-                gdO = cute.local_tile(mdO_cur, (self.tile_m, self.tile_hdimv), (None, 0))
-                gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (None,))
-                gdPsum = cute.local_tile(mdPsum_cur, (self.tile_m,), (None,))
 
                 load_K, _, _ = copy_utils.tma_get_copy_fn(
                     tma_atom_K,
@@ -1018,101 +1014,129 @@ class FlashAttentionBackwardSm90:
                     single_stage=True,
                     **({"tma_desc_ptr": desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
                 )
-                load_Q, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_Q, 0, cute.make_layout(1), gQ, sQ
-                )
-                load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
-                load_dO, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_dO, 0, cute.make_layout(1), gdO, sdO
-                )
-                load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
-                load_LSE = copy_utils.cpasync_bulk_get_copy_fn(gLSE, sLSE)
-                load_LSE = copy_utils.tma_producer_copy_fn(load_LSE, pipeline_Q)
-                load_dPsum = copy_utils.cpasync_bulk_get_copy_fn(gdPsum, sdPsum)
-                load_dPsum = copy_utils.tma_producer_copy_fn(load_dPsum, pipeline_dO)
 
-                m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
+                for g in cutlass.range(self.heads_per_tile, unroll=1):
+                    head_idx_q = head_idx * self.heads_per_tile + g
+                    mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx_q]
+                    mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2, padded=True)[
+                        None, head_idx_q
+                    ]
+                    mdO_cur = seqlen.offset_batch_Q(mdO, batch_idx, dim=3)[None, None, head_idx_q]
+                    mdPsum_cur = seqlen.offset_batch_Q(mdPsum, batch_idx, dim=2, padded=True)[
+                        None, head_idx_q
+                    ]
+                    gQ = cute.local_tile(mQ_cur, (self.tile_m, self.tile_hdim), (None, 0))
+                    gdO = cute.local_tile(mdO_cur, (self.tile_m, self.tile_hdimv), (None, 0))
+                    gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (None,))
+                    gdPsum = cute.local_tile(mdPsum_cur, (self.tile_m,), (None,))
 
-                if const_expr(not self.use_block_sparsity):
-                    total_m_block_cnt = m_block_max - m_block_min
-                    process_tile = (
-                        const_expr(not self.is_local and not self.is_varlen_q)
-                        or m_block_min < m_block_max
+                    load_Q, _, _ = copy_utils.tma_get_copy_fn(
+                        tma_atom_Q, 0, cute.make_layout(1), gQ, sQ
                     )
-                else:
-                    total_m_block_cnt = get_total_q_block_count_bwd(
-                        blocksparse_tensors,
-                        batch_idx,
-                        head_idx,
-                        n_block,
-                        q_subtile_factor=self.q_subtile_factor,
-                        m_block_max=m_block_max,
+                    load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
+                    load_dO, _, _ = copy_utils.tma_get_copy_fn(
+                        tma_atom_dO, 0, cute.make_layout(1), gdO, sdO
                     )
-                    process_tile = total_m_block_cnt > Int32(0)
+                    load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
+                    load_LSE = copy_utils.cpasync_bulk_get_copy_fn(gLSE, sLSE)
+                    load_LSE = copy_utils.tma_producer_copy_fn(load_LSE, pipeline_Q)
+                    load_dPsum = copy_utils.cpasync_bulk_get_copy_fn(gdPsum, sdPsum)
+                    load_dPsum = copy_utils.tma_producer_copy_fn(load_dPsum, pipeline_dO)
 
-                if process_tile:
+                    m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
+
                     if const_expr(not self.use_block_sparsity):
-                        first_m_block = m_block_min
-                        pipeline_Q.producer_acquire(
-                            producer_state_Q, extra_tx_count=self.tma_copy_bytes["K"]
+                        total_m_block_cnt = m_block_max - m_block_min
+                        process_tile = (
+                            const_expr(not self.is_local and not self.is_varlen_q)
+                            or m_block_min < m_block_max
                         )
-                        load_K(tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q))
-                        load_Q(first_m_block, producer_state=producer_state_Q)
-                        # Wait for bwd preprocess to finish writing LSE and dPsum
-                        cute.arch.griddepcontrol_wait()
-                        load_LSE(first_m_block, producer_state=producer_state_Q)
-                        producer_state_dO_cur = (
-                            producer_state_dO
-                            if const_expr(self.Q_stage != self.dO_stage)
-                            else producer_state_Q
-                        )
-                        pipeline_dO.producer_acquire(
-                            producer_state_dO_cur, extra_tx_count=self.tma_copy_bytes["V"]
-                        )
-                        load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(producer_state_dO_cur))
-                        load_dO(first_m_block, producer_state=producer_state_dO_cur)
-                        load_dPsum(first_m_block, producer_state=producer_state_dO_cur)
-                        producer_state_Q.advance()
-                        producer_state_dO.advance()
-
-                        for m_block in cutlass.range(m_block_min + 1, m_block_max, unroll=1):
-                            pipeline_Q.producer_acquire(producer_state_Q)
-                            load_Q(m_block, producer_state=producer_state_Q)
-                            load_LSE(m_block, producer_state=producer_state_Q)
-                            producer_state_dO_cur = (
-                                producer_state_dO
-                                if const_expr(self.Q_stage != self.dO_stage)
-                                else producer_state_Q
-                            )
-                            pipeline_dO.producer_acquire(producer_state_dO_cur)
-                            load_dO(m_block, producer_state=producer_state_dO_cur)
-                            load_dPsum(m_block, producer_state=producer_state_dO_cur)
-                            producer_state_Q.advance()
-                            producer_state_dO.advance()
                     else:
-                        # The wait for bwd preprocess that the dense arm above does inline sits
-                        # in _load_q_do_block_sm90, at the same point in the load order.
-                        producer_state_Q, producer_state_dO = produce_block_sparse_q_loads_bwd_sm90(
+                        total_m_block_cnt = get_total_q_block_count_bwd(
                             blocksparse_tensors,
                             batch_idx,
-                            head_idx,
+                            head_idx_q,
                             n_block,
-                            producer_state_Q,
-                            producer_state_dO,
-                            pipeline_Q,
-                            pipeline_dO,
-                            load_K,
-                            load_V,
-                            load_Q,
-                            load_dO,
-                            load_LSE,
-                            load_dPsum,
-                            self.tma_copy_bytes["K"],
-                            self.tma_copy_bytes["V"],
-                            Q_stage_eq_dO_stage=(self.Q_stage == self.dO_stage),
                             q_subtile_factor=self.q_subtile_factor,
                             m_block_max=m_block_max,
                         )
+                        process_tile = total_m_block_cnt > Int32(0)
+
+                    if process_tile:
+                        if const_expr(not self.use_block_sparsity):
+                            m_block_start = m_block_min
+                            # K and V ride on the first Q and dO stages of the tile.
+                            if g == 0:
+                                first_m_block = m_block_min
+                                pipeline_Q.producer_acquire(
+                                    producer_state_Q, extra_tx_count=self.tma_copy_bytes["K"]
+                                )
+                                load_K(
+                                    tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q)
+                                )
+                                load_Q(first_m_block, producer_state=producer_state_Q)
+                                # Wait for bwd preprocess to finish writing LSE and dPsum
+                                cute.arch.griddepcontrol_wait()
+                                load_LSE(first_m_block, producer_state=producer_state_Q)
+                                producer_state_dO_cur = (
+                                    producer_state_dO
+                                    if const_expr(self.Q_stage != self.dO_stage)
+                                    else producer_state_Q
+                                )
+                                pipeline_dO.producer_acquire(
+                                    producer_state_dO_cur, extra_tx_count=self.tma_copy_bytes["V"]
+                                )
+                                load_V(
+                                    tma_bar_ptr=pipeline_dO.producer_get_barrier(
+                                        producer_state_dO_cur
+                                    )
+                                )
+                                load_dO(first_m_block, producer_state=producer_state_dO_cur)
+                                load_dPsum(first_m_block, producer_state=producer_state_dO_cur)
+                                producer_state_Q.advance()
+                                producer_state_dO.advance()
+                                m_block_start = m_block_min + 1
+
+                            for m_block in cutlass.range(m_block_start, m_block_max, unroll=1):
+                                pipeline_Q.producer_acquire(producer_state_Q)
+                                load_Q(m_block, producer_state=producer_state_Q)
+                                load_LSE(m_block, producer_state=producer_state_Q)
+                                producer_state_dO_cur = (
+                                    producer_state_dO
+                                    if const_expr(self.Q_stage != self.dO_stage)
+                                    else producer_state_Q
+                                )
+                                pipeline_dO.producer_acquire(producer_state_dO_cur)
+                                load_dO(m_block, producer_state=producer_state_dO_cur)
+                                load_dPsum(m_block, producer_state=producer_state_dO_cur)
+                                producer_state_Q.advance()
+                                producer_state_dO.advance()
+                        else:
+                            # The wait for bwd preprocess that the dense arm above does inline
+                            # sits in _load_q_do_block_sm90, at the same point in the load order.
+                            producer_state_Q, producer_state_dO = (
+                                produce_block_sparse_q_loads_bwd_sm90(
+                                    blocksparse_tensors,
+                                    batch_idx,
+                                    head_idx_q,
+                                    n_block,
+                                    producer_state_Q,
+                                    producer_state_dO,
+                                    pipeline_Q,
+                                    pipeline_dO,
+                                    load_K,
+                                    load_V,
+                                    load_Q,
+                                    load_dO,
+                                    load_LSE,
+                                    load_dPsum,
+                                    self.tma_copy_bytes["K"],
+                                    self.tma_copy_bytes["V"],
+                                    Q_stage_eq_dO_stage=(self.Q_stage == self.dO_stage),
+                                    q_subtile_factor=self.q_subtile_factor,
+                                    m_block_max=m_block_max,
+                                )
+                            )
 
                 tile_scheduler.prefetch_next_work()
                 tile_scheduler.advance_to_next_work()
@@ -1242,7 +1266,7 @@ class FlashAttentionBackwardSm90:
         aux_data: AuxData = AuxData(),
         fastdiv_mods=(None, None),
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
+        tiles_per_kv_head_divmod: Optional[FastDivmodDivisorV2] = None,
         is_dQ_wg: cutlass.Constexpr[bool] = True,
     ):
         warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
@@ -1466,30 +1490,32 @@ class FlashAttentionBackwardSm90:
 
             if process_tile:
                 if const_expr(not self.use_block_sparsity):
-                    mask_fn = partial(
-                        mask.apply_mask,
-                        batch_idx=batch_idx,
-                        head_idx=head_idx,
-                        n_block=n_block,
-                        thr_mma=thr_mma_SdP,
-                        mask_seqlen=True,
-                        mask_causal=self.is_causal,
-                        mask_local=self.is_local,
-                        mask_mod=self.mask_mod,
-                        aux_data=aux_data,
-                    )
                     dKV_accumulate = False
-                    for m_block in cutlass.range(m_block_min, m_block_max, unroll=1):
-                        consumer_state_Q, consumer_state_dO = mma_one_m_block_all(
-                            m_block,
-                            consumer_state_Q,
-                            consumer_state_dO,
-                            mask_fn=mask_fn,
-                            score_mod_fn=score_mod_fn_cur,
-                            score_mod_bwd_fn=score_mod_bwd_fn_cur,
-                            dKV_accumulate=dKV_accumulate,
+                    for g in cutlass.range(self.heads_per_tile, unroll=1):
+                        head_idx_q = head_idx * self.heads_per_tile + g
+                        mask_fn = partial(
+                            mask.apply_mask,
+                            batch_idx=batch_idx,
+                            head_idx=head_idx_q,
+                            n_block=n_block,
+                            thr_mma=thr_mma_SdP,
+                            mask_seqlen=True,
+                            mask_causal=self.is_causal,
+                            mask_local=self.is_local,
+                            mask_mod=self.mask_mod,
+                            aux_data=aux_data,
                         )
-                        dKV_accumulate = True
+                        for m_block in cutlass.range(m_block_min, m_block_max, unroll=1):
+                            consumer_state_Q, consumer_state_dO = mma_one_m_block_all(
+                                m_block,
+                                consumer_state_Q,
+                                consumer_state_dO,
+                                mask_fn=mask_fn,
+                                score_mod_fn=partial(score_mod_fn_cur, head_idx=head_idx_q),
+                                score_mod_bwd_fn=partial(score_mod_bwd_fn_cur, head_idx=head_idx_q),
+                                dKV_accumulate=dKV_accumulate,
+                            )
+                            dKV_accumulate = True
                 else:
                     consumer_state_Q, consumer_state_dO = consume_block_sparse_mma_bwd_sm90(
                         blocksparse_tensors,
@@ -1511,8 +1537,10 @@ class FlashAttentionBackwardSm90:
                         aux_data=aux_data,
                     )
 
-                if const_expr(self.qhead_per_kvhead == 1):
+                if const_expr(self.tiles_per_kv_head == 1):
                     acc_dK.store(acc_dK.load() * softmax_scale)
+                # The head loop rebuilds the varlen offsets rather than keep them live through
+                # it: at hdim 128 the extra registers made ptxas serialize the wgmmas.
                 self.epilogue_dKV(
                     acc_dV,
                     mdV,
@@ -1520,7 +1548,7 @@ class FlashAttentionBackwardSm90:
                     acc_dK,
                     mdK,
                     sK,
-                    seqlen,
+                    seqlen if const_expr(self.heads_per_tile == 1) else SeqlenInfoCls(batch_idx),
                     tma_atom_dK,
                     tma_atom_dV,
                     tiled_mma_dK,
@@ -1529,7 +1557,7 @@ class FlashAttentionBackwardSm90:
                     n_block,
                     head_idx,
                     batch_idx,
-                    qhead_per_kvhead_divmod,
+                    tiles_per_kv_head_divmod,
                     mdK_semaphore,
                     mdV_semaphore,
                 )
@@ -1554,7 +1582,7 @@ class FlashAttentionBackwardSm90:
                         n_block,
                         head_idx,
                         batch_idx,
-                        qhead_per_kvhead_divmod,
+                        tiles_per_kv_head_divmod,
                         mdK_semaphore,
                         mdV_semaphore,
                     )
@@ -1760,7 +1788,7 @@ class FlashAttentionBackwardSm90:
         n_block: Int32,
         head_idx: Int32,
         batch_idx: Int32,
-        qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
+        tiles_per_kv_head_divmod: Optional[FastDivmodDivisorV2] = None,
         mdK_semaphore: Optional[cute.Tensor] = None,
         mdV_semaphore: Optional[cute.Tensor] = None,
     ):
@@ -1769,7 +1797,7 @@ class FlashAttentionBackwardSm90:
         )
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.tiles_per_kv_head == 1):
             mdK_cur = seqlen.offset_batch_K(mdK, batch_idx, dim=3, ragged=self.varlen_k)[
                 None, None, head_idx
             ]
@@ -1817,18 +1845,18 @@ class FlashAttentionBackwardSm90:
                 store_dK()
                 cute.arch.cp_async_bulk_commit_group()
         else:
-            deterministic_KV = self.deterministic and self.qhead_per_kvhead > 1
+            deterministic_KV = self.deterministic and self.tiles_per_kv_head > 1
             sdKaccum_shape0 = self.tile_n * self.tile_hdim // self.num_wg_mma
             sdVaccum_shape0 = self.tile_n * self.tile_hdimv // self.num_wg_mma
             sdKaccum_layout = cute.make_layout((sdKaccum_shape0, self.num_wg_mma))
             sdVaccum_layout = cute.make_layout((sdVaccum_shape0, self.num_wg_mma))
-            head_idx_kv = head_idx // qhead_per_kvhead_divmod
+            head_idx_kv = head_idx // tiles_per_kv_head_divmod
             if const_expr(deterministic_KV):
                 assert mdK_semaphore is not None
                 assert mdV_semaphore is not None
                 mdK_semaphore_cur = mdK_semaphore[n_block, None, head_idx_kv, batch_idx]
                 mdV_semaphore_cur = mdV_semaphore[n_block, None, head_idx_kv, batch_idx]
-                lock_value = head_idx % self.qhead_per_kvhead
+                lock_value = head_idx % self.tiles_per_kv_head
             mdKaccum_cur = seqlen.offset_batch_K(
                 mdK, batch_idx, dim=2, padded=True, multiple=self.tile_hdim
             )[None, head_idx_kv]
@@ -1914,134 +1942,138 @@ class FlashAttentionBackwardSm90:
         while work_tile.is_valid_tile:
             n_block, head_idx, batch_idx, _ = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
-            if const_expr(not seqlen.has_cu_seqlens_q):
-                mdQaccum_cur = mdQaccum[None, head_idx, batch_idx]
-            else:
-                mdQaccum_cur = cute.domain_offset(
-                    (seqlen.padded_offset_q * self.tile_hdim,), mdQaccum[None, head_idx]
-                )
-            # ((M * K / num_wg_dQ, num_wg_dQ), num_m_blocks)
-            gdQaccum = cute.local_tile(
-                mdQaccum_cur,
-                (
-                    cute.make_layout(
-                        (self.tile_m * self.tile_hdim // self.num_wg_dQ, self.num_wg_dQ)
-                    ),
-                ),
-                (None,),
-            )
-
-            if const_expr(mdQ_semaphore is not None):
-                # mdQ_semaphore is (num_m_blocks, cluster_size, num_head, batch) after transpose
-                mdQ_semaphore_cur = mdQ_semaphore[None, None, head_idx, batch_idx]
-
-            m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
-            if const_expr(not self.use_block_sparsity):
-                process_tile = (
-                    const_expr(not self.is_local and not self.is_varlen_q)
-                    or m_block_min < m_block_max
-                )
-                loop_count = m_block_max - m_block_min
-            else:
-                total_block_cnt = get_total_q_block_count_bwd(
-                    blocksparse_tensors,
-                    batch_idx,
-                    head_idx,
-                    n_block,
-                    q_subtile_factor=self.q_subtile_factor,
-                    m_block_max=m_block_max,
-                )
-                process_tile = total_block_cnt > Int32(0)
-
-            if process_tile:
-                if const_expr(not self.use_block_sparsity):
-                    for iter_idx in cutlass.range(loop_count, unroll=1):
-                        m_block = m_block_min + iter_idx
-                        m_block_safe = m_block
-
-                        num_dQ_chunks = self.num_wg_dQ
-                        for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
-                            if const_expr(not self.deterministic):
-                                # If deterministic, we already waited at the end of the prev iter
-                                cute.arch.cp_async_bulk_wait_group(
-                                    num_dQ_chunks - 1 - warp_group_idx, read=read_flag
-                                )
-                            cute.arch.barrier_arrive(
-                                barrier_id=int(NamedBarrierBwd.dQEmptyWG0) + warp_group_idx,
-                                number_of_threads=self.num_threads_per_warp_group
-                                + cute.arch.WARP_SIZE,
-                            )
-
-                        # Semaphore acquire: wait for prior n_blocks to finish writing this m_block
-                        if const_expr(self.deterministic):
-                            if const_expr(self.spt):
-                                _, n_block_max_for_m_block = block_info.get_n_block_min_max(
-                                    seqlen, m_block_safe
-                                )
-                                lock_value = n_block_max_for_m_block - 1 - n_block
-                            else:
-                                lock_value = n_block
-                            barrier.wait_eq(
-                                mdQ_semaphore_cur[(m_block_safe, None)].iterator,
-                                warp_local_tidx,
-                                0,  # flag_offset
-                                lock_value,
-                            )
-
-                        for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
-                            cute.arch.barrier(
-                                barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
-                                number_of_threads=self.num_threads_per_warp_group
-                                + cute.arch.WARP_SIZE,
-                            )
-                            with cute.arch.elect_one():
-                                copy_utils.cpasync_reduce_bulk_add_f32(
-                                    sdQaccum[None, warp_group_idx].iterator,
-                                    gdQaccum[(None, warp_group_idx), m_block_safe].iterator,
-                                    self.tma_copy_bytes["dQ"],
-                                )
-                            cute.arch.cp_async_bulk_commit_group()
-
-                        # Semaphore release: signal that this n_block is done with this m_block
-                        if const_expr(self.deterministic):
-                            cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
-                            barrier.arrive_inc(
-                                mdQ_semaphore_cur[(m_block_safe, None)].iterator,
-                                warp_local_tidx,
-                                0,  # flag_offset
-                                1,
-                            )
+            for g in cutlass.range(self.heads_per_tile, unroll=1):
+                head_idx_q = head_idx * self.heads_per_tile + g
+                if const_expr(not seqlen.has_cu_seqlens_q):
+                    mdQaccum_cur = mdQaccum[None, head_idx_q, batch_idx]
                 else:
-                    assert not self.deterministic, (
-                        "Deterministic not implemented for block-sparse backward"
+                    mdQaccum_cur = cute.domain_offset(
+                        (seqlen.padded_offset_q * self.tile_hdim,), mdQaccum[None, head_idx_q]
                     )
-                    dQaccum_store_block_sparse_bwd_sm90(
+                # ((M * K / num_wg_dQ, num_wg_dQ), num_m_blocks)
+                gdQaccum = cute.local_tile(
+                    mdQaccum_cur,
+                    (
+                        cute.make_layout(
+                            (self.tile_m * self.tile_hdim // self.num_wg_dQ, self.num_wg_dQ)
+                        ),
+                    ),
+                    (None,),
+                )
+
+                if const_expr(mdQ_semaphore is not None):
+                    # mdQ_semaphore is (num_m_blocks, cluster_size, num_head, batch) after transpose
+                    mdQ_semaphore_cur = mdQ_semaphore[None, None, head_idx_q, batch_idx]
+
+                m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
+                if const_expr(not self.use_block_sparsity):
+                    process_tile = (
+                        const_expr(not self.is_local and not self.is_varlen_q)
+                        or m_block_min < m_block_max
+                    )
+                    loop_count = m_block_max - m_block_min
+                else:
+                    total_block_cnt = get_total_q_block_count_bwd(
                         blocksparse_tensors,
                         batch_idx,
-                        head_idx,
+                        head_idx_q,
                         n_block,
-                        sdQaccum,
-                        gdQaccum,
                         q_subtile_factor=self.q_subtile_factor,
                         m_block_max=m_block_max,
-                        num_dQ_warp_groups=self.num_wg_dQ,
-                        num_threads_per_warp_group=self.num_threads_per_warp_group,
-                        tma_copy_bytes_dQ=self.tma_copy_bytes["dQ"],
                     )
+                    process_tile = total_block_cnt > Int32(0)
 
-            # For local masking + deterministic (non-spt): signal remaining m_blocks
-            # that this n_block won't visit, so they don't deadlock waiting.
-            if const_expr(
-                self.deterministic and not self.spt and block_info.window_size_left is not None
-            ):
-                m_block_global_max = cute.ceil_div(seqlen.seqlen_q, self.tile_m)
-                for m_block in cutlass.range(m_block_max, m_block_global_max, unroll=1):
-                    barrier.arrive_inc(
-                        mdQ_semaphore_cur[(m_block, None)].iterator,
-                        warp_local_tidx,
-                        0,  # flag_offset
-                        1,
-                    )
+                if process_tile:
+                    if const_expr(not self.use_block_sparsity):
+                        for iter_idx in cutlass.range(loop_count, unroll=1):
+                            m_block = m_block_min + iter_idx
+                            m_block_safe = m_block
+
+                            num_dQ_chunks = self.num_wg_dQ
+                            for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
+                                if const_expr(not self.deterministic):
+                                    # If deterministic, we already waited at the end of the
+                                    # prev iter
+                                    cute.arch.cp_async_bulk_wait_group(
+                                        num_dQ_chunks - 1 - warp_group_idx, read=read_flag
+                                    )
+                                cute.arch.barrier_arrive(
+                                    barrier_id=int(NamedBarrierBwd.dQEmptyWG0) + warp_group_idx,
+                                    number_of_threads=self.num_threads_per_warp_group
+                                    + cute.arch.WARP_SIZE,
+                                )
+
+                            # Semaphore acquire: wait for prior n_blocks to finish writing
+                            # this m_block
+                            if const_expr(self.deterministic):
+                                if const_expr(self.spt):
+                                    _, n_block_max_for_m_block = block_info.get_n_block_min_max(
+                                        seqlen, m_block_safe
+                                    )
+                                    lock_value = n_block_max_for_m_block - 1 - n_block
+                                else:
+                                    lock_value = n_block
+                                barrier.wait_eq(
+                                    mdQ_semaphore_cur[(m_block_safe, None)].iterator,
+                                    warp_local_tidx,
+                                    0,  # flag_offset
+                                    lock_value,
+                                )
+
+                            for warp_group_idx in cutlass.range_constexpr(num_dQ_chunks):
+                                cute.arch.barrier(
+                                    barrier_id=int(NamedBarrierBwd.dQFullWG0) + warp_group_idx,
+                                    number_of_threads=self.num_threads_per_warp_group
+                                    + cute.arch.WARP_SIZE,
+                                )
+                                with cute.arch.elect_one():
+                                    copy_utils.cpasync_reduce_bulk_add_f32(
+                                        sdQaccum[None, warp_group_idx].iterator,
+                                        gdQaccum[(None, warp_group_idx), m_block_safe].iterator,
+                                        self.tma_copy_bytes["dQ"],
+                                    )
+                                cute.arch.cp_async_bulk_commit_group()
+
+                            # Semaphore release: signal that this n_block is done with this m_block
+                            if const_expr(self.deterministic):
+                                cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
+                                barrier.arrive_inc(
+                                    mdQ_semaphore_cur[(m_block_safe, None)].iterator,
+                                    warp_local_tidx,
+                                    0,  # flag_offset
+                                    1,
+                                )
+                    else:
+                        assert not self.deterministic, (
+                            "Deterministic not implemented for block-sparse backward"
+                        )
+                        dQaccum_store_block_sparse_bwd_sm90(
+                            blocksparse_tensors,
+                            batch_idx,
+                            head_idx_q,
+                            n_block,
+                            sdQaccum,
+                            gdQaccum,
+                            q_subtile_factor=self.q_subtile_factor,
+                            m_block_max=m_block_max,
+                            num_dQ_warp_groups=self.num_wg_dQ,
+                            num_threads_per_warp_group=self.num_threads_per_warp_group,
+                            tma_copy_bytes_dQ=self.tma_copy_bytes["dQ"],
+                        )
+
+                # For local masking + deterministic (non-spt): signal remaining m_blocks
+                # that this n_block won't visit, so they don't deadlock waiting.
+                if const_expr(
+                    self.deterministic and not self.spt and block_info.window_size_left is not None
+                ):
+                    m_block_global_max = cute.ceil_div(seqlen.seqlen_q, self.tile_m)
+                    for m_block in cutlass.range(m_block_max, m_block_global_max, unroll=1):
+                        barrier.arrive_inc(
+                            mdQ_semaphore_cur[(m_block, None)].iterator,
+                            warp_local_tidx,
+                            0,  # flag_offset
+                            1,
+                        )
 
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
