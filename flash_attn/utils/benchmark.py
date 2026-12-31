@@ -39,6 +39,7 @@ def benchmark_backward(
     **kwinputs,
 ):
     """Use Pytorch Benchmark on the backward pass of an arbitrary function."""
+    tensor_inputs = [x for x in (*inputs, *kwinputs.values()) if isinstance(x, torch.Tensor)]
     if verbose:
         print(desc, "- Backward pass")
     with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
@@ -51,16 +52,15 @@ def benchmark_backward(
         if grad.shape != y.shape:
             raise RuntimeError("Grad shape does not match output shape")
 
-    def f(*inputs, y, grad):
+    def f(y, grad):
         # Set .grad to None to avoid extra operation of gradient accumulation
-        for x in inputs:
-            if isinstance(x, torch.Tensor):
-                x.grad = None
+        for x in tensor_inputs:
+            x.grad = None
         y.backward(grad, retain_graph=True)
 
     t = benchmark.Timer(
-        stmt="f(*inputs, y=y, grad=grad)",
-        globals={"f": f, "inputs": inputs, "y": y, "grad": grad},
+        stmt="f(y, grad)",
+        globals={"f": f, "y": y, "grad": grad},
         num_threads=torch.get_num_threads(),
     )
     m = t.timeit(repeats)
@@ -81,6 +81,7 @@ def benchmark_combined(
     **kwinputs,
 ):
     """Use Pytorch Benchmark on the forward+backward pass of an arbitrary function."""
+    tensor_inputs = [x for x in (*inputs, *kwinputs.values()) if isinstance(x, torch.Tensor)]
     if verbose:
         print(desc, "- Forward + Backward pass")
     with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
@@ -94,9 +95,8 @@ def benchmark_combined(
             raise RuntimeError("Grad shape does not match output shape")
 
     def f(grad, *inputs, **kwinputs):
-        for x in inputs:
-            if isinstance(x, torch.Tensor):
-                x.grad = None
+        for x in tensor_inputs:
+            x.grad = None
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
             y = fn(*inputs, **kwinputs)
             if type(y) is tuple:
@@ -211,6 +211,7 @@ def pytorch_profiler(
     **kwinputs,
 ):
     """Wrap benchmark functions in Pytorch profiler to see CUDA information."""
+    tensor_inputs = [x for x in (*inputs, *kwinputs.values()) if isinstance(x, torch.Tensor)]
     if backward:
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
             out = fn(*inputs, **kwinputs)
@@ -219,9 +220,8 @@ def pytorch_profiler(
             g = torch.randn_like(out)
     for _ in range(30):  # Warm up
         if backward:
-            for x in inputs:
-                if isinstance(x, torch.Tensor):
-                    x.grad = None
+            for x in tensor_inputs:
+                x.grad = None
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
             out = fn(*inputs, **kwinputs)
             if type(out) is tuple:
@@ -239,9 +239,8 @@ def pytorch_profiler(
         with_stack=True,
     ) as prof:
         if backward:
-            for x in inputs:
-                if isinstance(x, torch.Tensor):
-                    x.grad = None
+            for x in tensor_inputs:
+                x.grad = None
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
             out = fn(*inputs, **kwinputs)
             if type(out) is tuple:
