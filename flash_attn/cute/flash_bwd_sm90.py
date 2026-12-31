@@ -224,7 +224,7 @@ class FlashAttentionBackwardSm90:
             )
             for shape, stage, mms in [
                 ((self.tile_m, self.tile_hdim), self.Q_stage, self.tile_hdim // wg_d_dKV),
-                ((self.tile_m, self.tile_hdimv), self.dO_stage, self.tile_hdim // wg_d_dKV),
+                ((self.tile_m, self.tile_hdimv), self.dO_stage, self.tile_hdimv // wg_d_dKV),
             ]
         ]
         wg_d_dQ = self.num_wg_dQ // self.AtomLayoutMdQ
@@ -1624,7 +1624,7 @@ class FlashAttentionBackwardSm90:
         pipeline_dO.consumer_wait(
             consumer_state_dO_cur, pipeline_dO.consumer_try_wait(consumer_state_dO_cur)
         )
-        acc_dP = mma_dov_fn(A_idx=smem_idx_Q, wg_wait=1)
+        acc_dP = mma_dov_fn(A_idx=smem_idx_dO, wg_wait=1)
 
         if const_expr(self.score_mod_bwd is not None):
             acc_S_pre = cute.make_fragment_like(acc_S)

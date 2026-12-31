@@ -24,9 +24,12 @@ except ImportError:
 from decode_test_utils import require_swapab
 from flash_attn.cute.cache_utils import JITCache
 from flash_attn.cute.config import (
+    BwdHeuristicInputs,
     FwdConfig,
+    Sm90BwdRegisters,
     Sm100Registers,
     derive_fwd_config,
+    select_bwd_config,
     select_fwd_config,
     with_clc_scheduler,
 )
@@ -5169,3 +5172,165 @@ def test_flash_attn_ragged_tensormap_workspace_padding(packed_kv, seqlen_q, num_
             torch.testing.assert_close(out[i, :ql], ref, atol=0.02, rtol=0.02)
         # Change the sequence ends between calls: descriptors must be rebuilt per call.
         seqused_k = torch.roll(seqused_k, 1)
+
+
+@pytest.mark.skipif(not IS_SM90, reason="SM90 backward layout regression")
+@pytest.mark.parametrize(
+    "d,dv",
+    [(56, 80), (64, 96), (112, 80), (48, 16), (96, 64), (160, 192)],
+    ids=["d56-dv80", "d64-dv96", "d112-dv80", "d48-dv16", "d96-dv64", "d160-dv192"],
+)
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm90_backward_head_dims(d, dv, causal, varlen, dtype):
+    """Q/K and V widths must agree with their own SM90 shared-memory swizzles and tile_m=80 bounds."""
+    torch.manual_seed(0)
+    q = torch.randn(2, 145, 6, d, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.randn(2, 173, 6, d, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(2, 173, 6, dv, device="cuda", dtype=dtype, requires_grad=True)
+    q_mask = k_mask = None
+    if varlen:
+        q_mask = torch.arange(145, device="cuda")[None, :] < torch.tensor(
+            [11, 145], device="cuda"
+        )[:, None]
+        k_mask = torch.arange(173, device="cuda")[None, :] < torch.tensor(
+            [19, 173], device="cuda"
+        )[:, None]
+        out, _ = flash_attn_varlen_func(
+            torch.cat((q[0, :11], q[1])),
+            torch.cat((k[0, :19], k[1])),
+            torch.cat((v[0, :19], v[1])),
+            cu_seqlens_q=torch.tensor([0, 11, 156], device="cuda", dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 19, 192], device="cuda", dtype=torch.int32),
+            max_seqlen_q=145,
+            max_seqlen_k=173,
+            causal=causal,
+        )
+    else:
+        out, _ = flash_attn_func(q, k, v, causal=causal)
+    dout = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), dout)
+    if is_fake_mode():
+        return
+
+    q_ref, k_ref, v_ref = [x.detach().float().requires_grad_() for x in (q, k, v)]
+    out_ref, _ = attention_ref(q_ref, k_ref, v_ref, q_mask, k_mask, causal=causal)
+    out_pt, _ = attention_ref(
+        q, k, v, q_mask, k_mask, causal=causal, upcast=False, reorder_ops=True
+    )
+    if varlen:
+        out_ref = torch.cat((out_ref[0, :11], out_ref[1]))
+        out_pt = torch.cat((out_pt[0, :11], out_pt[1]))
+    grads_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), dout.float())
+    grads_pt = torch.autograd.grad(out_pt, (q, k, v), dout)
+    for name, actual, reference, baseline in zip(
+        ("out", "dQ", "dK", "dV"),
+        (out, *grads),
+        (out_ref, *grads_ref),
+        (out_pt, *grads_pt),
+    ):
+        assert actual.isfinite().all(), name
+        check_tensor_vs_ref(name, actual, reference, baseline)
+
+
+@pytest.mark.skipif(not IS_SM90, reason="SM90 backward preprocess tile_m=80 row ownership")
+@pytest.mark.parametrize("dv", [112, 64, 80, 8], ids=["dv112", "dv64", "dv80", "dv8"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_flash_attn_sm90_bwd_preprocess_tile_m80_bounds(dv, dtype):
+    """Non-causal tile_m=80 preprocess must not write dPsum past its 80-row tile."""
+    from flash_attn.cute import interface as fa_interface
+
+    cfg = select_bwd_config(BwdHeuristicInputs(90, 112, dv, 1, 1, str(dtype)))
+    assert cfg.tile_m == 80
+    x = torch.ones((1, 80, 1, dv), device="cuda", dtype=dtype)
+    sentinel = -12345.0
+    buf = torch.full((80 + 64,), sentinel, device="cuda", dtype=torch.float32)
+    dpsum = buf[:80].view(1, 1, 80)
+    lse = torch.zeros_like(dpsum)
+    lse2 = torch.empty_like(lse)
+    dqacc = torch.full((1, 1, 80 * 128), 5.0, device="cuda", dtype=torch.float32)
+    fa_interface._bwd_preprocess(
+        x,
+        x.clone(),
+        dpsum,
+        lse,
+        lse2,
+        dqacc,
+        None,
+        None,
+        None,
+        fa_interface.torch2cute_dtype_map[dtype],
+        112,
+        dv,
+        80,
+        hdim_multiple_of=cfg.hdim_multiple_of,
+        fake_mode=False,
+    )
+    torch.cuda.synchronize()
+    assert (dpsum == dv).all() and (dqacc == 0).all() and (lse2 == 0).all()
+    assert (buf[80:] == sentinel).all()
+
+
+@pytest.mark.skipif(not IS_SM90, reason="SM90 backward postprocess regression")
+@pytest.mark.parametrize(
+    "tile_m,d,dv",
+    [(64, 72, 72), (64, 96, 96), (128, 96, 32)],
+    ids=["m64-d72", "m64-d96", "m128-d96-dv32"],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm90_backward_postprocess_wg3(tile_m, d, dv, dtype):
+    """3 MMA warp groups (384 postprocess threads) must keep the dQ copy tile dividing tile_m."""
+    torch.manual_seed(0)
+    q = torch.randn(2, 163, 3, d, device="cuda", dtype=dtype)
+    k = torch.randn(2, 197, 3, d, device="cuda", dtype=dtype)
+    v = torch.randn(2, 197, 3, dv, device="cuda", dtype=dtype)
+    dout = torch.randn(2, 163, 3, dv, device="cuda", dtype=dtype)
+    base = select_bwd_config(
+        BwdHeuristicInputs(
+            device_arch=90,
+            head_dim=d,
+            head_dim_v=dv,
+            num_heads=3,
+            num_heads_kv=3,
+            dtype=str(dtype),
+        )
+    )
+    cfg = replace(
+        base,
+        tile_m=tile_m,
+        tile_n=192,
+        num_stages_Q=1,
+        num_stages_dO=1,
+        num_stages_PdS=1,
+        SdP_swapAB=False,
+        dKV_swapAB=False,
+        dQ_swapAB=False,
+        AtomLayoutMSdP=1,
+        AtomLayoutNdKV=3,
+        AtomLayoutMdQ=1,
+        dQ_single_wg=False,
+        num_threads=512,
+        registers=Sm90BwdRegisters(mma=160, mma_no_dq=160, producer=32),
+    )
+    out, lse, _, _, _ = _flash_attn_fwd(q, k, v, causal=True, return_lse=True)
+    dq, dk, dv_out = _flash_attn_bwd(q, k, v, out, dout, lse, causal=True, config=cfg)
+    if is_fake_mode():
+        return
+
+    q_ref, k_ref, v_ref = [x.detach().float().requires_grad_() for x in (q, k, v)]
+    out_ref, _ = attention_ref(q_ref, k_ref, v_ref, causal=True)
+    q_pt, k_pt, v_pt = [x.detach().requires_grad_() for x in (q, k, v)]
+    out_pt, _ = attention_ref(q_pt, k_pt, v_pt, causal=True, upcast=False, reorder_ops=True)
+    grads_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), dout.float())
+    grads_pt = torch.autograd.grad(out_pt, (q_pt, k_pt, v_pt), dout)
+    for name, actual, reference, baseline in zip(
+        ("dQ", "dK", "dV"),
+        (dq, dk, dv_out),
+        grads_ref,
+        grads_pt,
+    ):
+        assert actual.isfinite().all(), name
+        check_tensor_vs_ref(name, actual, reference, baseline)

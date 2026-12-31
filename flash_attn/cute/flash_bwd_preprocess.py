@@ -405,7 +405,9 @@ class FlashAttentionBackwardPreprocess:
                 else seqlen.seqlen * self.qhead_per_kvhead
             )
             seqlen_q_rounded = cute.round_up(seqlen_q, self.tile_m)
-            seqlen_limit = seqlen_q - m_block * self.tile_m
+            # An O copy step can round an 80-row tile to 96 or 128 rows.
+            # Each CTA owns at most tile_m scratch rows, including sequence padding.
+            seqlen_limit = cutlass.min(self.tile_m, seqlen_q - m_block * self.tile_m)
 
             lse = None
             if const_expr(mLSE is not None):
@@ -513,8 +515,9 @@ class FlashAttentionBackwardPreprocess:
                             PdPsum_val -= gdLSE[row]
                     # Without padded per-sequence offsets there is no slack past seqlen: the
                     # zero-filled tail would alias the next sequence (or fall off the buffer).
-                    if const_expr(self.use_padded_offsets) or row < seqlen_limit:
-                        gPdPsum[row] = PdPsum_val
+                    if row < self.tile_m:
+                        if const_expr(self.use_padded_offsets) or row < seqlen_limit:
+                            gPdPsum[row] = PdPsum_val
 
             # Clear dQaccum
             if const_expr(mdQaccum is not None):
@@ -545,7 +548,7 @@ class FlashAttentionBackwardPreprocess:
                 seqlen_q_stored = (
                     seqlen_q_rounded if const_expr(self.use_padded_offsets) else seqlen_q
                 )
-                if tidx < seqlen_q_stored - m_block * self.tile_m:
+                if tidx < cutlass.min(self.tile_m, seqlen_q_stored - m_block * self.tile_m):
                     gLSElog2[tidx] = lse_log2
 
             if const_expr(mRowMax is not None):

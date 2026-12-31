@@ -3834,7 +3834,11 @@ def fit_sm90_bwd_tile_to_block_sparsity(
             and not fields["dKV_swapAB"]
         ):
             # Keep keys on WGMMA's 64-row axis.
-            updates.update(AtomLayoutMSdP=num_wg * 64 // tile_n, AtomLayoutNdKV=tile_n // 64)
+            atom_m = num_wg * 64 // tile_n
+            # Swapped SdP stores C with stmatrix.x4 (80 / 2 gives 20 values/lane, 20 % 8 != 0).
+            if tile_m % (16 * atom_m):
+                tile_m = 64
+            updates.update(AtomLayoutMSdP=atom_m, AtomLayoutNdKV=tile_n // 64)
         elif split_channels or tile_n % (16 * num_wg) == 0:
             # With swapped dK/dV, split channels when possible. Splitting keys instead
             # requires a multiple of 16 keys per warp group for correct dK/dV.
@@ -4130,6 +4134,16 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
                 f"SM90 {name} WGMMA (swapAB={swap}) cannot tile {m}x{n} over "
                 f"{atom_m}x{atom_n} warp groups of 64-row atoms"
             )
+        instruction_n = n // atom_n
+        if instruction_n > 256:
+            raise ValueError(f"SM90 {name} instruction N={instruction_n} exceeds 256")
+        # Swapped paths store 64 x instruction_n C atoms with stmatrix.x4 (16-col granularity).
+        if swap and instruction_n % 16 != 0:
+            raise ValueError(
+                f"SM90 {name} stmatrix.x4 requires N divisible by 16, got {instruction_n}"
+            )
+    if config.tile_m > 256:
+        raise ValueError("SM90 preprocess handles at most 256 LSE rows per tile")
     smem_bytes = sm90_bwd_smem_bytes(config, tile_hdim, tile_hdimv)
     if smem_bytes > SM90_SMEM_BYTES:
         raise ValueError(
