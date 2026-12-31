@@ -17,6 +17,11 @@ from cutlass.pipeline import PipelineTmaUmma as PipelineTmaUmmaOg
 from cutlass.pipeline import PipelineUmmaAsync as PipelineUmmaAsyncOg
 from cutlass.pipeline import PipelineAsyncUmma as PipelineAsyncUmmaOg
 
+from flash_attn.cute.blackwell_helpers import (
+    tcgen05_fence_after_thread_sync,
+    tcgen05_fence_before_thread_sync,
+)
+
 
 def _override_create(parent_cls, child_cls):
     """Create a static factory that constructs parent_cls then re-classes to child_cls."""
@@ -394,9 +399,50 @@ PipelineTmaUmma.create = _override_create(PipelineTmaUmmaOg, PipelineTmaUmma)
 # ── PipelineUmmaAsync ───────────────────────────────────────────────────────
 
 
+# The two pipelines below have a tcgen05 thread on one side: the MMA warp issues tcgen05.mma /
+# tcgen05.cp, the other side tcgen05.ld / tcgen05.st on the same TMEM. Per the PTX docs, tcgen05
+# operations in different threads are ordered by tcgen05.fence::before_thread_sync before the
+# arrive and tcgen05.fence::after_thread_sync after the wait. The arrives issued by
+# tcgen05.commit (UmmaAsync producer_commit, AsyncUmma consumer_release) need no fence.
+# Both fences assemble to a NOP on sm_100a.
+
+
+class _Tcgen05FenceMixin:
+    """after_thread_sync after both waits of a pipeline with a tcgen05 thread on one side."""
+
+    @dsl_user_op
+    def producer_acquire(
+        self,
+        state: PipelineState,
+        try_acquire_token: Optional[Boolean] = None,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        super().producer_acquire(state, try_acquire_token, loc=loc, ip=ip)
+        tcgen05_fence_after_thread_sync()
+
+    @dsl_user_op
+    def consumer_wait(
+        self,
+        state: PipelineState,
+        try_wait_token: Optional[Boolean] = None,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        super().consumer_wait(state, try_wait_token, loc=loc, ip=ip)
+        tcgen05_fence_after_thread_sync()
+
+
 @dataclass(frozen=True)
-class PipelineUmmaAsync(_PipelineIndexPhaseMixin, PipelineUmmaAsyncOg):
-    pass
+class PipelineUmmaAsync(_Tcgen05FenceMixin, _PipelineIndexPhaseMixin, PipelineUmmaAsyncOg):
+    """MMA warp produces (tcgen05.commit), the consumers read TMEM with tcgen05.ld."""
+
+    @dsl_user_op
+    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
+        tcgen05_fence_before_thread_sync()
+        super().consumer_release(state, loc=loc, ip=ip)
 
 
 PipelineUmmaAsync.create = _override_create(PipelineUmmaAsyncOg, PipelineUmmaAsync)
@@ -406,8 +452,13 @@ PipelineUmmaAsync.create = _override_create(PipelineUmmaAsyncOg, PipelineUmmaAsy
 
 
 @dataclass(frozen=True)
-class PipelineAsyncUmma(_PipelineIndexPhaseMixin, PipelineAsyncUmmaOg):
-    pass
+class PipelineAsyncUmma(_Tcgen05FenceMixin, _PipelineIndexPhaseMixin, PipelineAsyncUmmaOg):
+    """The producers fill SMEM / TMEM for the MMA warp, which consumes (tcgen05.commit)."""
+
+    @dsl_user_op
+    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
+        tcgen05_fence_before_thread_sync()
+        super().producer_commit(state, loc=loc, ip=ip)
 
 
 PipelineAsyncUmma.create = _override_create(PipelineAsyncUmmaOg, PipelineAsyncUmma)

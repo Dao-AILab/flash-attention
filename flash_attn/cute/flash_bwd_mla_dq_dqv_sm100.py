@@ -38,6 +38,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
+import flash_attn.cute.pipeline as pipeline_custom
 import cutlass.utils as utils
 from cutlass import Int32, const_expr
 from cutlass.cute import FastDivmodDivisorV2
@@ -538,7 +539,7 @@ class dQdQvGemmKernel:
             defer_sync=True,
         )
 
-        pipeline_KV = pipeline.PipelineAsyncUmma.create(
+        pipeline_KV = pipeline_custom.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_ptr_KV.data_ptr(),
             num_stages=self.num_stages_KV,
             producer_group=kv_commit_group,
@@ -546,7 +547,7 @@ class dQdQvGemmKernel:
             defer_sync=True,
         )
 
-        pipeline_dQ_dQv = pipeline.PipelineUmmaAsync.create(
+        pipeline_dQ_dQv = pipeline_custom.PipelineUmmaAsync.create(
             barrier_storage=storage.mbar_ptr_dQ_dQv.data_ptr(),
             num_stages=self.num_stages_acc,
             producer_group=mma_warp,
