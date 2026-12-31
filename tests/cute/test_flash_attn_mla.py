@@ -1188,14 +1188,15 @@ def test_flash_attn_mla_paged_padding_contract(route, padding, monkeypatch):
     b, cap = len(k_lens), 256
     pages_per = cap // page_size
     num_pages = b * pages_per + 1
-    junk = num_pages - 1  # a page no entry uses
+    junk = num_pages - 1  # shared by all unused page-table slots
     torch.random.manual_seed(0)
     k = torch.randn(num_pages, page_size, 1, 64, device=device, dtype=dtype) * 0.5
     v = torch.randn(num_pages, page_size, 1, 512, device=device, dtype=dtype) * 0.5
     page_table = torch.arange(b * pages_per, device=device, dtype=torch.int32).view(b, pages_per)
     for i, s_k in enumerate(k_lens):
-        if s_k == 0:
-            page_table[i, 0] = junk
+        # Keep the partial page live. Only whole pages beyond it may contain NaNs.
+        used_pages = (s_k + page_size - 1) // page_size
+        page_table[i, used_pages:] = junk
     q = torch.randn(b, 1, h, 64, device=device, dtype=dtype)
     qv = torch.randn(b, 1, h, 512, device=device, dtype=dtype)
     seqused_k = torch.tensor(k_lens, device=device, dtype=torch.int32)
