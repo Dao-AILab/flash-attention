@@ -119,13 +119,20 @@ def decode(
     Arguments:
         input_ids: (batch, seq_len)
         max_length: int
+        eos_token_id (optional): Stop each row when it generates this token. Finished
+            rows are padded with the same token until the batch stops.
         teacher_outputs (optional): (batch, seq_len). If provided, instead of sampling from the
             logits, the next token is taken from the teacher_outputs. Useful for testing.
     Returns: GreedySearchDecoderOnlyOutput or SampleDecoderOnlyOutput, with the following fields:
-        sequences: (batch, max_length)
+        sequences: (batch, decoded length)
         scores: tuples of (batch, vocab_size)
     """
     batch_size, seqlen_og = input_ids.shape
+    finished = (
+        torch.zeros(batch_size, dtype=torch.bool, device=input_ids.device)
+        if eos_token_id is not None
+        else None
+    )
     teacher_output_len = teacher_outputs.shape[1] if teacher_outputs is not None else 0
     if cg:
         if not hasattr(model, "_decoding_cache"):
@@ -172,14 +179,17 @@ def decode(
             token = sample(logits, top_k=top_k, top_p=top_p, temperature=temperature)
         else:
             token = teacher_outputs[:, inference_params.seqlen_offset]
-        # return rearrange(token, "b -> b 1")
+        if finished is not None:
+            token = token.masked_fill(finished, eos_token_id)
         return token.unsqueeze(1)
 
     def should_stop(current_token, inference_params):
         if inference_params.seqlen_offset == 0:
             return False
-        if eos_token_id is not None and (current_token == eos_token_id).all():
-            return True
+        if finished is not None:
+            finished.logical_or_(current_token.squeeze(1) == eos_token_id)
+            if finished.all():
+                return True
         if inference_params.seqlen_offset >= max_length - 1:
             return True
         return False
