@@ -38,7 +38,10 @@ def record_fwd_configs(monkeypatch: pytest.MonkeyPatch) -> list[FwdConfig]:
 def require_swapab(monkeypatch: pytest.MonkeyPatch) -> None:
     """Request SwapAB through FLASH_ATTENTION_SM100_BACKEND=swapab and fail every selection that
     falls back to the standard kernel, which the request alone does silently. The check stays
-    installed for the whole test; a later auto or standard setting passes it trivially."""
+    installed for the whole test; a later auto or standard setting passes it trivially.
+    Skip unsupported architectures before requesting the backend."""
+    if not SM100:
+        pytest.skip("SwapAB decode is SM100/SM103-only")
     monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "swapab")
     select = interface.select_fwd_config
 
