@@ -390,6 +390,8 @@ def select_sm90_tile(
     elif head_dim <= 192:
         tile_n = 96 if is_local else (128 if head_dim_v <= 128 else 112)
         return 128, tile_n, True, True
+    elif head_dim == head_dim_v == 512:
+        return 64, 64, False, True
     else:  # hdim 256
         tile_n = 64 if is_local else 80
         return 128, tile_n, True, True
@@ -795,7 +797,7 @@ def select_ex2_emu(inputs: FwdHeuristicInputs, *, use_2cta_instrs: bool) -> tupl
     return freq, start_frg
 
 
-# SM90 splits with TMA Q and KV loads, keyed by MMA warp groups (tile_m // 64).
+# SM90 splits with TMA Q and KV loads, keyed by consumer warp groups.
 SM90_TMA_REGISTERS = {
     1: Sm90Registers(mma=256, producer=56),
     2: Sm90Registers(mma=240, producer=24),
@@ -804,7 +806,7 @@ SM90_TMA_REGISTERS = {
 
 
 def select_sm90_registers(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> Sm90Registers:
-    num_mma_warp_groups = tile_m // 64
+    num_mma_warp_groups = 2 if inputs.is_hdim512 else tile_m // 64
     tma_q = not (inputs.pack_gqa and tile_m % inputs.qhead_per_kvhead != 0)
     tma_kv = inputs.page_size in (None, tile_n)
     # A cp.async Q or KV producer needs more registers.
@@ -854,7 +856,7 @@ def check_register_record(registers: object, expected: type, kernel: str) -> Non
         raise ValueError(f"Register counts must be multiples of 8 in [24, 256], got {registers}")
 
 
-def validate_registers(config: "FwdConfig") -> None:
+def validate_registers(config: "FwdConfig", inputs: FwdHeuristicInputs) -> None:
     """Reject register splits the kernels cannot apply with setmaxnreg."""
     registers = config.registers
     expected = {9: Sm90Registers, 10: Sm100Registers, 11: Sm100Registers}.get(
@@ -864,7 +866,7 @@ def validate_registers(config: "FwdConfig") -> None:
     if registers is None:
         return
     if isinstance(registers, Sm90Registers):
-        num_mma_warp_groups = config.tile_m // 64
+        num_mma_warp_groups = 2 if inputs.is_hdim512 else config.tile_m // 64
         launch = 65536 // (128 * (num_mma_warp_groups + 1))
         budget = num_mma_warp_groups * registers.mma + registers.producer
         if not registers.producer <= launch <= registers.mma:
@@ -975,7 +977,7 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
     # SM90-only flags; other architectures ignore the requests.
     if inputs.device_capacity == 9:
         if inputs.requested_tile_m is not None or inputs.requested_tile_n is not None:
-            mma_pv_is_rs = True
+            mma_pv_is_rs = not inputs.is_hdim512
             intra_wg_overlap = True
         if inputs.requested_mma_pv_is_rs is not None:
             mma_pv_is_rs = inputs.requested_mma_pv_is_rs
@@ -2551,6 +2553,21 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 raise ValueError("SM8x/SM12x paged KV requires head dimensions divisible by 8")
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
+        if capacity == 9 and inputs.is_hdim512:
+            if inputs.page_size is not None:
+                raise ValueError("SM90 head_dim=512 does not support page_table")
+            if config.num_splits != 1:
+                raise ValueError("SM90 head_dim=512 requires num_splits=1")
+            if (
+                config.tile_m != 64
+                or config.tile_n > 64
+                or config.mma_pv_is_rs
+                or not config.intra_wg_overlap
+            ):
+                raise ValueError(
+                    "SM90 head_dim=512 requires tile_m=64, tile_n <= 64, "
+                    "mma_pv_is_rs=False and intra_wg_overlap=True"
+                )
         if capacity == 9:
             smem_bytes = sm90_fwd_tile_smem_bytes(
                 config.tile_m,
@@ -2572,7 +2589,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 f"SM{capacity} forward does not support SM100-only options: "
                 + ", ".join(f"{n}={getattr(config, n)} (needs {neutral[n]})" for n in mismatched)
             )
-        validate_registers(config)
+        validate_registers(config, inputs)
         return
 
     if config.ex2_emu_freq < 0 or config.ex2_emu_start_frg < 0:
@@ -2663,7 +2680,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     ):
         raise ValueError("2CTA instructions are not supported for this forward problem")
     validate_sm100_smem_layout(config, inputs)
-    validate_registers(config)
+    validate_registers(config, inputs)
 
 
 def validate_sm100_smem_layout(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
@@ -4036,10 +4053,11 @@ def sm90_fwd_tile_smem_bytes(
 ) -> int:
     """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
 
-    As the interface builds it: num_stages=2, Q_in_regs=False, 2-byte elements.
+    Q_in_regs=False, 2-byte elements. D512 shares P and row stats across two PV groups.
     """
     element_bytes = 2  # FP16 / BF16
-    num_stages = 2
+    publish = head_dim == head_dim_v == 512
+    num_stages = 1 if publish else 2
     tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
     buffers = (  # (bytes, alignment)
         (8 * 2, 8),  # Q mbarriers
@@ -4049,6 +4067,7 @@ def sm90_fwd_tile_smem_bytes(
         (tile_m * tile_hdim * element_bytes, 1024),  # sQ
         (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
         (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+        (tile_m * 4 * 2 * 4 if publish else 0, 128),  # scale and LSE per quad lane
     )
     total = 0
     for size, align in buffers:

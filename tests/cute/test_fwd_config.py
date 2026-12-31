@@ -1529,3 +1529,33 @@ def test_max_splitkv_partial_bytes_env_override(monkeypatch):
         monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", bad)
         with pytest.raises(ValueError, match="FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES"):
             utils._get_max_splitkv_partial_bytes_override(default)
+
+
+@pytest.mark.parametrize("n", [16, 32, 48, 64])
+def test_sm90_hd512_publication(n):
+    inputs = make_inputs(device_arch=90, head_dim=512, head_dim_v=512, requested_num_splits=None)
+    config = select_fwd_config(inputs._replace(requested_tile_n=n))
+    assert (config.tile_m, config.tile_n, config.num_splits) == (64, n, 1)
+    assert config.intra_wg_overlap and not config.mma_pv_is_rs
+    assert config.registers == Sm90Registers(mma=240, producer=24)
+    assert sm90_fwd_tile_smem_bytes(64, n, False, 512, 512) == (67 + 2 * n + n // 8) * 1024
+    packed = select_fwd_config(inputs._replace(num_heads=3, num_heads_kv=1, pack_gqa=True))
+    assert packed.registers == Sm90Registers(mma=224, producer=40)
+
+
+def test_sm90_hd512_rejects_incompatible_configs():
+    inputs = make_inputs(device_arch=90, head_dim=512, head_dim_v=512)
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n) == (64, 64)
+    for field, value in [
+        ("tile_m", 128), ("tile_n", 80), ("num_splits", 2),
+        ("mma_pv_is_rs", True), ("intra_wg_overlap", False),
+    ]:
+        with pytest.raises(ValueError, match=field):
+            select_fwd_config(inputs._replace(**{f"requested_{field}": value}))
+        with pytest.raises(ValueError, match=field):
+            validate_fwd_config(replace(config, **{field: value}), inputs)
+    with pytest.raises(ValueError, match="page_table"):
+        select_fwd_config(inputs._replace(page_size=64))
+    with pytest.raises(ValueError, match="Register"):
+        validate_fwd_config(replace(config, registers=Sm90Registers(256, 56)), inputs)

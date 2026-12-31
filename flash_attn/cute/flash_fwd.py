@@ -385,7 +385,7 @@ class FlashAttentionForwardBase:
                 t0accOcO = layout_utils.reshape_acc_to_mn(thr_mma.get_slice(0).partition_C(cO))
                 # Only the thread corresponding to column 0 writes out the lse to gmem
                 if taccOcO[0][1] == 0:
-                    for m in cutlass.range(cute.size(taccOgLSE.shape[1]), unroll_full=True):
+                    for m in cutlass.range(cute.size(lse), unroll_full=True):
                         if (
                             t0accOcO[m, 0][0]
                             < seqlen.seqlen_q - m_block * self.tile_m - taccOcO[0][0]
