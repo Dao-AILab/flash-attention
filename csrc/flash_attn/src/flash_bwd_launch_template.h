@@ -175,7 +175,12 @@ void run_mha_bwd_hdim64(Flash_bwd_params &params, cudaStream_t stream) {
         // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 2, 4, 4, false, false, T>>(params, stream);
         // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 4, false, false, T>, Is_dropout>(params, stream);
         // This is slightly faster. We want to split M more so we need fewer registers to store LSE.
-        if (max_smem_per_block >= 144 * 1024) {
+        // For short queries (kBlockM=128 wastes at least half the block), use the 64x128 kernel instead.
+        const bool use_64_block_m = params.seqlen_q <= 64
+            || (params.cu_seqlens_q != nullptr
+                && static_cast<int64_t>(params.total_q) <= 64LL * params.b
+                && params.seqlen_q <= 256);
+        if (max_smem_per_block >= 144 * 1024 && !use_64_block_m) {
             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
             // This has a lot of register spilling
             // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, true, false, T>, Is_dropout>(params, stream);
