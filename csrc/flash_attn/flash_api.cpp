@@ -522,11 +522,10 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
 
     if (seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
-        // Decode with packed query heads (seqlenq_ngroups_swapped) has only seqlen_q = ngroups query rows per KV head.
-        // For head dims <= 128 the standard kernel tiles them with kBlockM = 128, the split-KV kernel with kBlockM = 64,
-        // which is faster as long as they fit in one 64-row block (seqlen_q <= 64). With one split the split-KV kernel
-        // uses the standard kernel's kBlockN (except hdim 128 on sm86/89).
-        run_mha_fwd(params, stream, /*force_split_kernel=*/seqlenq_ngroups_swapped && head_size <= 128 && seqlen_q <= 64);
+        // For head dims <= 128 the standard kernel generally tiles with kBlockM = 128, while the split-KV kernel
+        // tiles with kBlockM = 64 (and with one split uses the standard kernel's kBlockN, except non-causal hdim
+        // 128 on sm86/89), which is faster when queries fit in one 64-row block (seqlen_q <= 64).
+        run_mha_fwd(params, stream, /*force_split_kernel=*/p_dropout == 0.0f && head_size <= 128 && seqlen_q <= 64);
     } else {
         // If seqlen_q == 0 or seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
@@ -775,7 +774,16 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 
     if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
-        run_mha_fwd(params, stream, paged_KV);
+        // Use the 1-split split-KV kernel (kBlockM = 64, aligned kBlockN) for short queries with head dim <= 128
+        // (see mha_fwd). Exclude seqlenq_ngroups_swapped where unpadded LSE expects (h, seqlen_q, b).
+        const bool use_short_q_splitkv = !paged_KV && !seqlenq_ngroups_swapped
+            && num_splits < 1 && p_dropout == 0.0f && head_size <= 128
+            && (max_seqlen_q <= 64
+                || (max_seqlen_q <= 256 && static_cast<int64_t>(total_q) <= static_cast<int64_t>(64) * batch_size));
+        if (use_short_q_splitkv) {
+            params.num_splits = 1;
+        }
+        run_mha_fwd(params, stream, paged_KV || use_short_q_splitkv);
     } else {
         // If max_seqlen_q == 0 or max_seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
@@ -1515,11 +1523,10 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
     if (seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         // Only split kernel supports appending to KV cache, or indexing to the cache with cache_batch_idx,
-        // or paged KV cache. Decode with packed query heads also uses it when the split count is left to the
-        // heuristic, head dim <= 128 and seqlen_q = ngroups <= 64 (see mha_fwd).
+        // or paged KV cache. When the split count is left to the heuristic, also use it for short queries
+        // (seqlen_q <= 64) with head dim <= 128 to tile with kBlockM = 64 instead of 128 (see mha_fwd).
         run_mha_fwd(params, stream, /*force_split_kernel=*/k_.has_value() || cache_batch_idx_.has_value() || paged_KV
-                                                          || (seqlenq_ngroups_swapped && num_splits < 1 && head_size <= 128
-                                                              && seqlen_q <= 64));
+                                                          || (num_splits < 1 && head_size <= 128 && seqlen_q <= 64));
     } else {
         // If seqlen_q == 0 or seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
