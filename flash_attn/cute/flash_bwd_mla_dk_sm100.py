@@ -51,6 +51,7 @@ from flash_attn.cute.compat import (
     TmemAllocator,
     get_smem_capacity_in_bytes,
 )
+from flash_attn.cute.copy_utils import atomic_add_fp32x4, tiled_copy_2d
 from flash_attn.cute.utils import get_batch_from_cu_tensor
 
 
@@ -159,12 +160,14 @@ class dKGemmKernel:
         # For non-varlen, group batch and seqlen modes into token mode
         if const_expr(not self.varlen):
             batch_divmod = cute.FastDivmodDivisorV2(dS.shape[0])
+            seqlen_k_static = dKaccum.shape[1]
             dS = cute.group_modes(dS, 0, 2)
             I = cute.group_modes(I, 0, 2)
             Q = cute.group_modes(Q, 0, 2)
             dKaccum = cute.group_modes(dKaccum, 0, 2)
         else:
             batch_divmod = cute.FastDivmodDivisorV2(0)
+            seqlen_k_static = Int32(0)
 
         # Permute everything to (_, heads, tokens) for MMA
         dS_mkl = cute.make_tensor(dS.iterator, cute.select(dS.layout, [2, 1, 0]))
@@ -185,7 +188,7 @@ class dKGemmKernel:
 
         # Compute mma/cluster/tile shapes
         mma_inst_shape_k = cute.size(self.tiled_mma_dK.shape_mnk, mode=[2])
-        mma_inst_tile_k = 4 if self.heads == 64 else 8
+        mma_inst_tile_k = 4 if self.heads <= 64 else 8
         self.mma_tiler_dK = (
             self.mma_tiler_dK[0],
             self.mma_tiler_dK[1],
@@ -319,17 +322,11 @@ class dKGemmKernel:
             cute.size_in_bytes(self.ab_dtype, self.dS_smem_layout) * self.atom_thr_size
         )
 
-        # coalesced store for dKaccum: 1 warp copies 1 epi tile row
-        vector_width_dK = self.epi_tile_dK_width * self.c_dtype.width // cute.arch.WARP_SIZE
-        copy_atom_dK = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(),
-            self.c_dtype,
-            num_bits_per_copy=vector_width_dK,
+        # Vectorized 128-bit SMEM read-back for dKaccum: 8 threads x float4 = 128B (1 row of
+        # 32 fp32 cols) per wave, 4 rows per warp per red.global.add.v4.f32 instruction.
+        tiled_copy_dK = tiled_copy_2d(
+            self.c_dtype, self.epi_tile_dK_width, 32 * len(self.epilogue_warp_id)
         )
-        vector_elts_dK = vector_width_dK // self.c_dtype.width
-        thr_layout_dK = cute.make_layout((cute.arch.WARP_SIZE,))
-        val_layout_dK = cute.make_layout((vector_elts_dK,))
-        tiled_copy_dK = cute.make_tiled_copy_tv(copy_atom_dK, thr_layout_dK, val_layout_dK)
 
         # cp.async load I: 1 warp copies 32 values, 4 warps copy 128 values
         copy_atom_I = cute.make_copy_atom(
@@ -398,6 +395,7 @@ class dKGemmKernel:
             tiled_copy_I,
             I_ml,
             batch_divmod,
+            seqlen_k_static,
             cuSeqlensQ,
             cuSeqlensK,
             self.cluster_layout_vmnk,
@@ -429,6 +427,7 @@ class dKGemmKernel:
         tiled_copy_I: cute.TiledCopy,
         mI_ml: cute.Tensor,
         batch_divmod: cute.FastDivmodDivisorV2,
+        seqlen_k_static: Int32,
         cuSeqlensQ: Optional[cute.Tensor],
         cuSeqlensK: Optional[cute.Tensor],
         cluster_layout_vmnk: cute.Layout,
@@ -924,13 +923,15 @@ class dKGemmKernel:
                 token = cutlass.Int64(cur_tile_coord[0]) // self.cluster_shape_mn[0]
 
                 # Get batch index from token_coord and cuSeqlensQ
-                # Get seqlen_k offset from cuSeqlensK
+                # Get seqlen_k offset and length from cuSeqlensK
                 if const_expr(self.varlen):
                     batch = get_batch_from_cu_tensor(token, cuSeqlensQ)
                     seqlen_k_offset = cuSeqlensK[batch]
+                    seqlen_k_limit = cuSeqlensK[batch + 1] - seqlen_k_offset
                 else:
                     _, batch = divmod(token, batch_divmod)
                     seqlen_k_offset = Int32(0)  # unused
+                    seqlen_k_limit = seqlen_k_static
 
                 sI_read_stage = 0
                 sI_write_stage = 0
@@ -947,8 +948,8 @@ class dKGemmKernel:
                     sI_write_stage = (sI_write_stage + 1) % self.num_I_stage
 
                 for m_tile in cutlass.range(m_tile_cnt):
-                    I_load_barrier.arrive_and_wait()
-                    # cp.async load I
+                    # cp.async load I for next m_tile (previous iteration's epilogue
+                    # barriers ensure all threads have finished reading sI_write_stage)
                     if m_tile < m_tile_cnt - 1:
                         cute.copy(
                             tiled_copy_I,
@@ -980,6 +981,7 @@ class dKGemmKernel:
                             tCgdKaccum_fake,
                             batch,
                             seqlen_k_offset,
+                            seqlen_k_limit,
                             epi_tile_dK,
                             num_subtiles_executed,
                             mma_tile_coord_mnl,
@@ -1005,6 +1007,7 @@ class dKGemmKernel:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
+            I_load_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
 
     @cute.jit
@@ -1012,7 +1015,7 @@ class dKGemmKernel:
         self,
         epi_tidx: Int32,
         cta_idx: Int32,
-        tiled_copy_c: cute.CopyAtom,
+        tiled_copy_c: cute.TiledCopy,
         tCtAcc_base: cute.Tensor,
         sC: cute.Tensor,
         sI_tile: cute.Tensor,
@@ -1020,14 +1023,13 @@ class dKGemmKernel:
         tCgC_fake: cute.Tensor,
         batch: Int32,
         seqlen_k_offset: Int32,
+        seqlen_k_limit: Int32,
         epi_tile: cute.Tile,
         num_subtiles_executed: Int32,
         mma_tile_coord_mnl: Tuple[Int32, Int32, cutlass.Int64],
         acc_consumer_state: pipeline.PipelineState,
         acc_pipeline: pipeline.PipelineAsync,
     ) -> pipeline.PipelineState:
-        warp_idx = cute.arch.make_warp_uniform(epi_tidx // 32)
-
         # Layout transformation for tCgC_base
         # ((MMA_ATOM_M, MMA_ATOM_N), MMA_M, MMA_N, REST_M, REST_N, REST_L)
         # -> ((MMA_ATOM_M, MMA_M), (MMA_ATOM_N, MMA_N), REST_M, REST_N, REST_L)
@@ -1052,32 +1054,31 @@ class dKGemmKernel:
             self, tiled_copy_t2r, tTR_rC, epi_tidx, sC
         )
 
-        # (EPI_TILE_N, EPI_N, RestN, RestL)
+        # (EPI_TILE_N, EPI_N, RestN, RestL) -> (EPI_TILE_N, EPI_N, SEQLEN_K)
         gC_epi = cute.flat_divide(gC_base, (epi_tile[1],))
-        # (EPI_TILE_N, EPI_N, SEQLEN_K)
         gC_epi = gC_epi[None, None, mma_tile_coord_mnl[1], None]
-        # (EPI_TILE_N, MMA_M, STAGE)
-        sC_epi = cute.make_tensor(
-            sC.iterator,
-            cute.select(sC.layout, [1, 0, 2]),
-            # swizzle=sC.layout.inner,
-        )
 
-        thr_copy_c = tiled_copy_c.get_slice(epi_tidx % 32)
-        # (COPY_ATOM_N, COPY_N, MMA_M, STAGE)
-        tCsC = thr_copy_c.partition_S(sC_epi)
-        # (COPY_ATOM_N, COPY_N)
-        tCrC = cute.make_fragment_like(tCsC[None, None, 0, 0])
-        # (COPY_ATOM_N, COPY_N, EPI_N, SEQLEN_K)
-        tCgC = thr_copy_c.partition_D(gC_epi)
+        # Partition swizzled sC (128, 32, STAGE) for 128-bit LDS.128 read-back:
+        # 8 threads per 32-float row (128B), 16 rows per wave -> 8 rows/thread.
+        thr_copy_s2r = tiled_copy_c.get_slice(epi_tidx)
+        # ((4, 1), 8, 1, STAGE)
+        tSR_sC = thr_copy_s2r.partition_S(sC)
+        tSR_rC = cute.make_fragment_like(tSR_sC[None, None, None, 0])
+        cC = cute.make_identity_tensor(cute.product_each(sC.shape[:2]))
+        tSR_cC = thr_copy_s2r.partition_S(cC)
+        rows_per_thread = cute.size(tSR_sC.shape[1])
+        col_in_subtile = tSR_cC[0, 0, 0][1]
+
+        # Cache this thread's 8 row indices once across both subtiles.
+        rIdx = cute.make_rmem_tensor((rows_per_thread,), self.idx_dtype)
+        for r in cutlass.range_constexpr(rows_per_thread):
+            rIdx[r] = sI_tile[tSR_cC[0, r, 0][0]]
 
         # Set tensor memory buffer for current tile
-        # (T2R, T2R_M, T2R_N, EPI_M, EPI_M)
+        # (T2R, T2R_M, T2R_N, EPI_M, EPI_N)
         tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
 
-        #
         # Wait for accumulator buffer full
-        #
         acc_pipeline.consumer_wait(acc_consumer_state)
 
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
@@ -1087,64 +1088,47 @@ class dKGemmKernel:
             num_threads=32 * len(self.epilogue_warp_id),
         )
 
-        #
-        # Store accumulator to global memory in subtiles
-        #
+        # Drain accumulator through swizzled SMEM and scatter with 16-B red.global.add.v4.f32.
+        # Because num_c_stage >= 2, rotating c_buffer guarantees the previous subtile's SMEM
+        # read has completed before its buffer is reused (separated by the next subtile's barrier).
         subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-        for subtile_idx in range(subtile_cnt):
-            #
-            # Load accumulator from tensor memory buffer to register
-            #
+        for subtile_idx in cutlass.range_constexpr(subtile_cnt):
             tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
             cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
             cute.arch.fence_view_async_tmem_load()
 
-            #
-            # Convert to C type
-            #
             acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
             acc_vec = acc_vec.to(self.c_dtype)
             tRS_rC.store(acc_vec)
 
-            #
-            # Store C to shared memory
-            #
             c_buffer = (num_subtiles_executed + subtile_idx) % self.num_c_stage
             cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
-
-            # Fence and barrier to make sure shared memory store is visible to TMA store
-            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.fence_view_async_shared()
             epilog_sync_barrier.arrive_and_wait()
 
-            #
-            # TMA store C to global memory (issued by lane 0 from all epi warps)
-            #
-            for topk_idx_in_warp in cutlass.range(32):
-                topk_idx = topk_idx_in_warp + warp_idx * 32
-                seqlen_k_idx_in_batch = sI_tile[topk_idx]
-                if const_expr(self.varlen):
-                    seqlen_k_idx = seqlen_k_idx_in_batch + seqlen_k_offset
-                else:
-                    seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
-                cute.copy(tiled_copy_c, tCsC[(None, None, topk_idx, c_buffer)], tCrC)
-                # Skip -1 sentinel slots (invalid top-k entries)
-                if seqlen_k_idx_in_batch >= 0:
-                    for j in cutlass.range_constexpr(cute.size(tCrC, mode=[1])):
-                        for i in cutlass.range_constexpr(cute.size(tCrC, mode=[0])):
-                            ptr = elem_pointer(tCgC, (i, j, subtile_idx, seqlen_k_idx))
-                            cute.arch.atomic_add(
-                                ptr=ptr,
-                                val=tCrC[i, j],
-                            )
-            epilog_sync_barrier.arrive_and_wait()
+            # Release TMEM accumulator as soon as all epilogue threads finish the last t2r load.
+            if const_expr(subtile_idx == subtile_cnt - 1):
+                with cute.arch.elect_one():
+                    acc_pipeline.consumer_release(acc_consumer_state)
 
-        epilog_sync_barrier.arrive_and_wait()
+            cute.copy(tiled_copy_c, tSR_sC[(None, None, None, c_buffer)], tSR_rC)
 
-        #
-        # Async arrive accumulator buffer empty
-        #
-        with cute.arch.elect_one():
-            acc_pipeline.consumer_release(acc_consumer_state)
+            for r in cutlass.range_constexpr(rows_per_thread):
+                seqlen_k_idx_in_batch = rIdx[r]
+                if (seqlen_k_idx_in_batch >= 0) & (seqlen_k_idx_in_batch < seqlen_k_limit):
+                    if const_expr(self.varlen):
+                        seqlen_k_idx = seqlen_k_idx_in_batch + seqlen_k_offset
+                    else:
+                        seqlen_k_idx = (batch, seqlen_k_idx_in_batch)
+                    ptr = elem_pointer(gC_epi, (col_in_subtile, subtile_idx, seqlen_k_idx))
+                    atomic_add_fp32x4(
+                        tSR_rC[0, r, 0],
+                        tSR_rC[1, r, 0],
+                        tSR_rC[2, r, 0],
+                        tSR_rC[3, r, 0],
+                        ptr,
+                    )
+
         acc_consumer_state.advance()
         return acc_consumer_state
 

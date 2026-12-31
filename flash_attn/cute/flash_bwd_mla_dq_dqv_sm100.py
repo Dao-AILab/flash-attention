@@ -24,11 +24,14 @@ Representative numbers are:
     - hdim_v = 512
     - top_k  = 2048
 
-We launch a cluster of shape (1, 2) with mma tile 128x256, so that one cluster
+We launch a cluster of shape (1, 2) with mma tile 128x256x64, so that one cluster
 covers the full dQv mma. dS is loaded via TMA and multicast across the CTAs.
-Cluster 0 also performs the dQ mma with tile size 128x64.
+CTA 0 also performs the dQ mma with tile size 128x64x64.
 
-K and V are loaded via CpAsync, with logic according to CpasyncGatherKVManager.
+K and V are gathered asynchronously in 64-key stages via CpasyncGatherKVManagerH64
+(two-block-ahead index prefetch and cp.async.mbarrier.arrive.noinc into a 3-stage
+SMEM ring), with dedicated 2-stage epilogue SMEM tiles so the next token's gather
+overlaps the epilogue.
 """
 
 from functools import partial
@@ -51,7 +54,7 @@ from flash_attn.cute.compat import (
     get_smem_capacity_in_bytes,
 )
 from flash_attn.cute.config import sparse_mla_qhead_tile
-from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManager
+from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManagerH64
 from flash_attn.cute.utils import get_batch_from_cu_tensor
 
 
@@ -75,11 +78,15 @@ class dQdQvGemmKernel:
         self.head_dim_k = head_dim_k or 0  # when head_dim_k not provided, dQ is not computed
         self.head_dim_v = head_dim_v
         self.top_k = top_k
-        self.tile_k = 128
+        self.tile_k = 64
+        assert self.top_k >= 2 * self.tile_k and self.top_k % (2 * self.tile_k) == 0, (
+            "top_k must be a positive multiple of 128"
+        )
 
         self.cluster_shape_mn = (1, 2)
+        self.hdimv_cta = self.head_dim_v // 2
         self.mma_tiler_dQ = (self.tile_m, self.head_dim_k, self.tile_k)
-        self.mma_tiler_dQv = (self.tile_m, self.head_dim_v // 2, self.tile_k)
+        self.mma_tiler_dQv = (self.tile_m, self.hdimv_cta, self.tile_k)
         self.num_mainloop_iters = self.top_k // self.tile_k
         self.arch = "sm_100"
 
@@ -103,33 +110,24 @@ class dQdQvGemmKernel:
                 *self.kv_load_warp_ids,
             )
         )
-        # ---- Set barrier id for cta sync, epilogue sync and tmem ptr sync ----
+        self.num_kv_load_threads = 32 * len(self.kv_load_warp_ids)
+        # ---- Set barrier id for epilogue sync and tmem ptr sync ----
         self.epilog_sync_bar_id = 1
         self.tmem_alloc_sync_bar_id = 2
-        self.tmem_dealloc_sync_bar_id = 3
-        self.kv_load_sync_bar_id = 4
 
         self.epilog_sync_barrier = pipeline.NamedBarrier(
             barrier_id=self.epilog_sync_bar_id,
             num_threads=self.threads_per_warp * len(self.epilogue_warp_ids),
         )
-        self.kv_load_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=self.kv_load_sync_bar_id,
-            num_threads=self.threads_per_warp * len(self.kv_load_warp_ids),
-        )
 
-        self.is_persistent = False
-
-        # ---- pipeline stages ---- TODO: tune these
-        self.num_stages_dS = 2
-        self.num_stages_KV = 2
+        # ---- pipeline stages ----
+        # 3 KV stages (32 KiB V + 8 KiB K = 40 KiB each -> 120 KiB) + 5 dS stages (80 KiB) +
+        # shared 2-stage epilogue (16 KiB, used sequentially by dQ then dQv) = 216 KiB <= 232 KiB.
+        self.num_stages_dS = 5 if self.head_dim_k in (0, 64) else 4
+        self.num_stages_KV = 3
         self.num_stages_acc = 1
+        self.num_stages_epi = 2
         self.num_stages_clc = 1
-
-        # ---- register allocation ----
-        self.num_regs_KV = 224
-        self.num_regs_epi = 128
-        self.num_regs_other = 112
 
     @cute.jit
     def __call__(
@@ -152,7 +150,7 @@ class dQdQvGemmKernel:
         self.kv_dtype: Type[cutlass.Numeric] = mV.element_type
         self.dq_dtype: Type[cutlass.Numeric] = mdQv.element_type
         if const_expr(self.compute_dQ):
-            assert self.kv_dtype == mV.element_type
+            assert self.kv_dtype == mK.element_type
             assert self.dq_dtype == mdQ.element_type
 
         varlen_q = const_expr(mCuSeqlensQ is not None)
@@ -197,19 +195,28 @@ class dQdQvGemmKernel:
                 ),
             )
 
+        # (tokens, head_dim) with a static head dim: CpasyncGatherKVManagerH64 addresses rows.
+        def rows_static_hdim(t: cute.Tensor, head_dim: int) -> cute.Tensor:
+            return cute.make_tensor(
+                t.iterator,
+                cute.make_layout((t.shape[0], head_dim), stride=(t.stride[0], t.stride[1])),
+            )
+
         # Dynamic head extent for the fixed tile; see pack_gqa.qheads_first_tma_view.
         nheads = self.nheads if self.nheads == self.tile_m else Int32(self.nheads)
         mdS = static_reshape(mdS, nheads, self.top_k)
         mdQv = static_reshape(mdQv, nheads, self.head_dim_v)
-        mV = static_reshape(mV, self.head_dim_v)
+        mV = rows_static_hdim(mV, self.head_dim_v)
         mIdxTopK = static_reshape(mIdxTopK, self.top_k)
         if const_expr(self.compute_dQ):
             mdQ = static_reshape(mdQ, nheads, self.head_dim_k)
-            mK = static_reshape(mK, self.head_dim_k)
+            mK = rows_static_hdim(mK, self.head_dim_k)
 
         # ---- layout info ----
         self.ds_major_mode = LayoutEnum.from_tensor(mdS).mma_major_mode()
-        self.kv_major_mode = LayoutEnum.from_tensor(mV).mma_major_mode()
+        assert self.ds_major_mode == cute.nvgpu.OperandMajorMode.K
+        # gathered rows are dims-contiguous: MN-major B of both GEMMs
+        self.kv_major_mode = cute.nvgpu.OperandMajorMode.MN
         self.dq_layout = LayoutEnum.from_tensor(mdQv)
         if const_expr(self.compute_dQ):
             assert self.dq_layout == LayoutEnum.from_tensor(mdQ)
@@ -226,6 +233,7 @@ class dQdQvGemmKernel:
             self.cta_group,
             self.mma_tiler_dQv[:2],
         )
+        tiled_mma_k = None
         if const_expr(self.compute_dQ):
             tiled_mma_k = utils.sm100.make_trivial_tiled_mma(
                 self.ds_dtype,
@@ -236,6 +244,17 @@ class dQdQvGemmKernel:
                 self.cta_group,
                 self.mma_tiler_dQ[:2],
             )
+        # Dummy K-major MMA solely to construct the 64-key gather SMEM layouts matching the
+        # MN-major MMA views (same bytes and SW128 swizzle).
+        tiled_mma_gather_v = utils.sm100.make_trivial_tiled_mma(
+            self.kv_dtype,
+            self.kv_dtype,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            self.acc_dtype,
+            self.cta_group,
+            (64, self.tile_k),
+        )
 
         self.cta_tile_shape_dQv = (
             self.mma_tiler_dQv[0],
@@ -270,7 +289,6 @@ class dQdQvGemmKernel:
 
         # ---- Device-specific attributes ----
         self.smem_capacity = get_smem_capacity_in_bytes()
-
         self.num_tmem_alloc_cols = 512
 
         # ------------------------------------------------------------------ #
@@ -278,35 +296,54 @@ class dQdQvGemmKernel:
         # ------------------------------------------------------------------ #
         sdS_layout = utils.sm100.make_smem_layout_a(
             tiled_mma_v,
-            self.mma_tiler_dQ,
+            self.mma_tiler_dQv,
             self.ds_dtype,
             self.num_stages_dS,
         )
+        # Gather view: 64 keys x 256 dims, K-major SW128
         sV_layout = utils.sm100.make_smem_layout_b(
+            tiled_mma_gather_v,
+            (64, self.tile_k, self.hdimv_cta),
+            self.kv_dtype,
+            self.num_stages_KV,
+        )
+        # MMA view: 256 dims x 64 keys, MN-major SW128 (same bytes and swizzle)
+        sVt_layout = utils.sm100.make_smem_layout_b(
             tiled_mma_v,
             self.mma_tiler_dQv,
             self.kv_dtype,
             self.num_stages_KV,
         )
+        assert cute.cosize(sV_layout) == cute.cosize(sVt_layout)
+        assert sV_layout.inner == sVt_layout.inner, "gather / MMA views must share the swizzle"
+
         sdQv_layout = utils.sm100.make_smem_layout_epi(
             self.dq_dtype,
             self.dq_layout,
             self.epi_tile_dQv,
-            self.num_stages_acc,
+            self.num_stages_epi,
         )
-        sK_layout, sdQ_layout = None, None
+        sK_layout, sKt_layout, sdQ_layout = None, None, None
         if const_expr(self.compute_dQ):
             sK_layout = utils.sm100.make_smem_layout_b(
+                tiled_mma_gather_v,
+                (64, self.tile_k, self.head_dim_k),
+                self.kv_dtype,
+                self.num_stages_KV,
+            )
+            sKt_layout = utils.sm100.make_smem_layout_b(
                 tiled_mma_k,
                 self.mma_tiler_dQ,
                 self.kv_dtype,
                 self.num_stages_KV,
             )
+            assert cute.cosize(sK_layout) == cute.cosize(sKt_layout)
+            assert sK_layout.inner == sKt_layout.inner
             sdQ_layout = utils.sm100.make_smem_layout_epi(
                 self.dq_dtype,
                 self.dq_layout,
                 self.epi_tile_dQ,
-                self.num_stages_acc,
+                self.num_stages_epi,
             )
 
         # ------------------------------------------------------------------ #
@@ -329,7 +366,7 @@ class dQdQvGemmKernel:
         dS_copy_size = cute.size_in_bytes(self.ds_dtype, dS_smem_layout)
         self.num_tma_load_bytes = dS_copy_size * atom_thr_size
 
-        # ---- Setup TMA store for dQ and dQV ----
+        # ---- Setup TMA store for dQ and dQv ----
         dQv_epi_smem_layout = cute.select(sdQv_layout, mode=[0, 1])
         tma_atom_dQv, tma_tensor_dQv = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(), mdQv, dQv_epi_smem_layout, self.epi_tile_dQv
@@ -344,29 +381,28 @@ class dQdQvGemmKernel:
         # ------------------------------------------------------------------ #
         # Set up shared storage for SMEM                                     #
         # ------------------------------------------------------------------ #
-
         self.buffer_align_bytes = 1024
 
         sdS_size = cute.cosize(sdS_layout)
         sK_size = cute.cosize(sK_layout) if const_expr(self.compute_dQ) else 0
         sV_size = cute.cosize(sV_layout)
-        sdQ_size = cute.cosize(sdQ_layout) if const_expr(self.compute_dQ) else 0
+        # Share the 2-stage epilogue SMEM buffer between dQ and dQv when their epi tiles match
+        # (both use the same sequential pipeline_epi with one counter).
+        self.share_epi_smem = const_expr(
+            self.compute_dQ and self.epi_tile_dQ == self.epi_tile_dQv
+        )
+        sdQ_size = (
+            0
+            if const_expr(not self.compute_dQ or self.share_epi_smem)
+            else cute.cosize(sdQ_layout)
+        )
         sdQv_size = cute.cosize(sdQv_layout)
-        assert sdQ_size <= sK_size, f"require {sdQ_size=} <= {sK_size=}"
-        assert sdQv_size <= sV_size, f"require {sdQv_size=} <= {sV_size=}"
-
-        self.overlap_kv_epi = self.compute_dQ
-        if const_expr(self.overlap_kv_epi):
-            sdQ_size = 0
-            sdQv_size = 0
 
         @cute.struct
         class SharedStorage:
             mbar_ptr_dS: cute.struct.MemRange[cutlass.Int64, self.num_stages_dS * 2]
             mbar_ptr_KV: cute.struct.MemRange[cutlass.Int64, self.num_stages_KV * 2]
             mbar_ptr_dQ_dQv: cute.struct.MemRange[cutlass.Int64, self.num_stages_acc * 2]
-            mbar_ptr_KV_cpasync: cute.struct.MemRange[cutlass.Int64, self.num_stages_KV * 2]
-            mbar_ptr_load_kv_epi: cute.struct.MemRange[cutlass.Int64, 2]
             # Tmem holding buffer
             tmem_dealloc_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
@@ -398,6 +434,9 @@ class dQdQvGemmKernel:
             ]
 
         self.shared_storage = SharedStorage
+        assert self.shared_storage.size_in_bytes() <= self.smem_capacity, (
+            f"smem {self.shared_storage.size_in_bytes()} > {self.smem_capacity}"
+        )
 
         # ---- Compute grid size ----
         self.tile_sched_params, grid = self._compute_grid(
@@ -410,11 +449,9 @@ class dQdQvGemmKernel:
         # this is undone in the kernel
         grid = (grid[2], grid[1], grid[0])
 
-        # cute.printf("dQ/dQv grid: {}", grid)
-        # print("dQ/dQv SMEM: ", self.shared_storage.size_in_bytes())
         # ---- Launch the kernel synchronously ----
         self.kernel(
-            tiled_mma_k if const_expr(self.compute_dQ) else None,
+            tiled_mma_k,
             tiled_mma_v,
             tma_atom_dS,
             tma_tensor_dS,
@@ -431,7 +468,9 @@ class dQdQvGemmKernel:
             self.cluster_layout_vmnk,
             sdS_layout,
             sK_layout,
+            sKt_layout,
             sV_layout,
+            sVt_layout,
             sdQ_layout,
             sdQv_layout,
             self.epi_tile_dQ,
@@ -444,6 +483,7 @@ class dQdQvGemmKernel:
             cluster=(*self.cluster_shape_mn, 1),
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
+            min_blocks_per_mp=1,
         )
 
     # GPU device kernel
@@ -461,13 +501,15 @@ class dQdQvGemmKernel:
         tma_atom_dQv: cute.CopyAtom,
         mdQv: cute.Tensor,
         mIdxTopK: cute.Tensor,
-        mCuSeqlensQ: cute.Tensor,
-        mCuSeqlensK: cute.Tensor,
+        mCuSeqlensQ: Optional[cute.Tensor],
+        mCuSeqlensK: Optional[cute.Tensor],
         seqlen_q_divmod: FastDivmodDivisorV2,
         cluster_layout_vmnk: cute.Layout,
         sdS_layout: cute.ComposedLayout,
         sK_layout: Optional[cute.ComposedLayout],
+        sKt_layout: Optional[cute.ComposedLayout],
         sV_layout: cute.ComposedLayout,
+        sVt_layout: cute.ComposedLayout,
         sdQ_layout: Optional[cute.ComposedLayout],
         sdQv_layout: cute.ComposedLayout,
         epi_tile_dQ: Optional[cute.Tile],
@@ -494,7 +536,6 @@ class dQdQvGemmKernel:
         # Cluster coordinates                                                #
         # ------------------------------------------------------------------ #
         bidx, bidy, bidz = cute.arch.block_idx()
-        gridx, gridy, gridz = cute.arch.grid_dim()
         mma_v_tile_coord_v = bidx % cute.size(tiled_mma_v.thr_id.shape)
         if const_expr(self.compute_dQ):
             mma_k_tile_coord_v = bidx % cute.size(tiled_mma_k.thr_id.shape)
@@ -513,7 +554,6 @@ class dQdQvGemmKernel:
         # Initialize pipelines                                               #
         # ------------------------------------------------------------------ #
         ThreadCooperativeGroup = partial(pipeline.CooperativeGroup, pipeline.Agent.Thread)
-        kv_commit_group = ThreadCooperativeGroup(1)
         clc_producer_group = ThreadCooperativeGroup(1)
         num_clc_consumer_threads = 32 * (
             1  # sched warp on CTA0 only
@@ -524,9 +564,8 @@ class dQdQvGemmKernel:
         clc_consumer_group = ThreadCooperativeGroup(num_clc_consumer_threads)
         mma_warp = ThreadCooperativeGroup(1)
         tma_warp = ThreadCooperativeGroup(cute.size(self.cluster_shape_mn))
-        tma_warp_local = ThreadCooperativeGroup(1)
         epilogue_warps = ThreadCooperativeGroup(len(self.epilogue_warp_ids))
-        load_warps = ThreadCooperativeGroup(len(self.kv_load_warp_ids))
+        gather_threads = ThreadCooperativeGroup(self.num_kv_load_threads)
 
         pipeline_dS = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.mbar_ptr_dS.data_ptr(),
@@ -538,10 +577,11 @@ class dQdQvGemmKernel:
             defer_sync=True,
         )
 
+        # Local per-CTA gather pipeline: 128 gather threads arrive via cp.async.mbarrier.arrive.noinc
         pipeline_KV = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.mbar_ptr_KV.data_ptr(),
             num_stages=self.num_stages_KV,
-            producer_group=kv_commit_group,
+            producer_group=gather_threads,
             consumer_group=mma_warp,
             defer_sync=True,
         )
@@ -564,16 +604,6 @@ class dQdQvGemmKernel:
             defer_sync=True,
         )
 
-        pipeline_load_kv_epi = None
-        if const_expr(self.overlap_kv_epi):
-            pipeline_load_kv_epi = pipeline.PipelineAsync.create(
-                barrier_storage=storage.mbar_ptr_load_kv_epi.data_ptr(),
-                num_stages=1,
-                producer_group=epilogue_warps,
-                consumer_group=load_warps,
-                defer_sync=True,
-            )
-
         # ------------------------------------------------------------------ #
         # TMEM Allocation                                                    #
         # ------------------------------------------------------------------ #
@@ -581,7 +611,6 @@ class dQdQvGemmKernel:
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_ids)),
         )
-        # ---- Tensor memory dealloc barrier init ----
         tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -593,9 +622,7 @@ class dQdQvGemmKernel:
         # ---- Cluster arrive after barrier init ----
         pipeline_init_arrive(cluster_shape_mn=cluster_layout_vmnk, is_relaxed=True)
 
-        # ---- Initial clc response pointer ----
         clc_response_ptr = storage.clc_response_ptr.data_ptr()
-
         clc_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_stages_clc
         )
@@ -603,22 +630,22 @@ class dQdQvGemmKernel:
         # ------------------------------------------------------------------ #
         # SMEM tensors                                                       #
         # ------------------------------------------------------------------ #
-        # (MMA, MMA_M, MMA_K, STAGE)
         sdS = storage.sdS.get_tensor(sdS_layout.outer, swizzle=sdS_layout.inner)
+        sV = storage.sV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
+        sVt = cute.make_tensor(
+            cute.recast_ptr(sV.iterator, sVt_layout.inner, self.kv_dtype), sVt_layout.outer
+        )
+        sK, sKt, sdQ = None, None, None
         if const_expr(self.compute_dQ):
             sK = storage.sK.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
-        sV = storage.sV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
-        # sdQ = storage.sdQ.get_tensor(sdQ_layout.outer, swizzle=sdQ_layout.inner)
-        if const_expr(self.compute_dQ):
-            sdQ = cute.make_tensor(
-                cute.recast_ptr(sK.iterator, sdQ_layout.inner, self.dq_dtype), sdQ_layout.outer
+            sKt = cute.make_tensor(
+                cute.recast_ptr(sK.iterator, sKt_layout.inner, self.kv_dtype), sKt_layout.outer
             )
-        if const_expr(not self.compute_dQ):
-            sdQv = storage.sdQv.get_tensor(sdQv_layout.outer, swizzle=sdQv_layout.inner)
-        else:
-            sdQv = cute.make_tensor(
-                cute.recast_ptr(sV.iterator, sdQv_layout.inner, self.dq_dtype), sdQv_layout.outer
-            )
+            if const_expr(self.share_epi_smem):
+                sdQ = storage.sdQv.get_tensor(sdQ_layout.outer, swizzle=sdQ_layout.inner)
+            else:
+                sdQ = storage.sdQ.get_tensor(sdQ_layout.outer, swizzle=sdQ_layout.inner)
+        sdQv = storage.sdQv.get_tensor(sdQv_layout.outer, swizzle=sdQv_layout.inner)
 
         dS_full_mcast_mask = cpasync.create_tma_multicast_mask(
             cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
@@ -627,11 +654,10 @@ class dQdQvGemmKernel:
         # ------------------------------------------------------------------ #
         # Global tile partitioning                                           #
         # ------------------------------------------------------------------ #
-        # (bM, bK, RestM, RestK, RestL)
         gdS = cute.local_tile(
             mdS, cute.slice_(self.mma_tiler_dQv, (None, 0, None)), (None, None, None)
         )
-        # (bM, bN, RestM, RestN, RestL)
+        gdQ = None
         if const_expr(self.compute_dQ):
             gdQ = cute.local_tile(
                 mdQ, cute.slice_(self.mma_tiler_dQ, (None, None, 0)), (None, None, None)
@@ -645,10 +671,9 @@ class dQdQvGemmKernel:
         # TiledMMA partitioning                                              #
         # ------------------------------------------------------------------ #
         thr_mma_v = tiled_mma_v.get_slice(mma_v_tile_coord_v)
-        # (MMA, MMA_M, MMA_K, RestM, RestK, RestL)
         tdQvgdS = thr_mma_v.partition_A(gdS)
-        # (MMA, MMA_M, MMA_N, RestM, RestN, RestL)
         tdQvgdQv = thr_mma_v.partition_C(gdQv)
+        tdQgdQ = None
         if const_expr(self.compute_dQ):
             thr_mma_k = tiled_mma_k.get_slice(mma_k_tile_coord_v)
             tdQgdQ = thr_mma_k.partition_C(gdQ)
@@ -657,8 +682,6 @@ class dQdQvGemmKernel:
         # TMA partition for dS                                               #
         # ------------------------------------------------------------------ #
         dS_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
-        # ((atom_v, rest_v), STAGE)
-        # ((atom_v, rest_v), RestM, RestK, RestL)
         tdSsdS, tdSgdS = cpasync.tma_partition(
             tma_atom_dS,
             block_in_cluster_coord_vmnk[2],
@@ -670,20 +693,14 @@ class dQdQvGemmKernel:
         # ------------------------------------------------------------------ #
         # MMA fragments                                                      #
         # ------------------------------------------------------------------ #
-        # (MMA, MMA_M, MMA_K, STAGE)
         tdQvrdS = tiled_mma_v.make_fragment_A(sdS)
-        # (MMA, MMA_N, MMA_K, STAGE)
-        tdQvrV = tiled_mma_v.make_fragment_B(sV)
-        # (MMA, MMA_M, MMA_N)
+        tdQvrV = tiled_mma_v.make_fragment_B(sVt)
         acc_v_shape = tiled_mma_v.partition_shape_C(self.mma_tiler_dQv[:2])
-        # (MMA, MMA_M, MMA_N, STAGE)
         tdQvtAcc_fake = tiled_mma_v.make_fragment_C(cute.append(acc_v_shape, self.num_stages_acc))
+        tdQrK, tdQtAcc_fake = None, None
         if const_expr(self.compute_dQ):
-            # (MMA, MMA_N, MMA_K, STAGE)
-            tdQrK = tiled_mma_k.make_fragment_B(sK)
-            # (MMA, MMA_M, MMA_N)
+            tdQrK = tiled_mma_k.make_fragment_B(sKt)
             acc_k_shape = tiled_mma_k.partition_shape_C(self.mma_tiler_dQ[:2])
-            # (MMA, MMA_M, MMA_N, STAGE)
             tdQtAcc_fake = tiled_mma_k.make_fragment_C(
                 cute.append(acc_k_shape, self.num_stages_acc)
             )
@@ -708,25 +725,18 @@ class dQdQvGemmKernel:
         # TMA load warp                                                      #
         # ------------------------------------------------------------------ #
         if warp_idx == self.tma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
-
             producer_state_dS = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, stages=self.num_stages_dS
             )
 
             while work_tile.is_valid_tile:
-                # ---- Get tile coord from tile scheduler ----
-                token, cta, _ = work_tile.tile_idx
-
-                # ((atom_v, rest_v), RestK)
+                token, _, _ = work_tile.tile_idx
                 tdSgdS_slice = tdSgdS[(None, 0, None, token)]
 
-                # ---- mainloop ----
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     pipeline_dS.producer_acquire(producer_state_dS)
                     index_dS = producer_state_dS.index
 
-                    # ---- TMA load dS ----
                     cute.copy(
                         tma_atom_dS,
                         tdSgdS_slice[(None, k_tile)],
@@ -737,20 +747,17 @@ class dQdQvGemmKernel:
 
                     producer_state_dS.advance()
 
-                # ---- Advance to next tile ----
                 pipeline_clc.consumer_wait(clc_consumer_state)
                 work_tile = tile_sched.get_current_work()
                 pipeline_clc.consumer_release(clc_consumer_state)
                 clc_consumer_state.advance()
 
-            # ---- Wait dS buffer empty ----
             pipeline_dS.producer_tail(producer_state_dS)
 
         # ------------------------------------------------------------------ #
         # Clc Scheduler warp                                                 #
         # ------------------------------------------------------------------ #
         if warp_idx == self.sched_warp_id and is_first_cta:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
             clc_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.ProducerConsumer, self.num_stages_clc
             )
@@ -769,29 +776,23 @@ class dQdQvGemmKernel:
             pipeline_clc.producer_tail(clc_producer_state)
 
         # ------------------------------------------------------------------ #
-        # CpAsync KV load warps                                              #
+        # CpAsync KV gather warps: 64 keys/stage, 2-block index prefetch     #
         # ------------------------------------------------------------------ #
         if warp_idx >= self.kv_load_warp_ids[0] and warp_idx <= self.kv_load_warp_ids[-1]:
-            cute.arch.setmaxregister_increase(self.num_regs_KV)
             find_batch = partial(
                 self.find_batch_from_q, seqlen_q_divmod=seqlen_q_divmod, mCuSeqlensQ=mCuSeqlensQ
             )
 
-            load_epi_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, 1
-            )
             producer_state_KV = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, stages=self.num_stages_KV
             )
 
-            kv_tidx = tidx % (len(self.kv_load_warp_ids) * self.threads_per_warp)
+            kv_tidx = tidx % self.num_kv_load_threads
             kv_warp_idx = warp_idx % len(self.kv_load_warp_ids)
-
-            mV_cta = cute.domain_offset((cta_rank_in_cluster * (self.head_dim_v // 2), 0), mV)
+            mV_cta = cute.domain_offset((0, cta_rank_in_cluster * self.hdimv_cta), mV)
 
             while work_tile.is_valid_tile:
-                # ---- Get tile coord from tile scheduler ----
-                token, cta, _ = work_tile.tile_idx
+                token, _, _ = work_tile.tile_idx
 
                 batch_idx = find_batch(token)
                 k_batch_offset = (
@@ -802,65 +803,52 @@ class dQdQvGemmKernel:
                     if const_expr(mCuSeqlensK is not None)
                     else seqlen_k_static
                 )
+                mK_cur = None
                 if const_expr(mCuSeqlensK is not None):
                     if const_expr(self.compute_dQ):
-                        mK_cur = cute.domain_offset((0, k_batch_offset), mK)[None, None]
-                    mV_cur = cute.domain_offset((0, k_batch_offset), mV_cta)[None, None]
+                        mK_cur = cute.domain_offset((k_batch_offset, 0), mK)
+                    mV_cur = cute.domain_offset((k_batch_offset, 0), mV_cta)
                 else:
                     if const_expr(self.compute_dQ):
-                        mK_cur = cute.domain_offset((0, (0, batch_idx)), mK)[None, None]
-                    mV_cur = cute.domain_offset((0, (0, batch_idx)), mV_cta)[None, None]
+                        mK_cur = cute.domain_offset(((0, batch_idx), 0), mK)
+                    mV_cur = cute.domain_offset(((0, batch_idx), 0), mV_cta)
                 mIdxTopK_cur = mIdxTopK[None, token]
 
-                cpasync_gather_kv_manager = CpasyncGatherKVManager.create(
+                gather = CpasyncGatherKVManagerH64.create(
                     mIdxTopK_cur,
-                    0,
                     kv_tidx,
                     kv_warp_idx,
-                    self.top_k,
                     seqlen_k,
-                    self.mma_tiler_dQv[2],
-                    self.head_dim_k,
-                    self.mma_tiler_dQv[1],
-                    1,
-                    len(self.kv_load_warp_ids) * self.threads_per_warp,
+                    self.tile_k,
+                    self.head_dim_k if const_expr(self.compute_dQ) else 64,
+                    self.hdimv_cta,
+                    self.num_kv_load_threads,
                     mV.element_type,
-                    1,
+                    None,
+                    False,
+                    None,
+                    None,
                 )
 
-                # ---- K/V load mainloop ----
-                for k_tile in cutlass.range_constexpr(k_tile_cnt):
-                    # ---- Load top-k index tensor ----
-                    cpasync_gather_kv_manager.load_index_topk(k_tile, transpose=True)
+                gather.load_index_topk(Int32(0), 0)
+                gather.load_index_topk(Int32(1), 1)
+                for it in cutlass.range(k_tile_cnt // 2, unroll=1):
+                    for buf in cutlass.range_constexpr(2):
+                        stage = producer_state_KV.index
+                        pipeline_KV.producer_acquire(producer_state_KV)
+                        if const_expr(self.compute_dQ):
+                            if is_first_cta:
+                                gather.load_X(mK_cur, sK[None, None, None, stage], "K", buf)
+                        gather.load_X(mV_cur, sV[None, None, None, stage], "V", buf)
+                        cute.arch.cp_async_commit_group()
+                        pipeline_KV.sync_object_full.arrive_cp_async_mbarrier(stage)
+                        producer_state_KV.advance()
+                        n_prefetch = 2 * it + buf + 2
+                        n_prefetch = (
+                            n_prefetch if n_prefetch < k_tile_cnt else Int32(k_tile_cnt - 1)
+                        )
+                        gather.load_index_topk(n_prefetch, buf)
 
-                    stage = producer_state_KV.index
-                    pipeline_KV.producer_acquire(producer_state_KV)
-
-                    # ---- Load V (and optionally load K) ----
-                    cpasync_gather_kv_manager.load_X(mV_cur, sV[None, None, None, stage], True, "V")
-                    if const_expr(self.compute_dQ):
-                        if is_first_cta:
-                            cpasync_gather_kv_manager.load_X(
-                                mK_cur, sK[None, None, None, stage], True, "K"
-                            )
-
-                    cute.arch.cp_async_commit_group()
-                    cute.arch.cp_async_wait_group(0)
-                    self.kv_load_sync_barrier.arrive_and_wait()
-
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    if kv_warp_idx == 0:
-                        with cute.arch.elect_one():
-                            pipeline_KV.producer_commit(producer_state_KV)
-                    producer_state_KV.advance()
-
-                if const_expr(self.overlap_kv_epi):
-                    pipeline_load_kv_epi.consumer_wait(load_epi_consumer_state)
-                    with cute.arch.elect_one():
-                        pipeline_load_kv_epi.consumer_release(load_epi_consumer_state)
-                    load_epi_consumer_state.advance()
-
-                # ---- Advance to next tile ----
                 pipeline_clc.consumer_wait(clc_consumer_state)
                 work_tile = tile_sched.get_current_work()
                 pipeline_clc.consumer_release(clc_consumer_state)
@@ -872,11 +860,9 @@ class dQdQvGemmKernel:
         # MMA warp                                                           #
         # ------------------------------------------------------------------ #
         if warp_idx == self.mma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
-            # --- Retrieve TMEM ptr and make accumulator tensors
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            # (MMA, MMA_M, MMA_N, STAGE)
+            tdQtAcc_base = None
             if const_expr(self.compute_dQ):
                 tdQtAcc_base = cute.make_tensor(tmem_ptr, tdQtAcc_fake.layout)
             tdQvtAcc_ptr = tmem_ptr + (
@@ -897,25 +883,17 @@ class dQdQvGemmKernel:
             )
 
             while work_tile.is_valid_tile:
-                # ---- Get tile coord from tile scheduler ----
-                token, cta, _ = work_tile.tile_idx
-
-                # ---- Set tensor memory buffer for current tile ----
-                # (MMA, MMA_M, MMA_N)
                 tdQvtAcc = tdQvtAcc_base[(None, None, None, producer_state_dQ_dQv.index)]
                 if const_expr(self.compute_dQ):
                     tdQtAcc = tdQtAcc_base[(None, None, None, producer_state_dQ_dQv.index)]
 
-                # ---- Wait for accumulator buffer empty ----
                 pipeline_dQ_dQv.producer_acquire(producer_state_dQ_dQv)
 
-                # ---- Reset the ACCUMULATE field for each tile ----
                 tiled_mma_v.set(tcgen05.Field.ACCUMULATE, False)
                 if const_expr(self.compute_dQ):
                     tiled_mma_k.set(tcgen05.Field.ACCUMULATE, False)
 
-                # ---- Mma mainloop ----
-                for k_tile in cutlass.range_constexpr(k_tile_cnt):
+                for _ in cutlass.range(k_tile_cnt, unroll=1):
                     pipeline_dS.consumer_wait(consumer_state_dS)
                     pipeline_KV.consumer_wait(consumer_state_KV)
                     dS_stage = consumer_state_dS.index
@@ -923,7 +901,6 @@ class dQdQvGemmKernel:
 
                     num_kblocks = cute.size(tdQvrdS, mode=[2])
                     for kblk_idx in cutlass.range(num_kblocks, unroll_full=True):
-                        # dQv += dS @ V
                         cute.gemm(
                             tiled_mma_v,
                             tdQvtAcc,
@@ -931,12 +908,10 @@ class dQdQvGemmKernel:
                             tdQvrV[(None, None, kblk_idx, KV_stage)],
                             tdQvtAcc,
                         )
-                        # Enable accumulate on tdQvtAcc after first kblock
                         tiled_mma_v.set(tcgen05.Field.ACCUMULATE, True)
 
                         if const_expr(self.compute_dQ):
                             if is_first_cta:
-                                # dQ += dS @ K
                                 cute.gemm(
                                     tiled_mma_k,
                                     tdQtAcc,
@@ -944,7 +919,6 @@ class dQdQvGemmKernel:
                                     tdQrK[(None, None, kblk_idx, KV_stage)],
                                     tdQtAcc,
                                 )
-                                # Enable accumulate on tdQtAcc after first kblock
                                 tiled_mma_k.set(tcgen05.Field.ACCUMULATE, True)
 
                     pipeline_dS.consumer_release(consumer_state_dS)
@@ -955,7 +929,6 @@ class dQdQvGemmKernel:
                 pipeline_dQ_dQv.producer_commit(producer_state_dQ_dQv)
                 producer_state_dQ_dQv.advance()
 
-                # ---- Advance to next tile ----
                 pipeline_clc.consumer_wait(clc_consumer_state)
                 work_tile = tile_sched.get_current_work()
                 pipeline_clc.consumer_release(clc_consumer_state)
@@ -967,14 +940,10 @@ class dQdQvGemmKernel:
         # Epilogue warps                                                     #
         # ------------------------------------------------------------------ #
         if warp_idx >= self.epilogue_warp_ids[0] and warp_idx <= self.epilogue_warp_ids[-1]:
-            cute.arch.setmaxregister_increase(self.num_regs_epi)
-            # ---- Alloc tensor memory buffer ----
             tmem.allocate(self.num_tmem_alloc_cols)
-
-            # ---- Retrieving tensor memory ptr and make accumulator tensor ----
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            # (MMA, MMA_M, MMA_N, STAGE)
+            tdQtAcc_base = None
             if const_expr(self.compute_dQ):
                 tdQtAcc_base = cute.make_tensor(tmem_ptr, tdQtAcc_fake.layout)
             tdQvtAcc_ptr = tmem_ptr + (
@@ -985,8 +954,6 @@ class dQdQvGemmKernel:
             tdQvtAcc_base = cute.make_tensor(tdQvtAcc_ptr, tdQvtAcc_fake.layout)
 
             epi_idx = tidx
-            # print(f"tdQvtAcc_base.layout = {tdQvtAcc_base.layout}")
-            # ---- TMEM -> RMEM -> SMEM -> GMEM copies + partitions ----
             tiled_copy_dQv_t2r, tTR_dQvtAcc_base, tTR_dQvrAcc = (
                 self.epilogue_tmem_copy_and_partition(
                     epi_idx,
@@ -998,13 +965,8 @@ class dQdQvGemmKernel:
                     self.dq_dtype,
                 )
             )
-            # print(f"tTR_tdQvtAcc_base.layout = {tTR_dQvtAcc_base.layout}")
             tTR_rdQv = cute.make_rmem_tensor(tTR_dQvrAcc.shape, self.dq_dtype)
-            (
-                tiled_copy_dQv_r2s,
-                tRS_rdQv,
-                tRS_sdQv,
-            ) = self.epilogue_smem_copy_and_partition(
+            tiled_copy_dQv_r2s, tRS_rdQv, tRS_sdQv = self.epilogue_smem_copy_and_partition(
                 self.dq_layout,
                 self.dq_dtype,
                 tiled_copy_dQv_t2r,
@@ -1019,7 +981,7 @@ class dQdQvGemmKernel:
                 sdQv,
             )
             if const_expr(self.compute_dQ):
-                (tiled_copy_dQ_t2r, tTR_dQtAcc_base, tTR_dQrAcc) = (
+                tiled_copy_dQ_t2r, tTR_dQtAcc_base, tTR_dQrAcc = (
                     self.epilogue_tmem_copy_and_partition(
                         epi_idx,
                         tdQtAcc_base,
@@ -1030,13 +992,8 @@ class dQdQvGemmKernel:
                         self.dq_dtype,
                     )
                 )
-
                 tTR_rdQ = cute.make_rmem_tensor(tTR_dQrAcc.shape, self.dq_dtype)
-                (
-                    tiled_copy_dQ_r2s,
-                    tRS_rdQ,
-                    tRS_sdQ,
-                ) = self.epilogue_smem_copy_and_partition(
+                tiled_copy_dQ_r2s, tRS_rdQ, tRS_sdQ = self.epilogue_smem_copy_and_partition(
                     self.dq_layout,
                     self.dq_dtype,
                     tiled_copy_dQ_t2r,
@@ -1054,22 +1011,17 @@ class dQdQvGemmKernel:
             acc_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_stages_acc
             )
-            load_epi_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, 1
-            )
-
             epi_producer_group = pipeline.CooperativeGroup(
                 pipeline.Agent.Thread,
                 cute.arch.WARP_SIZE,
             )
             pipeline_epi = pipeline.PipelineTmaStore.create(
-                num_stages=self.num_stages_acc,
+                num_stages=self.num_stages_epi,
                 producer_group=epi_producer_group,
             )
+            epi_subtile_counter = 0
 
-            # ---- Persistent tile scheduling loop for epilogue ----
             while work_tile.is_valid_tile:
-                # ---- Get current work tile ----
                 token, cta, bid_x = work_tile.tile_idx
 
                 bSG_gdQv = bSG_gdQv_partitioned[
@@ -1080,9 +1032,7 @@ class dQdQvGemmKernel:
                 ]
                 tTR_dQvtAcc = cute.group_modes(tTR_dQvtAcc, 3, cute.rank(tTR_dQvtAcc))
                 bSG_gdQv = cute.group_modes(bSG_gdQv, 1, cute.rank(bSG_gdQv))
-
                 subtile_cnt_v = cute.size(tTR_dQvtAcc.shape, mode=[3])
-                epi_subtile_counter_v = 0
 
                 if const_expr(self.compute_dQ):
                     bSG_gdQ = bSG_gdQ_partitioned[(None, None, None, bid_x, cta, token)]
@@ -1091,105 +1041,73 @@ class dQdQvGemmKernel:
                     ]
                     tTR_dQtAcc = cute.group_modes(tTR_dQtAcc, 3, cute.rank(tTR_dQtAcc))
                     bSG_gdQ = cute.group_modes(bSG_gdQ, 1, cute.rank(bSG_gdQ))
-
                     subtile_cnt_k = cute.size(tTR_dQtAcc.shape, mode=[3])
-                    epi_subtile_counter_k = 0
 
                 pipeline_dQ_dQv.consumer_wait(acc_consumer_state)
 
+                if const_expr(self.compute_dQ):
+                    if is_first_cta:
+                        for subtile_idx in cutlass.range(subtile_cnt_k, unroll_full=True):
+                            tTR_dQtAcc_mn = tTR_dQtAcc[(None, None, None, subtile_idx)]
+                            cute.copy(tiled_copy_dQ_t2r, tTR_dQtAcc_mn, tTR_dQrAcc)
+                            cute.arch.fence_view_async_tmem_load()
+                            tRS_rdQ.store(
+                                tiled_copy_dQ_r2s.retile(tTR_dQrAcc).load().to(self.dq_dtype)
+                            )
+                            epi_buffer = epi_subtile_counter % self.num_stages_epi
+                            if warp_idx == self.epilogue_warp_ids[0]:
+                                pipeline_epi.producer_acquire()
+                            self.epilog_sync_barrier.arrive_and_wait()
+                            cute.copy(
+                                tiled_copy_dQ_r2s,
+                                tRS_rdQ,
+                                tRS_sdQ[(None, None, None, epi_buffer)],
+                            )
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            self.epilog_sync_barrier.arrive_and_wait()
+                            if warp_idx == self.epilogue_warp_ids[0]:
+                                cute.copy(
+                                    tma_atom_dQ,
+                                    bSG_sdQ[(None, epi_buffer)],
+                                    bSG_gdQ[(None, subtile_idx)],
+                                )
+                                pipeline_epi.producer_commit()
+                            epi_subtile_counter += 1
+
                 for subtile_idx in cutlass.range(subtile_cnt_v, unroll_full=True):
-                    store_dQ = (
-                        const_expr(self.compute_dQ)
-                        and is_first_cta
-                        and (subtile_idx < subtile_cnt_k)
+                    tTR_dQvtAcc_mn = tTR_dQvtAcc[(None, None, None, subtile_idx)]
+                    cute.copy(tiled_copy_dQv_t2r, tTR_dQvtAcc_mn, tTR_dQvrAcc)
+                    cute.arch.fence_view_async_tmem_load()
+                    tRS_rdQv.store(
+                        tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load().to(self.dq_dtype)
                     )
-
-                    if not store_dQ:
-                        tTR_dQvtAcc_mn = tTR_dQvtAcc[(None, None, None, subtile_idx)]
-                        cute.copy(tiled_copy_dQv_t2r, tTR_dQvtAcc_mn, tTR_dQvrAcc)
-                        cute.arch.fence_view_async_tmem_load()
-
-                        # convert to output dtype
-                        tRS_rdQv.store(
-                            tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load().to(self.dq_dtype)
-                        )
-
-                        epi_buffer = epi_subtile_counter_v % self.num_stages_acc
+                    epi_buffer = epi_subtile_counter % self.num_stages_epi
+                    if warp_idx == self.epilogue_warp_ids[0]:
+                        pipeline_epi.producer_acquire()
+                    self.epilog_sync_barrier.arrive_and_wait()
+                    cute.copy(
+                        tiled_copy_dQv_r2s, tRS_rdQv, tRS_sdQv[(None, None, None, epi_buffer)]
+                    )
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    self.epilog_sync_barrier.arrive_and_wait()
+                    if warp_idx == self.epilogue_warp_ids[0]:
                         cute.copy(
-                            tiled_copy_dQv_r2s, tRS_rdQv, tRS_sdQv[(None, None, None, epi_buffer)]
+                            tma_atom_dQv,
+                            bSG_sdQv[(None, epi_buffer)],
+                            bSG_gdQv[(None, subtile_idx)],
                         )
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
-
-                        if warp_idx == self.epilogue_warp_ids[0]:
-                            cute.copy(
-                                tma_atom_dQv,
-                                bSG_sdQv[(None, epi_buffer)],
-                                bSG_gdQv[(None, subtile_idx)],
-                            )
-                            pipeline_epi.producer_commit()
-                            pipeline_epi.producer_acquire()
-
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        epi_subtile_counter_v += 1
-                    elif const_expr(self.compute_dQ):
-                        tTR_dQtAcc_mn = tTR_dQtAcc[(None, None, None, subtile_idx)]
-                        tTR_dQvtAcc_mn = tTR_dQvtAcc[(None, None, None, subtile_idx)]
-                        cute.copy(tiled_copy_dQ_t2r, tTR_dQtAcc_mn, tTR_dQrAcc)
-                        cute.copy(tiled_copy_dQv_t2r, tTR_dQvtAcc_mn, tTR_dQvrAcc)
-
-                        # convert to output dtype
-                        tRS_rdQ.store(tiled_copy_dQ_r2s.retile(tTR_dQrAcc).load().to(self.dq_dtype))
-                        tRS_rdQv.store(
-                            tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load().to(self.dq_dtype)
-                        )
-
-                        epi_buffer = epi_subtile_counter_v % self.num_stages_acc
-                        epi_buffer_k = epi_subtile_counter_k % self.num_stages_acc
-                        cute.copy(
-                            tiled_copy_dQv_r2s, tRS_rdQv, tRS_sdQv[(None, None, None, epi_buffer)]
-                        )
-                        cute.copy(
-                            tiled_copy_dQ_r2s, tRS_rdQ, tRS_sdQ[(None, None, None, epi_buffer_k)]
-                        )
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
-
-                        if warp_idx == self.epilogue_warp_ids[0]:
-                            cute.copy(
-                                tma_atom_dQv,
-                                bSG_sdQv[(None, epi_buffer)],
-                                bSG_gdQv[(None, subtile_idx)],
-                            )
-                            cute.copy(
-                                tma_atom_dQ,
-                                bSG_sdQ[(None, epi_buffer_k)],
-                                bSG_gdQ[(None, subtile_idx)],
-                            )
-                            pipeline_epi.producer_commit()
-                            pipeline_epi.producer_acquire()
-
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        epi_subtile_counter_v += 1
-                        epi_subtile_counter_k += 1
-
-                if const_expr(self.overlap_kv_epi):
-                    pipeline_load_kv_epi.producer_acquire(load_epi_producer_state)
-                    with cute.arch.elect_one():
-                        pipeline_load_kv_epi.producer_commit(load_epi_producer_state)
-                    load_epi_producer_state.advance()
+                        pipeline_epi.producer_commit()
+                    epi_subtile_counter += 1
 
                 with cute.arch.elect_one():
                     pipeline_dQ_dQv.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
 
-                # ---- Advance to next tile ----
                 pipeline_clc.consumer_wait(clc_consumer_state)
                 work_tile = tile_sched.get_current_work()
                 pipeline_clc.consumer_release(clc_consumer_state)
                 clc_consumer_state.advance()
 
-            # ---- Dealloc the tensor memory buffer ----
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
@@ -1263,11 +1181,8 @@ class dQdQvGemmKernel:
         sC,
     ) -> Tuple[cute.Tensor, cute.Tensor]:
         gC_epi = cute.flat_divide(gC[((None, None), 0, 0, None, None, None)], epi_tile)
-
         sC_for_tma_partition = cute.group_modes(sC, 0, 2)
-
         gC_for_tma_partition = cute.group_modes(gC_epi, 0, 2)
-
         bSG_sC, bSG_gC = cpasync.tma_partition(
             tma_atom,
             0,
@@ -1275,7 +1190,6 @@ class dQdQvGemmKernel:
             sC_for_tma_partition,
             gC_for_tma_partition,
         )
-
         return bSG_sC, bSG_gC
 
     @cute.jit

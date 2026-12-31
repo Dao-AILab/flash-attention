@@ -140,19 +140,25 @@ class FlashAttentionSparseMLABackwardSm100:
         # ==== register usage ====
         assert self.num_warps == 16
 
-        self.num_regs_load = 128
-        self.num_regs_mma = 128
-        self.num_regs_softmax = 128
-        self.num_regs_epilogue = 128
-        self.num_regs_cpasync = 128
-        self.num_regs_other = 128
-
-        # self.num_regs_load = 128 - 32
-        # self.num_regs_mma = 128 - 32
-        # self.num_regs_softmax = 128 + 32
-        # self.num_regs_epilogue = 128 + 32
-        # self.num_regs_cpasync = 128 - 32
-        # self.num_regs_other = 48
+        # At tile_m=128 with recompute_P, compute_loop holds both 64-elem fp32
+        # fragments (rPt_f32 and tdPrdP_t2r) plus lse/dPsum live at once (~180
+        # regs), spilling 88 B/thread at 128 regs. Reallocating from the
+        # low-pressure single-warp roles (load/mma/sched/relay, one 4-warp
+        # warpgroup) and cpasync warpgroup eliminates local spills.
+        if self.qhead_per_kvhead == 128 and self.recompute_P:
+            self.num_regs_softmax = 224
+            self.num_regs_epilogue = 144
+            self.num_regs_cpasync = 80
+            self.num_regs_load = 64
+            self.num_regs_mma = 64
+            self.num_regs_other = 64
+        else:
+            self.num_regs_load = 128
+            self.num_regs_mma = 128
+            self.num_regs_softmax = 128
+            self.num_regs_epilogue = 128
+            self.num_regs_cpasync = 128
+            self.num_regs_other = 128
 
         self.num_regs_per_thread = 128
         self.num_regs_total = 512
@@ -992,6 +998,7 @@ class FlashAttentionSparseMLABackwardSm100:
             block=block_dim,
             cluster=self.cluster_shape_mnk,
             smem=SharedStorage.size_in_bytes(),
+            min_blocks_per_mp=1,
             stream=stream,
         )
 
@@ -1350,6 +1357,9 @@ class FlashAttentionSparseMLABackwardSm100:
                     cute.arch.setmaxregister_decrease(self.num_regs_other)
                     self.empty_warp(tile_scheduler)
         else:
+            if warp_idx == self.clc_scheduler_warp_id:
+                if const_expr(self.num_regs_other < self.num_regs_per_thread):
+                    cute.arch.setmaxregister_decrease(self.num_regs_other)
             for i in cutlass.range_constexpr(len(self.empty_warp_ids)):
                 if warp_idx == self.empty_warp_ids[i]:
                     cute.arch.setmaxregister_decrease(self.num_regs_other)
