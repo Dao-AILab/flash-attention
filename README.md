@@ -123,6 +123,14 @@ Alternatively you can compile from source:
 python setup.py install
 ```
 
+**Windows:** For a CUDA source build, clone without `--recursive`. `setup.py`
+initializes only `csrc/cutlass`, skipping AITER and its nested `composable_kernel`
+submodule. To avoid `Filename too long` errors when cloning **all** submodules,
+enable long paths for the clone command without changing your global Git settings:
+```sh
+git -c core.longpaths=true clone --recursive https://github.com/Dao-AILab/flash-attention.git
+```
+
 If your machine has less than 96GB of RAM and lots of CPU cores, `ninja` might
 run too many parallel compilation jobs that could exhaust the amount of RAM. To
 limit the number of parallel compilation jobs, you can set the environment
