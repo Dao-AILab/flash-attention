@@ -23,6 +23,7 @@ from flash_attn.cute.autotune import (
     compile_bucket,
     tune_fwd_config,
 )
+from flash_attn.cute.config import sm100_is_sm103_family
 from flash_attn.cute.cache_utils import CUTE_DSL_CACHE_ENABLED
 from flash_attn.cute import interface
 from flash_attn.cute.config import (
@@ -241,8 +242,14 @@ def test_tune_fwd_config_runtime():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SM100/SM103 SwapAB autotuning test",
+    not torch.cuda.is_available()
+    or (
+        torch.cuda.get_device_capability() != (10, 0)
+        and not sm100_is_sm103_family(
+            torch.cuda.get_device_capability()[0] * 10 + torch.cuda.get_device_capability()[1]
+        )
+    ),
+    reason="SM100/SM103-family SwapAB autotuning test",
 )
 @pytest.mark.skipif(
     not CUTE_DSL_CACHE_ENABLED,

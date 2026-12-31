@@ -44,6 +44,8 @@ def decode(**changes) -> FwdHeuristicInputs:
         {"num_heads": 64, "num_heads_kv": 2},
         {"num_heads": 2, "num_heads_kv": 2},
         {"device_arch": 103},
+        # Any SM103-family minor version (matching sm100_is_sm103_family).
+        {"device_arch": 104},
         # Dense causal bf16 hd128 is a default causal CLC cell; SwapAB is chosen first.
         {"causal": True},
         # A GB300 tuned CLC cell (select_tuned_sm100_overrides) of the standard kernel.
@@ -77,8 +79,9 @@ _UNSUPPORTED = [
     ({"has_caller_scheduler_metadata": True}, "scheduler_metadata"),
     ({"disable_scheduler_metadata": True}, "disable_scheduler_metadata"),
     ({"seqlen_k_per_split": 1024}, "seqlen_k_per_split"),
-    ({"device_arch": 90}, "SM100 or SM103"),
-    ({"device_arch": 110}, "SM100 or SM103"),
+    ({"device_arch": 90}, "SM100 or SM103 family"),
+    ({"device_arch": 102}, "SM100 or SM103 family"),
+    ({"device_arch": 110}, "SM100 or SM103 family"),
     ({"requires_grad": True}, "training"),
     ({"total_q": 8, "max_seqlen_q": 2}, "single query token"),
     ({**_VARLEN_PAGED, "max_seqlen_q": 2}, "max_seqlen_q == 1"),
@@ -179,10 +182,24 @@ def test_standard_request_keeps_the_standard_kernel():
         ({"max_seqlen_k": 600, "seqlen_k_capacity": 4096, "page_size": 256}, 8),
         # An explicit count is kept.
         ({"requested_num_splits": 3}, 3),
-        # SM103 hd128 aims at 128 CTAs from 4 sequences and 16 (batch * KV head) tiles.
+        # SM103-family BF16 hd128 and hd256 aim at 128 CTAs from 4 sequences and 16
+        # (batch * KV head) tiles.
         ({"device_arch": 103, "batch_size": 16, "total_q": 16, "num_heads": 32,
           "num_heads_kv": 1, "max_seqlen_k": 16384}, 8),
         ({"device_arch": 103, "batch_size": 16, "total_q": 16}, 4),
+        ({"device_arch": 103, "batch_size": 16, "total_q": 16, "head_dim": 256,
+          "head_dim_v": 256, "max_seqlen_k": 16384}, 4),
+        # At 48 or 64 head tiles (where main uses 1 split), hd256 stays at 1 split.
+        ({"device_arch": 103, "batch_size": 24, "total_q": 24, "head_dim": 256,
+          "head_dim_v": 256, "max_seqlen_k": 16384}, 1),
+        ({"device_arch": 103, "batch_size": 32, "total_q": 32, "head_dim": 256,
+          "head_dim_v": 256, "max_seqlen_k": 16384}, 1),
+        ({"device_arch": 103, "batch_size": 16, "total_q": 16, "head_dim": 256,
+          "head_dim_v": 256, "dtype": "torch.float16", "max_seqlen_k": 16384}, 2),
+        ({"device_arch": 100, "batch_size": 16, "total_q": 16, "head_dim": 256,
+          "head_dim_v": 256, "max_seqlen_k": 16384}, 2),
+        ({"device_arch": 104, "batch_size": 16, "total_q": 16, "head_dim": 256,
+          "head_dim_v": 256, "max_seqlen_k": 16384}, 4),
         ({"device_arch": 103, "batch_size": 16, "total_q": 16, "dtype": "torch.float16"}, 2),
         ({"device_arch": 100, "batch_size": 16, "total_q": 16, "num_heads": 32,
           "num_heads_kv": 1, "max_seqlen_k": 16384}, 4),
@@ -255,6 +272,8 @@ def test_per_sequence_splits(changes, per_sequence, num_splits):
         ({"window_size_left": 3841}, 19, True),
         ({"has_cu_seqlens_q": True, "total_q": 1}, 5, True),
         ({"batch_size": 4, "total_q": 4}, 5, True),
+        # SM103-family BF16 hd256 keeps one split at 64 unsplit CTAs for short windows.
+        ({"device_arch": 103, "head_dim": 256, "head_dim_v": 256}, 1, False),
     ],
 )
 def test_windowed_decode_splits(changes, splits, prepare):
