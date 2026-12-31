@@ -2012,6 +2012,26 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             tile_m, tile_n = 16, 32
             pack_gqa = can_pack_16 if inputs.pack_gqa is None else inputs.pack_gqa
             use_decode_splits = True
+        elif (
+            inputs.device_arch == 120
+            and inputs.dtype == "torch.bfloat16"
+            and inputs.causal
+            and inputs.page_size is not None
+            and inputs.has_cu_seqlens_q
+            and inputs.has_max_seqlen_q_hint
+            and inputs.has_seqused_k
+            and not inputs.has_seqused_q
+            and not inputs.has_caller_scheduler_metadata
+            and inputs.seqlen_k_per_split is None
+            and inputs.pack_gqa is None
+            and h in (4, 8, 16)
+            and inputs.max_seqlen_q * h <= 64
+        ):
+            # Pack short paged verification queries into up to four decode tiles.
+            # Keep one split even in auto mode: seqused_k can shrink on replay.
+            tile_m, tile_n = 16, 32
+            pack_gqa = True
+            use_decode_splits = False
         else:
             tile_m, tile_n = 64, 32
             pack_gqa = False if inputs.pack_gqa is None else inputs.pack_gqa
