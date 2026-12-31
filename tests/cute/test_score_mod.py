@@ -1421,5 +1421,35 @@ def test_cute_score_mod_bwd_aux_scalars_matches_flex(use_autograd):
         assert (cute_out - ref).abs().max().item() <= rtol * (pt - ref).abs().max().item() + atol
 
 
+@cute.jit
+def _padded_q_div_score_mod(score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return score / (cute.full_like(q_idx, seqlen_info.seqlen_q) - q_idx).to(cutlass.Float32)
+
+
+@cute.jit
+def _padded_q_div_score_mod_bwd(grad, score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return grad / (cute.full_like(q_idx, seqlen_info.seqlen_q) - q_idx).to(cutlass.Float32)
+
+
+@pytest.mark.skipif(
+    COMPUTE_CAPABILITY not in [10, 11], reason="SM100/SM110 padded-Q score_mod regression"
+)
+def test_cute_score_mod_bwd_padded_q_no_nan():
+    """score_mod/score_mod_bwd singular at padded Q rows must not poison dK/dV (#3434)."""
+    torch.manual_seed(0)
+    q = torch.randn(1, 71, 1, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 128, 1, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, 128, 1, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    out, _ = flash_attn_func(
+        q, k, v, score_mod=_padded_q_div_score_mod, score_mod_bwd=_padded_q_div_score_mod_bwd
+    )
+    assert out.isfinite().all()
+    out.backward(torch.randn_like(out))
+    for grad in (q.grad, k.grad, v.grad):
+        assert grad.isfinite().all()
+    assert k.grad.abs().sum().item() > 0
+    assert v.grad.abs().sum().item() > 0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
