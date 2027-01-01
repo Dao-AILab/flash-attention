@@ -280,7 +280,8 @@ mha_varlen_bwd(const at::Tensor &dout,                   // total_q x num_heads 
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
-    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+    // Bottom-right aligned: the right side is measured against max_seqlen_q, not max_seqlen_k
+    if (window_size_right >= max_seqlen_q) { window_size_right = -1; }
 
     mask_info mask;
     if (is_causal) {
