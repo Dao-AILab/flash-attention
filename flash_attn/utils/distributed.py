@@ -92,7 +92,12 @@ class AllReduceFunc(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input_: Tensor, process_group: ProcessGroup) -> Tensor:
         ctx.process_group = process_group
-        output, _ = all_reduce_raw(input_, process_group)
+        # all_reduce_raw reduces in place. For contiguous inputs `.contiguous()` is
+        # a no-op, so passing `input_` directly mutates the caller's tensor inside
+        # autograd.Function.forward. Any sibling branch that saved the same tensor
+        # then uses the reduced value in its backward and silently returns wrong
+        # gradients, without a version-counter error.
+        output, _ = all_reduce_raw(input_.clone(), process_group)
         return output
 
     @staticmethod
