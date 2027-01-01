@@ -104,7 +104,8 @@ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(!Kernel_traits::Is_Q_in_regs, "SplitKV implementation does not support Is_Q_in_regs");
     static_assert(!Kernel_traits::Share_Q_K_smem, "SplitKV implementation does not support Share_Q_K_smem");
     constexpr size_t smem_size = Kernel_traits::kSmemSize;
-    const int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;
+    // With seqlen_q == 0 we still need one m-block to append K/V into the cache.
+    const int num_m_block = std::max(1, (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM);
     dim3 grid(num_m_block, params.num_splits > 1 ? params.num_splits : params.b, params.num_splits > 1 ? params.b * params.h : params.h);
     // leftpad_k and seqused_k change each batch's actual_seqlen_k (see BlockInfo) even without cu_seqlens_k.
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.leftpad_k == nullptr && params.seqused_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
@@ -135,7 +136,9 @@ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
             });
         });
     });
-    if (params.num_splits > 1) {
+    // There is nothing to combine when there are no query rows; with k/v append
+    // the forward kernel still runs so that the cache receives the new rows.
+    if (params.num_splits > 1 && params.seqlen_q > 0) {
         // We want kBlockM to be as small as possible for more parallelism.
         // With 128 threads we can load 512 elements at a time, so if headdim is divisible by 128, kBlockM = 4.
         // If headdim is divisible by 64, then we set kBlockM = 8, etc.
