@@ -1440,14 +1440,23 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         CHECK_SHAPE(seqlens_k, batch_size);
         // .max().item() synchronizes with the host, so skip this check during graph capture.
         // Callers must keep sequence lengths within capacity on every graph replay.
-        if (paged_KV && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
             const int seqlen_knew = k_.has_value() ? k.size(1) : 0;
-            const int max_seqlen_k = seqlens_k.max().item<int>() + seqlen_knew;
-            TORCH_CHECK(max_seqlen_k <= max_num_blocks_per_seq * page_block_size,
-                        "Paged KV cache: max(seqlens_k)", seqlen_knew > 0 ? " + seqlen_knew" : "", " (= ", max_seqlen_k,
-                        ") exceeds the capacity addressable by block_table (max_num_blocks_per_seq * page_block_size = ",
-                        max_num_blocks_per_seq * page_block_size, "). Allocate more columns in block_table, otherwise the "
-                        "kernel would index block_table out of bounds.");
+            // 64-bit, so that seqlens_k near INT_MAX plus seqlen_knew cannot wrap past the check.
+            const int64_t max_seqlen_k = seqlens_k.max().item<int64_t>() + seqlen_knew;
+            if (paged_KV) {
+                TORCH_CHECK(max_seqlen_k <= max_num_blocks_per_seq * page_block_size,
+                            "Paged KV cache: max(seqlens_k)", seqlen_knew > 0 ? " + seqlen_knew" : "", " (= ", max_seqlen_k,
+                            ") exceeds the capacity addressable by block_table (max_num_blocks_per_seq * page_block_size = ",
+                            max_num_blocks_per_seq * page_block_size, "). Allocate more columns in block_table, otherwise the "
+                            "kernel would index block_table out of bounds.");
+            } else {
+                // Sequence b reads and appends rows [leftpad_k[b], seqlens_k[b] + seqlen_knew) of its cache slot.
+                TORCH_CHECK(max_seqlen_k <= seqlen_k,
+                            "KV cache: max(seqlens_k)", seqlen_knew > 0 ? " + seqlen_knew" : "", " (= ", max_seqlen_k,
+                            ") exceeds the KV cache length (seqlen_k = ", seqlen_k, "), otherwise the kernel would read "
+                            "and write past the sequence's slot in the KV cache.");
+            }
         }
         params.cu_seqlens_k = static_cast<int *>(seqlens_k.data_ptr());
     }

@@ -2647,6 +2647,74 @@ def test_flash_attn_kvcache_paged_block_table_bounds(append_knew, paged_kv_block
     assert not out.isnan().any()
 
 
+@pytest.mark.skipif(USE_TRITON_ROCM or torch.version.hip is not None, reason="the length check is only in the CUDA extension")
+@pytest.mark.parametrize("has_batch_idx", [False, True])
+@pytest.mark.parametrize("append_knew", [False, True])
+def test_flash_attn_kvcache_unpaged_seqlens_bounds(append_knew, has_batch_idx):
+    # Regression test for issue #3259. Without a block_table nothing checked that
+    # cache_seqlens[b] (+ appended keys) fits in the cache, so the kernel read and wrote past
+    # the sequence's slot. The cache has a second slot filled with a sentinel: an overflow
+    # from slot 0 lands there (inside this test's own memory) and must never happen.
+    torch.random.manual_seed(0)
+    device, dtype = "cuda", torch.float16
+    batch_size, nheads, d, seqlen_k = 1, 2, 64, 32
+    seqlen_knew = 16 if append_knew else 0
+    sentinel = 7.0
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_new = torch.randn(batch_size, seqlen_knew, nheads, d, device=device, dtype=dtype) if append_knew else None
+    v_new = torch.randn_like(k_new) if append_knew else None
+    kwargs = dict(k=k_new, v=v_new)
+    if has_batch_idx:
+        kwargs["cache_batch_idx"] = torch.zeros(batch_size, device=device, dtype=torch.int32)
+
+    # One row past capacity: rejected.
+    k_cache = torch.full((2, seqlen_k, nheads, d), sentinel, device=device, dtype=dtype)
+    v_cache = torch.full_like(k_cache, sentinel)
+    cache_seqlens = torch.full((batch_size,), seqlen_k - seqlen_knew + 1, device=device, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="exceeds the KV cache length"):
+        flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=cache_seqlens, **kwargs)
+    torch.cuda.synchronize()
+    assert (k_cache == sentinel).all() and (v_cache == sentinel).all()
+
+    # Positive control exactly at capacity: accepted, correct, and slot 1 untouched.
+    k_cache = torch.full((2, seqlen_k, nheads, d), sentinel, device=device, dtype=dtype)
+    v_cache = torch.full_like(k_cache, sentinel)
+    k_cache[0].normal_()
+    v_cache[0].normal_()
+    cache_seqlens = torch.full((batch_size,), seqlen_k - seqlen_knew, device=device, dtype=torch.int32)
+    k_expected, v_expected = k_cache[:1].clone(), v_cache[:1].clone()
+    if append_knew:
+        k_expected[:, seqlen_k - seqlen_knew:] = k_new
+        v_expected[:, seqlen_k - seqlen_knew:] = v_new
+    out = flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=cache_seqlens, **kwargs)
+    torch.cuda.synchronize()
+    assert torch.equal(k_cache[:1], k_expected) and torch.equal(v_cache[:1], v_expected)
+    assert (k_cache[1] == sentinel).all() and (v_cache[1] == sentinel).all()
+    key_padding_mask = torch.ones(batch_size, seqlen_k, device=device, dtype=torch.bool)
+    out_ref, _ = attention_ref(q, k_expected, v_expected, None, key_padding_mask)
+    out_pt, _ = attention_ref(q, k_expected, v_expected, None, key_padding_mask, upcast=False, reorder_ops=True)
+    print(f"Output max diff: {(out - out_ref).abs().max().item()}")
+    print(f"Pytorch max diff: {(out_pt - out_ref).abs().max().item()}")
+    assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item() + 1e-5
+
+
+@pytest.mark.skipif(USE_TRITON_ROCM or torch.version.hip is not None, reason="the length check is only in the CUDA extension")
+def test_flash_attn_kvcache_unpaged_seqlens_int32_wrap():
+    # cache_seqlens near INT_MAX plus the appended rows must not wrap a 32-bit sum negative
+    # and slip past the check (#3259). On a build without the check this is an illegal
+    # memory access, so run it on its own there.
+    device, dtype = "cuda", torch.float16
+    batch_size, nheads, d, seqlen_k, seqlen_knew = 1, 2, 64, 32, 16
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
+    k_cache = torch.zeros(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v_cache = torch.zeros_like(k_cache)
+    k_new = torch.zeros(batch_size, seqlen_knew, nheads, d, device=device, dtype=dtype)
+    v_new = torch.zeros_like(k_new)
+    cache_seqlens = torch.full((batch_size,), 2**31 - 8, device=device, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="exceeds the KV cache length"):
+        flash_attn_with_kvcache(q, k_cache, v_cache, k=k_new, v=v_new, cache_seqlens=cache_seqlens)
+
+
 @pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
 def test_flash_attn_kvcache_cache_batch_idx_length():
     # Regression test for issue #3097. The split-KV kernel reads cache_batch_idx[b] for every
