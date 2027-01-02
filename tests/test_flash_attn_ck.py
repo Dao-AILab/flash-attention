@@ -1367,6 +1367,73 @@ def test_flash_attn_race_condition(seqlen_q, seqlen_k, d, dropout_p, causal, dty
             assert dq_equal
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize(
+    "window_size",
+    [
+        # Right side < seqlen_k
+        (8, 31),
+        # seqlen_k <= right side < seqlen_q - 1: still hides keys from the first queries
+        (8, 32),
+        (8, 50),
+        (-1, 50),
+        (8, 94),
+        # Right side >= seqlen_q - 1: hides nothing
+        (8, 95),
+        (-1, 200),
+    ],
+)
+def test_flash_attn_window_right_longer_than_seqlen_k(window_size, varlen, dtype):
+    """The right side of the window must not be dropped when seqlen_k <= window_size[1] < seqlen_q - 1."""
+    device = "cuda"
+    # set seed
+    torch.random.manual_seed(0)
+    nheads = 4
+    d = 64
+    # (seqlen_q, seqlen_k) of each sequence. Dense attention uses the first pair twice.
+    seqlens = [(96, 32), (64, 24)] if varlen else [(96, 32), (96, 32)]
+    max_seqlen_q, max_seqlen_k = seqlens[0]
+    seqlens_q, seqlens_k = zip(*seqlens)
+
+    q = torch.randn(sum(seqlens_q), nheads, d, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(sum(seqlens_k), nheads, d, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(sum(seqlens_k), nheads, d, device=device, dtype=dtype, requires_grad=True)
+
+    if varlen:
+        cu_seqlens_q = torch.tensor((0,) + seqlens_q, device=device).cumsum(0).to(torch.int32)
+        cu_seqlens_k = torch.tensor((0,) + seqlens_k, device=device).cumsum(0).to(torch.int32)
+        out = flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, window_size=window_size
+        )
+    else:
+        q_b, k_b, v_b = [rearrange(x, "(b s) h d -> b s h d", b=2) for x in (q, k, v)]
+        out = flash_attn_func(q_b, k_b, v_b, window_size=window_size).flatten(0, 1)
+
+    def ref(**kwargs):
+        outs = [
+            attention_ref(q_i[None], k_i[None], v_i[None], window_size=window_size, **kwargs)[0][0]
+            for q_i, k_i, v_i in zip(q.split(seqlens_q), k.split(seqlens_k), v.split(seqlens_k))
+        ]
+        return torch.cat(outs)
+
+    out_ref = ref()
+    out_pt = ref(upcast=False, reorder_ops=True)
+    print(f"Output max diff: {(out - out_ref).abs().max().item()}")
+    print(f"Pytorch max diff: {(out_pt - out_ref).abs().max().item()}")
+    assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item()
+
+    g = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), g)
+    grads_ref = torch.autograd.grad(out_ref, (q, k, v), g)
+    grads_pt = torch.autograd.grad(out_pt, (q, k, v), g)
+    for name, dx, dx_ref, dx_pt in zip("QKV", grads, grads_ref, grads_pt):
+        print(f"d{name} max diff: {(dx - dx_ref).abs().max().item()}")
+        print(f"d{name} Pytorch max diff: {(dx_pt - dx_ref).abs().max().item()}")
+        # 10x + 1e-5: same tolerance as test_flash_attn_varlen_causal
+        assert (dx - dx_ref).abs().max().item() <= 10 * (dx_pt - dx_ref).abs().max().item() + 1e-5
+
+
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("d", [16, 32, 64])

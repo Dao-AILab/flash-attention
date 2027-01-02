@@ -267,7 +267,8 @@ mha_bwd(const at::Tensor &dout,                   // batch_size x seqlen_q x num
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     if (window_size_left >= seqlen_k) { window_size_left = -1; }
-    if (window_size_right >= seqlen_k) { window_size_right = -1; }
+    // Bottom-right aligned: the right side is measured against seqlen_q, not seqlen_k
+    if (window_size_right >= seqlen_q) { window_size_right = -1; }
 
     mask_info mask;
     if (is_causal) {
